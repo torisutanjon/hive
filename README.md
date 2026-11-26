@@ -14,8 +14,10 @@ Hive is a shared MCP server that gives every developer's agent one workflow and 
 In your project (the root of a git repo), run:
 
 ```sh
-npx hive-collab-context git@github.com:<owner>/<repo>.git
+npx hive-collab-context git@github.com:your-org/your-context.git
 ```
+
+Use your context repo's SSH URL.
 
 If the context repo is empty, the installer asks for a ticket key (for example `HIVE`), seeds the repo and pushes it. If it already has content, the installer reuses it. Without an argument it asks for the URL.
 
@@ -23,7 +25,7 @@ The installer sets up:
 
 - `~/.hive/config.json`: your local token, port and name for this context repo. The context repo is cloned to `~/.hive/<owner>/<repo>`. If git has no `user.name` or `user.email`, the installer asks for them.
 - MCP registration: Claude Code (if `~/.claude` exists) and Codex (if `~/.codex` exists) get a Hive server pointing at `http://127.0.0.1:<port>/mcp`. For other clients it prints the endpoint.
-- Brain and hands tiers, for each agent it found: `.claude/agents/` and `.codex/agents/` files for the careful and mechanical hands, the brain model pinned in `.claude/settings.local.json` or `.codex/config.toml`, and a guard script copied to `~/.hive/bin/guard.mjs` and wired in as a hook. The guard stops the brain from editing files.
+- Brain and hands tiers, for each agent it found: `.claude/agents/` and `.codex/agents/` files for the careful and mechanical hands, the brain model pinned in `.claude/settings.local.json` or `.codex/config.toml`, and a guard script copied to `~/.hive/bin/guard.mjs` and wired in as a hook. The guard stops the brain from editing files. Codex runs the guard only after you trust it: run `/hooks` once in the project and approve it (the installer reminds you).
 - Project files: a Hive block in `AGENTS.md`, `@AGENTS.md` in `CLAUDE.md`, and `.claude/commands/hive-start.md`, `hive-new.md`, `hive-work.md` and `hive-end.md`. Files Hive creates that git does not track are added to `.git/info/exclude`.
 
 Run it again at any time. It changes only what is out of date.
@@ -32,7 +34,7 @@ Alternative: install it globally, then run the same command.
 
 ```sh
 npm i -g hive-collab-context
-hive-collab-context git@github.com:<owner>/<repo>.git
+hive-collab-context git@github.com:your-org/your-context.git
 ```
 
 ## Usage
@@ -47,10 +49,10 @@ It must run from inside the project you set up. It listens on 127.0.0.1 only.
 
 An agent runs a workflow by calling the `hive_workflow` tool with the workflow name. The project's `AGENTS.md` says how:
 
-- Start a session: call `hive_workflow` with name `start`.
-- File a ticket: `hive_workflow` with name `new` and `{ "title": "..." }`.
-- Work a ticket: `hive_workflow` with name `work` and `{ "key": "..." }`.
-- End a session: `hive_workflow` with name `end`.
+- Start a session: `hive_workflow` with `{ "name": "start" }`.
+- File a ticket: `hive_workflow` with `{ "name": "new", "args": { "title": "..." } }`.
+- Work a ticket: `hive_workflow` with `{ "name": "work", "args": { "key": "HIVE-001" } }`.
+- End a session: `hive_workflow` with `{ "name": "end" }`.
 
 In Claude Code you can also use `/hive-start`, `/hive-new <title>`, `/hive-work <key>` and `/hive-end`. Clients with prompt support also list the workflows as MCP prompts.
 
@@ -71,8 +73,8 @@ npx hive-collab-context provider remove myagent
 Run the installer again in each project when a new version changes the setup, then restart Hive:
 
 ```sh
-npx hive-collab-context@latest git@github.com:<owner>/<repo>.git
-npx hive-collab-context start
+npx hive-collab-context@latest git@github.com:your-org/your-context.git
+npx hive-collab-context@latest start
 ```
 
 If you installed globally, run `npm i -g hive-collab-context@latest` first.

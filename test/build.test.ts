@@ -39,5 +39,8 @@ test('HIVE-023 AC2 the tarball ships only the CLI, the tracked assets and the do
   expect(paths).toEqual(expect.arrayContaining(['dist/cli.js', 'hooks/guard.mjs', 'LICENSE', 'README.md', 'package.json']));
   const tracked = execFileSync('git', ['ls-files', 'hooks', 'seed'], { encoding: 'utf8' }).split('\n').map((s) => s.trim()).filter(Boolean).sort();
   expect(paths.filter((p) => /^(hooks|seed)\//.test(p))).toEqual(tracked);
+  const built = execFileSync('git', ['ls-files', 'src'], { encoding: 'utf8' }).split('\n').map((s) => s.trim()).filter(Boolean).map((s) => s.replace(/^src\//, 'dist/').replace(/\.ts$/, '.js')).sort();
+  expect(paths.filter((p) => p.startsWith('dist/'))).toEqual(built);
+  expect(paths.filter((p) => /(^|\/)(\.env[^/]*|\.npmrc|id_[a-z0-9]+|[^/]*\.(pem|key|p12))$|credential/i.test(p))).toEqual([]);
   expect(paths.filter((p) => !/^(dist|hooks|seed)\//.test(p))).toEqual(['LICENSE', 'README.md', 'package.json']);
 }, 120_000);
