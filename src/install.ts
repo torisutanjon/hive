@@ -366,7 +366,7 @@ export async function install(url: string, io: Io): Promise<void> {
     for (const p of providers) {
       const skip = p.id === 'claude' && own;
       if (skip) io.log('Claude: your own guard is active; Hive guard not added');
-      extra.push(...p.files({ home: io.home, guard: skip ? null : guardCommand(p, io.home) }));
+      extra.push(...p.files({ home: io.home, guard: skip ? null : guardCommand(p, io.home), failClosed: false }));
       if (p.id === 'codex') io.log('Codex: run /hooks once in this project to trust the Hive guard');
     }
   }

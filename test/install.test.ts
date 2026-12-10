@@ -567,7 +567,7 @@ describe('tiers', () => {
       mkdirSync(dirname(join(project, f)), { recursive: true });
       writeFileSync(join(project, f), text);
     };
-    const v1 = (p: typeof claude, rel: string): string => (p?.files({ home, guard: null }).find((x) => x.rel === rel)?.next('') ?? '');
+    const v1 = (p: typeof claude, rel: string): string => (p?.files({ home, guard: null, failClosed: false }).find((x) => x.rel === rel)?.next('') ?? '');
     const foreign = { matcher: 'Bash', hooks: [{ type: 'command', command: 'foreign' }] };
     put('.claude/settings.local.json', JSON.stringify({ model: 'opus', permissions: { allow: ['a'] }, hooks: { PreToolUse: [foreign, { matcher: 'Edit|Write|NotebookEdit|MultiEdit|Bash', hooks: [{ type: 'command', command: `${guard()} claude hands-careful,hands-mechanical` }] }] } }));
     put('.codex/config.toml', 'model = "gpt-6.2-sol"\n[x]\n');
