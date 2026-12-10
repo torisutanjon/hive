@@ -69,30 +69,37 @@ const jsonMerge = (cur: string, edit: (o: Obj) => boolean): string => {
 };
 
 const HIVE_GUARD = '.hive/bin/guard.mjs';
-const isStale = (h: unknown, command: string): boolean =>
-  isObj(h) && typeof h.command === 'string' && h.command.includes(HIVE_GUARD) && h.command !== command;
+const isHive = (h: unknown): h is Obj => isObj(h) && typeof h.command === 'string' && h.command.includes(HIVE_GUARD);
 
-// Keeps exactly one Hive guard hook (this command), removes stale Hive guard hooks, leaves every other hook alone.
+// Keeps exactly one Hive guard hook: this command under this matcher. Removes every other Hive guard hook
+// (stale argv, duplicate, wrong matcher) and leaves all other hooks and already-empty entries alone.
 const setGuard = (o: Obj, matcher: string, command: string): boolean => {
   const hooks = o.hooks === undefined ? (o.hooks = {} as Obj) : o.hooks;
   if (!isObj(hooks)) return false;
   const pre = hooks.PreToolUse === undefined ? (hooks.PreToolUse = [] as unknown[]) : hooks.PreToolUse;
   if (!Array.isArray(pre)) return false;
+  let kept = false;
   let changed = false;
-  for (let i = pre.length - 1; i >= 0; i--) {
-    const e: unknown = pre[i];
-    if (!isObj(e) || !Array.isArray(e.hooks)) continue;
-    const kept = e.hooks.filter((h) => !isStale(h, command));
-    if (kept.length === e.hooks.length) continue;
-    changed = true;
-    if (kept.length === 0) pre.splice(i, 1);
-    else e.hooks = kept;
+  const out: unknown[] = [];
+  for (const e of pre) {
+    if (!isObj(e) || !Array.isArray(e.hooks)) {
+      out.push(e);
+      continue;
+    }
+    const list = e.hooks.filter((h) => {
+      if (!isHive(h)) return true;
+      if (!kept && e.matcher === matcher && h.command === command) return (kept = true);
+      changed = true;
+      return false;
+    });
+    if (list.length === e.hooks.length) out.push(e);
+    else if (list.length > 0) out.push({ ...e, hooks: list });
   }
-  const has = pre.some((e) => isObj(e) && Array.isArray(e.hooks) && e.hooks.some((h) => isObj(h) && h.command === command));
-  if (!has) {
-    pre.push({ matcher, hooks: [{ type: 'command', command }] });
+  if (!kept) {
+    out.push({ matcher, hooks: [{ type: 'command', command }] });
     changed = true;
   }
+  if (changed) pre.splice(0, pre.length, ...out);
   return changed;
 };
 

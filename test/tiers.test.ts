@@ -7,7 +7,7 @@ import { describe, expect, test } from 'vitest';
 import { DESC, ESCALATION_DESC, guardCommand, HANDS, PROVIDERS, TIER_RULES, type FileSpec, type Provider } from '../src/tiers.ts';
 
 const [claude, codex] = PROVIDERS as [Provider, Provider];
-const spec = (p: Provider, rel: string, guard: string | null = 'node g'): FileSpec => {
+const spec = (p: Provider, rel: string, guard: string | null = "node '/h/.hive/bin/guard.mjs' t"): FileSpec => {
   const f = p.files({ home: '/h', guard }).find((x) => x.rel === rel);
   if (!f) throw new Error(`no ${rel}`);
   return f;
@@ -34,7 +34,7 @@ describe('claude files', () => {
     const out = JSON.parse(f.next(cur)) as { permissions: unknown; model: string; hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
     expect(out.permissions).toEqual({ allow: ['x'] });
     expect(out.model).toBe('sonnet');
-    expect(out.hooks.PreToolUse.map((e) => e.hooks[0]?.command)).toEqual(['foreign', 'node g']);
+    expect(out.hooks.PreToolUse.map((e) => e.hooks[0]?.command)).toEqual(['foreign', "node '/h/.hive/bin/guard.mjs' t"]);
     const again = f.next(f.next(cur));
     expect(again).toBe(f.next(cur));
     expect(f.next('')).toContain('"model": "sonnet"');
@@ -106,6 +106,29 @@ test('setGuard replaces a stale Hive guard once, keeps foreign and empty entries
   const stale = "node '/h/.hive/bin/guard.mjs' claude old,list";
   const cmd = "node '/h/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical";
   checkSetGuard(spec(claude, '.claude/settings.local.json', cmd), stale, cmd);
+});
+
+const hiveCmds = (f: FileSpec, input: unknown): Array<[string, string]> =>
+  (JSON.parse(f.next(JSON.stringify(input))) as Pre).hooks.PreToolUse.flatMap((e) => e.hooks.map((h): [string, string] => [e.matcher, h.command]));
+const hook = (command: string): object => ({ type: 'command', command });
+
+describe.each([
+  ['claude', claude, '.claude/settings.local.json', 'Edit|Write|NotebookEdit|MultiEdit|Bash', "node '/h/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical"],
+  ['codex', codex, '.codex/hooks.json', '^(Bash|apply_patch)$', NEW],
+] as const)('setGuard matcher and duplicates (%s)', (_n, p, rel, matcher, cmd) => {
+  const f = spec(p, rel, cmd);
+  test('a duplicate current command collapses to one; second run is a no-op', () => {
+    const input = { hooks: { PreToolUse: [{ matcher, hooks: [hook(cmd)] }, { matcher, hooks: [hook(cmd)] }] } };
+    expect(hiveCmds(f, input)).toEqual([[matcher, cmd]]);
+    const once = f.next(JSON.stringify(input));
+    expect(f.next(once)).toBe(once);
+  });
+  test('the current command under a narrower matcher is moved to the right one; foreign hook kept', () => {
+    const input = { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [hook('foreign'), hook(cmd)] }] } };
+    expect(hiveCmds(f, input)).toEqual([['Bash', 'foreign'], [matcher, cmd]]);
+    const once = f.next(JSON.stringify(input));
+    expect(f.next(once)).toBe(once);
+  });
 });
 
 describe('escalation agents', () => {
