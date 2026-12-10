@@ -28,6 +28,15 @@ The installer sets up:
 - Brain and hands tiers, for each agent it found: `.claude/agents/` and `.codex/agents/` files for the careful and mechanical hands, the brain model pinned in `.claude/settings.local.json` or `.codex/config.toml`, and a guard script copied to `~/.hive/bin/guard.mjs` and wired in as a hook. The guard stops the brain from editing files. Codex runs the guard only after you trust it: run `/hooks` once in the project and approve it (the installer reminds you).
 - Project files: a Hive block in `AGENTS.md`, `@AGENTS.md` in `CLAUDE.md`, and `.claude/commands/hive-start.md`, `hive-new.md`, `hive-work.md` and `hive-end.md`. Files Hive creates that git does not track are added to `.git/info/exclude`.
 
+Defaults: the brain runs on `sonnet` (Claude) or `gpt-6.1-terra` (Codex). Each agent also gets a read-only escalation agent, `brain-opus` (`opus`) and `brain-sol` (`gpt-6.2-sol`), for hard tasks: security, auth or secrets; SQL migrations or DB functions; a new feature design or a changed shared interface; work across repos; a root cause still unknown after one quick look; or confidence below 75%. The escalation agent investigates and returns a plan; the brain dispatches the hands.
+
+Guard limits:
+
+- The guard covers only `Edit`, `Write`, `NotebookEdit`, `MultiEdit` and `Bash` on Claude, and `Bash` and `apply_patch` on Codex. It does not cover MCP tools.
+- The Codex sandbox is not per-agent, so `brain-sol` is read-only only through the guard.
+- A guard of your own in `~/.claude/settings.json` replaces Hive's on Claude.
+- Codex needs `/hooks` trust again after any upgrade that changes the hook.
+
 Run it again at any time. It changes only what is out of date.
 
 Alternative: install it globally, then run the same command.
@@ -78,6 +87,10 @@ npx hive-collab-context@latest start
 ```
 
 If you installed globally, run `npm i -g hive-collab-context@latest` first.
+
+Re-run the installer in every project: the shared `~/.hive/bin/guard.mjs` denies Codex hands in projects that are still wired the old way.
+
+Existing context repos keep their `workflow/work.md` (seed never overwrites it). To get the model-call and escalation text, copy the step 2 text from `seed/workflow/work.md` by hand.
 
 Existing context repos must add `ticket_key: <KEY>` (the prefix you already use) to the frontmatter of `project.md` before upgrading, or Hive will not start.
 
