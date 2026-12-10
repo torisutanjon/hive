@@ -180,7 +180,8 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 **T-HOOK-05 Read-only Bash classifier bypass and arbitrary-code commands.**
 - Surface: the brain may run `yarn test|lint|type-check`, `npm test`, `node --test` (guard.mjs:24-26), which execute project-defined scripts, and `cat`/`grep` of any file.
 - Controls: segment splitting on `&&`, `||`, `;`, `|`, `&`, newline; reject quotes, backticks, `>`, `\`, `$`, braces, `<(` (guard.mjs:31-33); `git --output*`, `find -delete/-exec`, `rg --pre` rejected (guard.mjs:17,21-22).
-- Residual: medium. String parsing is not shell parsing; allowed commands can run repo code or read secrets.
+- Also: `git branch` is allowed when every later argument starts with `-` (guard.mjs:18). Branch options that set upstream configuration (for example `--set-upstream-to`) write `.git/config` through this read-only check. Fixed by HIVE-037 (pending merge, `migration/fix-ledger.md`); the pin still has the gap.
+- Residual: medium. String parsing is not shell parsing; allowed commands can run repo code or read secrets or, until HIVE-037, write git config.
 - Migration: keep as heuristic; label it advisory; fixtures HOOK-CLAUDE-004 to 006 freeze today's decisions.
 
 **T-HOOK-06 Codex trust, fail-open outputs and gaps.**
@@ -221,6 +222,12 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 - Residual: low to medium; the user's guard quality is unknown.
 - Migration: keep; report it in doctor output.
 
+**T-TIER-04 Delegation from brain to hands is guarded only by instructions.**
+- Surface: the brain and escalation agents can still hand edits to hands through the provider's delegation tool (Claude `Agent`, Codex `spawn_agent`). That is the intended path, but nothing checks what is delegated or that the brief matches the plan.
+- Controls: AGENTS.md tier rules text (src/tiers.ts:21-28); the guard allows hands by role (hooks/guard.mjs:46-47).
+- Residual: medium (accepted by design). A prompt-injected brain can delegate arbitrary edits.
+- Migration: ADR 0005 treats delegation as an advisory control; consider logging delegations in the doctor/audit output.
+
 ## 6. Coverage check
 
 | Surface | Threats |
@@ -228,5 +235,5 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 | MCP | T-MCP-01 to 08 |
 | CLI and installer | T-INS-01 to 04 |
 | Hooks | T-HOOK-01 to 08 |
-| Providers and tiers | T-TIER-01 to 03 |
+| Providers and tiers | T-TIER-01 to 04 |
 | Repository operations | T-GIT-01 to 04 |
