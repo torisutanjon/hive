@@ -33,7 +33,11 @@ Defaults: the brain runs on `sonnet` (Claude) or `gpt-6.1-terra` (Codex). Each a
 Guard limits:
 
 - The guard is a role check, not a sandbox. Its read-only allowlist includes the project's test, lint and type-check commands, and those run project code.
-- The guard covers only `Edit`, `Write`, `NotebookEdit`, `MultiEdit` and `Bash` on Claude, and `Bash` and `apply_patch` on Codex. It does not cover MCP tools.
+- The guard covers `Edit`, `Write`, `NotebookEdit`, `MultiEdit`, `Bash`, `PowerShell` and `Monitor` on Claude, and `Bash` (including unified exec) and `apply_patch` on Codex. It does not cover MCP tools.
+- On Claude Code 2.1.295 and newer the guard fails closed (`onFailure: "block"`): a guard crash or timeout blocks the tool call. Older versions fail open on a crash or timeout; the installer warns when it sees one.
+- Roles match exactly. `claude --agent hands-careful` gives the main thread hands rights, so do not launch the brain that way. Plugin-prefixed agents such as `plugin:hands-careful` are not hands and are denied.
+- Codex runs the hooks only after you trust them with `/hooks`, and skips them after any change until you trust them again. Unsupported hook output fails open. Input sent into a running shell (`write_stdin`) is not re-checked.
+- Updating: re-run the installer in every project so the new matcher and `onFailure` apply.
 - The Codex sandbox is not per-agent, so `brain-sol` is read-only only through the guard.
 - A guard of your own in `~/.claude/settings.json` replaces Hive's on Claude.
 - Codex needs `/hooks` trust again after any upgrade that changes the hook.
