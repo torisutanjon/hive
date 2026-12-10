@@ -118,7 +118,7 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 **T-GIT-03 Lost updates and concurrent writers.**
 - Controls: optimistic `base` version (src/repo.ts:171-173); one in-process lock (repo.ts:51-56); retry up to 3 pushes then roll back (repo.ts:105-123).
 - Residual: medium. Two Hive processes on one clone (two projects sharing a context) are not serialised; `reset --hard HEAD~1` on push failure (repo.ts:116,119) assumes HEAD is the commit just made.
-- Migration: ADR 0004 forbids concurrent v1 and v2 writers; add a cross-process lock file in 2.0.
+- Migration: ADR 0004 forbids concurrent v1 and v2 writers, but v1 has no lock file (only the in-process chain, src/repo.ts:50-56) and no schema check, so exclusion is a manual stop-all-v1 runbook step until v1 gains a schema-version check or lock file (fix-ledger candidate). 2.0 adds a cross-process lock.
 
 **T-GIT-04 Auto-commit of stray files.**
 - Surface: anything left in the context dir is committed as `manual edits` and pushed (src/repo.ts:107,125-130).
@@ -187,7 +187,7 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 - Surface: Codex skips hooks until trusted in `/hooks` and again after any change (installer only logs the instruction, src/install.ts:370); unsupported hook JSON output fails open; `write_stdin` into an already approved shell is not re-checked; `agent_type` is not documented for Codex tool events (it appears as optional in the 0.170.0 bundled schema, and HIVE-018 saw it live); a subagent sandbox is not per-agent; unified exec reports `tool_name` `Bash`.
 - Controls: matcher `^(Bash|apply_patch)$` (src/tiers.ts:179); guard exits 2 to deny (guard.mjs:61-64).
 - Residual: high for an untrusted or changed hook (silently inactive), medium otherwise.
-- Migration: doctor command reports trust state when detectable; strict profile refuses to claim enforcement for Codex; hook hash changes on every guard update, so updates re-prompt.
+- Migration: doctor command reports trust state when detectable; strict profile refuses to claim enforcement for Codex; whether an update to the guard re-prompts for trust is **unverified**: a content-only update to `~/.hive/bin/guard.mjs` leaves the `hooks.json` command string unchanged, and it is unconfirmed whether Codex trust covers the script's content or only the hook definition.
 
 **T-HOOK-07 Hooks are not an OS security boundary.**
 - Surface: the guard only sees tool calls the provider chooses to send it.
@@ -196,7 +196,7 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 - Migration: ADR 0005 states this and defines strict and advisory profiles.
 
 **T-HOOK-08 Installed guard copy is stale or tamperable.**
-- Surface: `~/.hive/bin/guard.mjs` is copied at install time (src/install.ts:360-364); same-user processes can edit it.
+- Surface: `~/.hive/bin/guard.mjs` is copied at install time (src/install.ts:360-364); same-user processes can edit it. The one copy is **shared by every project** on the machine, so one install changes the guard for all of them. A tampered or updated guard may run without a fresh trust prompt (see the unverified point in T-HOOK-06).
 - Controls: dir 0700, file 0755.
 - Residual: low to medium.
 - Migration: guard becomes a subcommand of the signed binary (`hive guard`), with a version check.
