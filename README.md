@@ -1,88 +1,85 @@
 # Hive
 
-Hive is a shared MCP server that gives every developer's agent one workflow and one context (specs, decisions, tickets, sessions), stored as markdown in a git repo. Every change is a commit by the developer who made it.
+Hive is a shared MCP server that gives every developer's agent one workflow and one context: tickets, specs, decisions and session notes. They are stored as markdown in a git repo. Every change is a commit by the developer who made it. This means a team's agents stop starting from nothing each session, and nobody keeps the project's context only in their own head.
 
-## Requirements
+## Prerequisites
 
-- Node >= 22.18 (runs TypeScript directly)
+- Node >= 22.18
 - git
-- yarn 1
+- SSH access to the context repo (`git@host:owner/repo.git`)
+- Claude Code and/or Codex
 
-## Quick start
+## Install
 
-1. Install dependencies:
-
-   ```sh
-   yarn install
-   ```
-
-2. Create the context repo. `--key` is the ticket prefix; it is saved as `ticket_key` in `project.md`:
-
-   ```sh
-   yarn seed ~/hive-context --key HIVE
-   ```
-
-3. Make a token (at least 32 characters is required):
-
-   ```sh
-   node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
-   ```
-
-4. Start Hive:
-
-   ```sh
-   export HIVE_CONTEXT_DIR=~/hive-context
-   export HIVE_TOKENS='{"<token>":{"name":"Your Name","email":"you@example.com"}}'
-   export PORT=4000
-   yarn start
-   ```
-
-   It prints `hive listening on http://127.0.0.1:4000`. A bad config prints every problem and exits 1.
-
-## Configuration
-
-| Variable | Meaning |
-| --- | --- |
-| `HIVE_CONTEXT_DIR` | Path to the context repo. Must be a git repo. |
-| `HIVE_TOKENS` | JSON map `token → {name, email}`, one entry per developer. Each token is at least 32 characters. |
-| `PORT` | 1–65535. |
-
-The ticket prefix is `ticket_key` in the context repo's `project.md` frontmatter: uppercase letters/digits starting with a letter (`^[A-Z][A-Z0-9]*$`, e.g. `HIVE`). Set it once with `yarn seed <dir> --key HIVE`; everyone on the repo shares it. Hive will not start without it.
-
-Hive listens on 127.0.0.1 only.
-
-## Upgrading
-
-Existing context repos must add `ticket_key: <KEY>` (the prefix you already use) to the frontmatter of `project.md` before upgrading, or Hive will not start.
-
-## Connect your agent
-
-The endpoint is `http://127.0.0.1:<PORT>/mcp`, with the header `Authorization: Bearer <token>`.
-
-**Claude Code:**
+In your project (the root of a git repo), run:
 
 ```sh
-claude mcp add --transport http hive http://127.0.0.1:4000/mcp --header "Authorization: Bearer <token>"
+npx hive-collab-context git@github.com:your-org/your-context.git
 ```
 
-Then run `/mcp` to check it is connected. Prompts appear as `/mcp__hive__<name>`.
+Use your context repo's SSH URL.
 
-**Cursor:** `.cursor/mcp.json` (project) or `~/.cursor/mcp.json`:
+If the context repo is empty, the installer asks for a ticket key (for example `HIVE`), seeds the repo and pushes it. If it already has content, the installer reuses it. Without an argument it asks for the URL.
 
-```json
-{ "mcpServers": { "hive": { "url": "http://127.0.0.1:4000/mcp", "headers": { "Authorization": "Bearer <token>" } } } }
+The installer sets up:
+
+- `~/.hive/config.json`: your local token, port and name for this context repo. The context repo is cloned to `~/.hive/<owner>/<repo>`. If git has no `user.name` or `user.email`, the installer asks for them.
+- MCP registration: Claude Code (if `~/.claude` exists) and Codex (if `~/.codex` exists) get a Hive server pointing at `http://127.0.0.1:<port>/mcp`. For other clients it prints the endpoint.
+- Brain and hands tiers, for each agent it found: `.claude/agents/` and `.codex/agents/` files for the careful and mechanical hands, the brain model pinned in `.claude/settings.local.json` or `.codex/config.toml`, and a guard script copied to `~/.hive/bin/guard.mjs` and wired in as a hook. The guard stops the brain from editing files. Codex runs the guard only after you trust it: run `/hooks` once in the project and approve it (the installer reminds you).
+- Project files: a Hive block in `AGENTS.md`, `@AGENTS.md` in `CLAUDE.md`, and `.claude/commands/hive-start.md`, `hive-new.md`, `hive-work.md` and `hive-end.md`. Files Hive creates that git does not track are added to `.git/info/exclude`.
+
+Run it again at any time. It changes only what is out of date.
+
+Alternative: install it globally, then run the same command.
+
+```sh
+npm i -g hive-collab-context
+hive-collab-context git@github.com:your-org/your-context.git
 ```
 
-**VS Code:** `.vscode/mcp.json`. It asks for the token once and keeps it out of the file:
+## Usage
 
-```json
-{
-  "inputs": [{ "type": "promptString", "id": "hive-token", "description": "Hive token", "password": true }],
-  "servers": { "hive": { "type": "http", "url": "http://127.0.0.1:4000/mcp", "headers": { "Authorization": "Bearer ${input:hive-token}" } } }
-}
+Start Hive in your project and keep it running:
+
+```sh
+npx hive-collab-context start
 ```
 
-Never commit a real token to a repo.
+It must run from inside the project you set up. It listens on 127.0.0.1 only.
+
+An agent runs a workflow by calling the `hive_workflow` tool with the workflow name. The project's `AGENTS.md` says how:
+
+- Start a session: `hive_workflow` with `{ "name": "start" }`.
+- File a ticket: `hive_workflow` with `{ "name": "new", "args": { "title": "..." } }`.
+- Work a ticket: `hive_workflow` with `{ "name": "work", "args": { "key": "HIVE-001" } }`.
+- End a session: `hive_workflow` with `{ "name": "end" }`.
+
+In Claude Code you can also use `/hive-start`, `/hive-new <title>`, `/hive-work <key>` and `/hive-end`. Clients with prompt support also list the workflows as MCP prompts.
+
+### Other agents
+
+Add an agent Hive does not know by giving it a detect path and a register command. `{url}` and `{token}` in the command are replaced with the endpoint and your token:
+
+```sh
+npx hive-collab-context provider add myagent --detect ~/.myagent --register "myagent mcp add hive {url} --header 'Authorization: Bearer {token}'"
+npx hive-collab-context provider list
+npx hive-collab-context provider remove myagent
+```
+
+`--detect` is an absolute path or starts with `~/`. The register command runs on install when that path exists, and must contain `{url}`. These agents work in advisory mode: the role rules are in `AGENTS.md` and there is no guard. `provider remove` forgets the provider in Hive; its registration in that agent stays.
+
+## Updating
+
+Run the installer again in each project when a new version changes the setup, then restart Hive:
+
+```sh
+npx hive-collab-context@latest git@github.com:your-org/your-context.git
+npx hive-collab-context@latest start
+```
+
+If you installed globally, run `npm i -g hive-collab-context@latest` first.
+
+Existing context repos must add `ticket_key: <KEY>` (the prefix you already use) to the frontmatter of `project.md` before upgrading, or Hive will not start.
 
 ## Tools
 
@@ -135,15 +132,87 @@ Direct edits (for example in Obsidian) are fine: Hive commits them as "manual ed
 
 ## Share with teammates
 
-One person creates the context repo once: run `yarn seed ~/hive-context --key HIVE`, create an empty GitHub repo, then run `git remote add origin git@github.com:<owner>/<repo>.git` and `git push -u origin main`.
+One person creates an empty repo on GitHub (no README, no files) and runs the installer with its SSH URL. The installer seeds it and pushes it.
 
-Everyone else clones it with `git clone git@github.com:<owner>/<repo>.git ~/hive-context`, then sets `HIVE_CONTEXT_DIR` to the clone.
+Everyone else runs the same command in their own project with the same URL. The installer clones the repo and registers their agents.
 
-Each developer runs their own Hive. With an `origin`, Hive pulls before every change and pushes after it. Reads pull at most every 30 s. If origin is unreachable (10 s connect timeout), writes are refused. Hive uses your own git SSH key and stores no GitHub credentials. At startup it exits if origin can't be reached.
-
-Without an `origin`, Hive works locally as before.
+Each developer runs their own Hive. Hive pulls before every change and pushes after it. Reads pull at most every 30 s. If origin is unreachable (10 s connect timeout), writes are refused. Hive uses your own git SSH key and stores no GitHub credentials. At startup it exits if origin can't be reached.
 
 ## Development
+
+To work on Hive itself, or to run it without the installer, set it up by hand. This needs yarn 1.
+
+1. Install dependencies:
+
+   ```sh
+   yarn install
+   ```
+
+2. Create a context repo. `--key` is the ticket prefix; it is saved as `ticket_key` in `project.md`:
+
+   ```sh
+   yarn seed ~/hive-context --key HIVE
+   ```
+
+3. Make a token (at least 32 characters is required):
+
+   ```sh
+   node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+   ```
+
+4. Start Hive:
+
+   ```sh
+   export HIVE_CONTEXT_DIR=~/hive-context
+   export HIVE_TOKENS='{"<token>":{"name":"Your Name","email":"you@example.com"}}'
+   export PORT=4000
+   yarn start
+   ```
+
+   It prints `hive listening on http://127.0.0.1:4000`. A bad config prints every problem and exits 1.
+
+### Configuration
+
+| Variable | Meaning |
+| --- | --- |
+| `HIVE_CONTEXT_DIR` | Path to the context repo. Must be a git repo. |
+| `HIVE_TOKENS` | JSON map `token → {name, email}`, one entry per developer. Each token is at least 32 characters. |
+| `PORT` | 1–65535. |
+
+The ticket prefix is `ticket_key` in the context repo's `project.md` frontmatter: uppercase letters/digits starting with a letter (`^[A-Z][A-Z0-9]*$`, e.g. `HIVE`). Set it once with `yarn seed <dir> --key HIVE`; everyone on the repo shares it. Hive will not start without it.
+
+Hive listens on 127.0.0.1 only.
+
+### Connect your agent
+
+The endpoint is `http://127.0.0.1:<PORT>/mcp`, with the header `Authorization: Bearer <token>`.
+
+**Claude Code:**
+
+```sh
+claude mcp add --transport http hive http://127.0.0.1:4000/mcp --header "Authorization: Bearer <token>"
+```
+
+Then run `/mcp` to check it is connected. Prompts appear as `/mcp__hive__<name>`.
+
+**Cursor:** `.cursor/mcp.json` (project) or `~/.cursor/mcp.json`:
+
+```json
+{ "mcpServers": { "hive": { "url": "http://127.0.0.1:4000/mcp", "headers": { "Authorization": "Bearer <token>" } } } }
+```
+
+**VS Code:** `.vscode/mcp.json`. It asks for the token once and keeps it out of the file:
+
+```json
+{
+  "inputs": [{ "type": "promptString", "id": "hive-token", "description": "Hive token", "password": true }],
+  "servers": { "hive": { "type": "http", "url": "http://127.0.0.1:4000/mcp", "headers": { "Authorization": "Bearer ${input:hive-token}" } } }
+}
+```
+
+Never commit a real token to a repo.
+
+### Checks
 
 ```sh
 yarn type-check
