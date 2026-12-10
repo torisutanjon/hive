@@ -1,0 +1,45 @@
+{
+  "id": "RUN-ORIGIN-001",
+  "area": "cli",
+  "contract": "start refuses an unreachable origin",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {
+      "HIVE_CONTEXT_DIR": "$CONTEXT",
+      "HIVE_TOKENS": "{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":{\"name\":\"Ada\",\"email\":\"ada@example.com\"}}",
+      "PORT": "4000"
+    }
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "git",
+        "-C",
+        "$CONTEXT",
+        "remote",
+        "set-url",
+        "origin",
+        "$HOME/missing.git"
+      ]
+    },
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/index.ts"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "cannot reach the context repo's origin; check the remote URL and your SSH key"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

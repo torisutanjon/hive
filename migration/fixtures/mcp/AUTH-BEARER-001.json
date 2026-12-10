@@ -1,0 +1,35 @@
+{
+  "id": "AUTH-BEARER-001",
+  "area": "mcp",
+  "contract": "an unknown bearer token gets 401",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "local",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "http",
+      "method": "POST",
+      "path": "/mcp",
+      "as": "not-a-known-token"
+    }
+  ],
+  "expect": {
+    "result": {
+      "status": 401,
+      "headers": {
+        "www-authenticate": "Bearer"
+      },
+      "body": {
+        "error": "unauthorized"
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

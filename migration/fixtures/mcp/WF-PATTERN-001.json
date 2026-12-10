@@ -1,0 +1,36 @@
+{
+  "id": "WF-PATTERN-001",
+  "area": "mcp",
+  "contract": "an argument that misses its pattern fails",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "workflow/pat.md": "---\ndescription: Pattern\narguments:\n  - name: key\n    required: true\n    pattern: '^HIVE-\\d+$'\n---\nBody {{key}}\n"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_workflow",
+      "args": {
+        "name": "pat",
+        "args": {
+          "key": "bad"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "argument key does not match ^HIVE-\\d+$"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

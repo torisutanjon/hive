@@ -1,0 +1,42 @@
+{
+  "id": "INSTALL-USERGUARD-001",
+  "area": "install",
+  "contract": "a guard of the user is never replaced",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "$HOME/.claude/settings.json": "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Edit|Write\",\"hooks\":[{\"type\":\"command\",\"command\":\"node /x/my-guard.mjs\"}]}]}}"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "Claude: your own guard is active; Hive guard not added",
+    "files": {
+      "$PROJECT/.claude/settings.local.json": {
+        "contains": [
+          "\"model\": \"sonnet\""
+        ],
+        "not_contains": [
+          "guard.mjs"
+        ]
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

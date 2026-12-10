@@ -1,0 +1,64 @@
+{
+  "id": "GIT-REVERTCONFLICT-001",
+  "area": "git",
+  "contract": "a conflicting revert is aborted and changes nothing",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "r.md",
+        "content": "one\n",
+        "message": "add r"
+      },
+      "as": "ada",
+      "save": {
+        "c1": "commit"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "r.md",
+        "content": "two\n",
+        "message": "edit r",
+        "base": "2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806"
+      },
+      "as": "ada",
+      "save": {
+        "c2": "commit"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_revert",
+      "args": {
+        "commit": "{{c1}}"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "revert of <SHA7> conflicts with later changes; edit the file instead"
+    },
+    "files": {
+      "r.md": "two\n"
+    },
+    "git": {
+      "commits_added": 2
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

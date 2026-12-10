@@ -1,0 +1,31 @@
+{
+  "id": "MCP-READ-001",
+  "area": "mcp",
+  "contract": "hive_read returns content and sha256 version",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_read",
+      "args": {
+        "path": "notes/a.md"
+      }
+    }
+  ],
+  "expect": {
+    "result": {
+      "content": "Hello World\n",
+      "version": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

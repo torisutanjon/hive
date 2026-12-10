@@ -1,0 +1,31 @@
+{
+  "id": "MCP-HISTORY-002",
+  "area": "mcp",
+  "contract": "hive_history refuses a path inside .git",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_history",
+      "args": {
+        "path": ".git/config"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "path inside .git is not allowed"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

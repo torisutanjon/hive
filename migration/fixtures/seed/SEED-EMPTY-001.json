@@ -1,0 +1,98 @@
+{
+  "id": "SEED-EMPTY-001",
+  "area": "seed",
+  "contract": "seeding an empty dir writes 17 files and one commit",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/seed.ts",
+        "$HOME/ctx",
+        "--key",
+        "HIVE"
+      ]
+    },
+    {
+      "kind": "exec",
+      "argv": [
+        "git",
+        "-C",
+        "$HOME/ctx",
+        "log",
+        "--format=%s"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "^seed: Hive context repo\\n$",
+    "files": {
+      "$HOME/ctx/project.md": {
+        "contains": [
+          "ticket_key: \"HIVE\"",
+          "base_branch: main"
+        ]
+      },
+      "$HOME/ctx/workflow/ci.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/end.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/moved.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/new-issue.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/new-jira.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/new.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/review-pr.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/rollbar.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/start-ticket.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/start.md": {
+        "contains": []
+      },
+      "$HOME/ctx/workflow/work.md": {
+        "contains": []
+      },
+      "$HOME/ctx/claims/README.md": {
+        "contains": []
+      },
+      "$HOME/ctx/decisions/README.md": {
+        "contains": []
+      },
+      "$HOME/ctx/sessions/README.md": {
+        "contains": []
+      },
+      "$HOME/ctx/specs/README.md": {
+        "contains": []
+      },
+      "$HOME/ctx/tickets/README.md": {
+        "contains": []
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

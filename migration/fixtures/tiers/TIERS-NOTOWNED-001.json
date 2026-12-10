@@ -1,0 +1,41 @@
+{
+  "id": "TIERS-NOTOWNED-001",
+  "area": "tiers",
+  "contract": "an agent file Hive did not write is kept",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "$HOME/.claude/.keep": "",
+      "$PROJECT/.claude/agents/hands-careful.md": "my own agent\n"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "kept \\.claude/agents/hands-careful\\.md: not written by Hive",
+    "files": {
+      "$PROJECT/.claude/agents/hands-careful.md": "my own agent\n",
+      "$PROJECT/.claude/agents/hands-mechanical.md": {
+        "contains": [
+          "model: haiku"
+        ]
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

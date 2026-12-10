@@ -1,0 +1,42 @@
+{
+  "id": "MCP-NEWTICKET-001",
+  "area": "mcp",
+  "contract": "hive_new_ticket creates HIVE-001 as one commit",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_new_ticket",
+      "args": {
+        "title": "First ticket"
+      }
+    }
+  ],
+  "expect": {
+    "result": {
+      "key": "HIVE-001",
+      "path": "tickets/HIVE-001.md",
+      "version": "680d8215c4cf8c2b83bdd0f20298e1cd6214c945430ad424f0b4348d3acea51d",
+      "commit": "<SHA>"
+    },
+    "files": {
+      "tickets/HIVE-001.md": "---\ntitle: \"First ticket\"\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# HIVE-001: First ticket\n"
+    },
+    "git": {
+      "commits_added": 1,
+      "origin_commits_added": 1,
+      "author": "Ada <ada@example.com>",
+      "message": "HIVE-001: new ticket"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

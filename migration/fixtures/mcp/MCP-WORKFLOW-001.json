@@ -1,0 +1,34 @@
+{
+  "id": "MCP-WORKFLOW-001",
+  "area": "mcp",
+  "contract": "hive_workflow renders a workflow with arguments",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "workflow/hello.md": "---\ndescription: Say hello\n---\nHello from Hive.\n",
+      "workflow/start-ticket.md": "---\ndescription: Start work on a ticket\narguments:\n  - name: key\n    description: Ticket key\n    required: true\n---\nRead tickets/{{key}}.md first.\n"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_workflow",
+      "args": {
+        "name": "start-ticket",
+        "args": {
+          "key": "HIVE-9"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": "Read tickets/HIVE-9.md first.\n"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

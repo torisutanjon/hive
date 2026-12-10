@@ -1,0 +1,42 @@
+{
+  "id": "MCP-DELETE-001",
+  "area": "mcp",
+  "contract": "hive_delete removes a file as one commit by the caller",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_delete",
+      "args": {
+        "path": "notes/a.md",
+        "message": "rm a"
+      }
+    }
+  ],
+  "expect": {
+    "result": {
+      "path": "notes/a.md",
+      "version": null,
+      "commit": "<SHA>"
+    },
+    "files": {
+      "notes/a.md": null
+    },
+    "git": {
+      "commits_added": 1,
+      "origin_commits_added": 1,
+      "author": "Ada <ada@example.com>",
+      "message": "rm a"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

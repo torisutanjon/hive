@@ -1,0 +1,35 @@
+{
+  "id": "MCP-TOOLS-001",
+  "area": "mcp",
+  "contract": "the server lists exactly the ten hive tools",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_list_tools"
+    }
+  ],
+  "expect": {
+    "result": [
+      "hive_delete",
+      "hive_history",
+      "hive_list",
+      "hive_new_ticket",
+      "hive_read",
+      "hive_revert",
+      "hive_search",
+      "hive_whoami",
+      "hive_workflow",
+      "hive_write"
+    ]
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

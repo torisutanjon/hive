@@ -1,0 +1,33 @@
+{
+  "id": "CLI-PROVIDER-004",
+  "area": "cli",
+  "contract": "provider list prints one line per provider",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {
+      "$HOME/.hive/config.json": "{\"contexts\":{},\"projects\":{},\"providers\":{\"acme\":{\"detect\":\"~/.acme\",\"register\":\"echo {url}\"}}}"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "provider",
+        "list"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "^acme  detect ~/\\.acme\\n$"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}
