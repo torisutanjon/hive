@@ -7,6 +7,7 @@ const EDIT_TOOLS = {
   codex: ['Bash', 'apply_patch'],
 };
 const GIT_READ = ['status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'];
+const BRANCH_READ = /^(-[arvl]+|-vv|--list|--all|--remotes|--verbose|--show-current|--(no-)?(contains|merged)(=\S+)?|--(sort|format|points-at)=\S+|--(no-)?column|--(no-)?color(=\S+)?|--abbrev=\d+|--no-abbrev|--ignore-case|--omit-empty)$/;
 const PLAIN = ['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'pwd', 'echo'];
 
 /** @param {string} seg @returns {boolean} */
@@ -15,7 +16,7 @@ function segmentReadOnly(seg) {
   const args = [b, ...rest].filter((x) => x !== undefined);
   if (a === 'git') {
     if (args.some((x) => x.startsWith('--output'))) return false;
-    if (b === 'branch') return rest.every((x) => x.startsWith('-') && !/^-[a-zA-Z]*[dDmMcC]|^--(delete|move|copy)/.test(x));
+    if (b === 'branch') return rest.every((x) => BRANCH_READ.test(x));
     return GIT_READ.includes(b);
   }
   if (a === 'find') return !/(^|\s)-(delete|exec|execdir|ok|okdir|fprint\w*|fls)(\s|$)/.test(seg);

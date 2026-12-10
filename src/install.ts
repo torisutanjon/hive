@@ -100,7 +100,7 @@ export async function ensureContext(dir: string, io: Io): Promise<string> {
 const CLAUDE_FAILED = 'could not register';
 const MIN_FAIL_CLOSED = [2, 1, 295];
 
-// onFailure: "block" needs Claude Code 2.1.295+; older versions ignore it and fail open
+// onFailure: "block" needs Claude Code 2.1.295+. How older versions treat the key is undocumented, so it is only written on 2.1.295+; older versions keep failing open.
 async function claudeFailClosed(io: Io): Promise<boolean> {
   const out = await exec('claude', ['--version'], { env: io.env }).then((r) => r.stdout, () => '');
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(out);
