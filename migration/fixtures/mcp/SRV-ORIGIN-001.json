@@ -1,0 +1,36 @@
+{
+  "id": "SRV-ORIGIN-001",
+  "area": "mcp",
+  "contract": "a request with an Origin header gets 403",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "local",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "http",
+      "method": "POST",
+      "path": "/mcp",
+      "as": "ada",
+      "headers": {
+        "Origin": "http://evil.example"
+      }
+    }
+  ],
+  "expect": {
+    "result": {
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "forbidden"
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

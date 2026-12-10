@@ -1,0 +1,34 @@
+{
+  "id": "CLI-PROMPT-001",
+  "area": "cli",
+  "contract": "no argument on a TTY prompts for the URL and validates it",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "requires": [
+    "script"
+  ],
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts"
+      ],
+      "tty": true,
+      "stdin": "https://github.com/owner/repo.git\n"
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stdout_match": "Context repo SSH URL \\(git@host:owner/repo\\.git\\): [\\s\\S]*context repo must be an SSH URL like git@github\\.com:owner/repo\\.git"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

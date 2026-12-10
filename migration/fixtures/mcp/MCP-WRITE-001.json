@@ -1,0 +1,43 @@
+{
+  "id": "MCP-WRITE-001",
+  "area": "mcp",
+  "contract": "hive_write creates a file as one commit by the caller and pushes it",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "notes/b.md",
+        "content": "B\n",
+        "message": "add b"
+      }
+    }
+  ],
+  "expect": {
+    "result": {
+      "path": "notes/b.md",
+      "version": "c0cde77fa8fef97d476c10aad3d2d54fcc2f336140d073651c2dcccf1e379fd6",
+      "commit": "<SHA>"
+    },
+    "files": {
+      "notes/b.md": "B\n"
+    },
+    "git": {
+      "commits_added": 1,
+      "origin_commits_added": 1,
+      "author": "Ada <ada@example.com>",
+      "message": "add b"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

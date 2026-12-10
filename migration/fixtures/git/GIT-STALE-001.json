@@ -1,0 +1,40 @@
+{
+  "id": "GIT-STALE-001",
+  "area": "git",
+  "contract": "a stale base fails and reports the current version",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "notes/a.md",
+        "content": "new\n",
+        "message": "m",
+        "base": "stale"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "file changed since base; current version d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26"
+    },
+    "files": {
+      "notes/a.md": "Hello World\n"
+    },
+    "git": {
+      "commits_added": 0
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

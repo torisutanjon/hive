@@ -1,0 +1,31 @@
+{
+  "id": "INSTALL-NOTREPO-001",
+  "area": "install",
+  "contract": "install outside a git repo fails",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ],
+      "cwd": "$HOME"
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "not a git repository: run this at the root of your project"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "id": "CFG-TOKENS-001",
+  "area": "cli",
+  "contract": "short tokens and incomplete entries are rejected",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "local",
+    "files": {},
+    "env": {
+      "HIVE_CONTEXT_DIR": "$CONTEXT",
+      "HIVE_TOKENS": "{\"short\":{\"name\":\"Ada\"}}",
+      "PORT": "4000"
+    }
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/index.ts"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "- HIVE_TOKENS: token #1 is shorter than 32 characters\\n- HIVE_TOKENS: entry #1 needs a name and an email"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

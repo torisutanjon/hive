@@ -1,0 +1,48 @@
+{
+  "id": "INSTALL-PRESERVE-001",
+  "area": "install",
+  "contract": "install keeps the other contexts, projects and providers in the config",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "$HOME/.hive/config.json": "{\"contexts\":{\"other/repo\":{\"url\":\"git@h:other/repo.git\",\"dir\":\"/x\",\"token\":\"t\",\"port\":4100,\"name\":\"O\",\"email\":\"o@x.io\"}},\"projects\":{\"/p\":\"other/repo\"},\"providers\":{\"acme\":{\"detect\":\"~/.acme\",\"register\":\"echo {url}\"}}}"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "Other MCP clients: http://127\\.0\\.0\\.1:\\d+/mcp",
+    "files": {
+      "$HOME/.hive/config.json": {
+        "contains": [
+          "\"other/repo\": {",
+          "\"acme/ctx\": {",
+          "\"/p\": \"other/repo\"",
+          "\"providers\": {",
+          "\"acme\": {"
+        ]
+      },
+      "$HOME/.hive/acme/ctx/project.md": {
+        "contains": [
+          "ticket_key: \"HIVE\""
+        ]
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}
