@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { describe, expect, test } from 'vitest';
-import { DESC, guardCommand, HANDS, PROVIDERS, TIER_RULES, type FileSpec, type Provider } from '../src/tiers.ts';
+import { DESC, ESCALATION_DESC, guardCommand, HANDS, PROVIDERS, TIER_RULES, type FileSpec, type Provider } from '../src/tiers.ts';
 
 const [claude, codex] = PROVIDERS as [Provider, Provider];
 const spec = (p: Provider, rel: string, guard: string | null = 'node g'): FileSpec => {
@@ -28,21 +28,21 @@ describe('claude files', () => {
     }
   });
 
-  test('settings merge pins opus, keeps other keys, no duplicate hook', () => {
+  test('settings merge pins sonnet (overwrites a v1 opus), keeps other keys, no duplicate hook', () => {
     const f = spec(claude, '.claude/settings.local.json');
-    const cur = JSON.stringify({ permissions: { allow: ['x'] }, model: 'fable', hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'foreign' }] }] } });
+    const cur = JSON.stringify({ permissions: { allow: ['x'] }, model: 'opus', hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'foreign' }] }] } });
     const out = JSON.parse(f.next(cur)) as { permissions: unknown; model: string; hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
     expect(out.permissions).toEqual({ allow: ['x'] });
-    expect(out.model).toBe('opus');
+    expect(out.model).toBe('sonnet');
     expect(out.hooks.PreToolUse.map((e) => e.hooks[0]?.command)).toEqual(['foreign', 'node g']);
     const again = f.next(f.next(cur));
     expect(again).toBe(f.next(cur));
-    expect(f.next('')).toContain('"model": "opus"');
+    expect(f.next('')).toContain('"model": "sonnet"');
   });
 
   test('no guard: model only; invalid JSON is not owned and stays unchanged', () => {
     const f = spec(claude, '.claude/settings.local.json', null);
-    expect(JSON.parse(f.next(''))).toEqual({ model: 'opus' });
+    expect(JSON.parse(f.next(''))).toEqual({ model: 'sonnet' });
     expect(f.owned?.('{nope')).toBe(false);
     expect(f.next('{nope')).toBe('{nope');
   });
@@ -61,10 +61,10 @@ describe('codex files', () => {
 
   test('config.toml pins the brain model: replaces a top-level model line, else prepends', () => {
     const f = spec(codex, '.codex/config.toml');
-    expect(f.next('')).toBe('model = "gpt-6.2-sol"\n');
-    expect(f.next('[a]\nx = 1\n')).toBe('model = "gpt-6.2-sol"\n[a]\nx = 1\n');
-    expect(f.next('a = 1\nmodel = "gpt-6.1-terra"\nb = 2\n[a]\n')).toBe('a = 1\nmodel = "gpt-6.2-sol"\nb = 2\n[a]\n');
-    expect(f.next('[a]\nmodel = "x"\n')).toContain('model = "gpt-6.2-sol"\n[a]');
+    expect(f.next('')).toBe('model = "gpt-6.1-terra"\n');
+    expect(f.next('[a]\nx = 1\n')).toBe('model = "gpt-6.1-terra"\n[a]\nx = 1\n');
+    expect(f.next('a = 1\nmodel = "gpt-6.2-sol"\nb = 2\n[a]\n')).toBe('a = 1\nmodel = "gpt-6.1-terra"\nb = 2\n[a]\n');
+    expect(f.next('[a]\nmodel = "x"\n')).toContain('model = "gpt-6.1-terra"\n[a]');
   });
 
   test('hooks.json merge keeps entries, no duplicate; absent without guard', () => {
@@ -80,9 +80,66 @@ describe('codex files', () => {
 
 test('guard commands', () => {
   expect(guardCommand(claude, '/h')).toBe("node '/h/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical");
-  expect(guardCommand(codex, '/h')).toBe("node '/h/.hive/bin/guard.mjs' codex gpt-6.1-terra,gpt-6-luna");
+  expect(guardCommand(codex, '/h')).toBe("node '/h/.hive/bin/guard.mjs' codex hands-careful,hands-mechanical");
   expect(guardCommand(claude, '/a b')).toBe("node '/a b/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical");
   expect(HANDS).toEqual(['hands-careful', 'hands-mechanical']);
+});
+
+const NEW = "node '/h/.hive/bin/guard.mjs' codex hands-careful,hands-mechanical";
+const V1 = "node '/h/.hive/bin/guard.mjs' codex gpt-6.1-terra,gpt-6-luna";
+type Pre = { hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }> } };
+const staleInput = (stale: string): string =>
+  JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'm', hooks: [{ type: 'command', command: stale }] }, { matcher: 'x', hooks: [] }, { matcher: 'y', hooks: [{ type: 'command', command: 'foreign' }] }] } });
+const checkSetGuard = (f: FileSpec, stale: string, cmd: string): void => {
+  const out = JSON.parse(f.next(staleInput(stale))) as Pre;
+  const cmds = out.hooks.PreToolUse.flatMap((e) => e.hooks.map((h) => h.command));
+  expect(cmds).toEqual(['foreign', cmd]);
+  expect(out.hooks.PreToolUse.some((e) => e.matcher === 'x')).toBe(true);
+  expect(f.next(f.next(staleInput(stale)))).toBe(f.next(staleInput(stale)));
+};
+
+test('setGuard replaces a stale Hive guard once, keeps foreign and empty entries (codex)', () => {
+  checkSetGuard(spec(codex, '.codex/hooks.json', NEW), V1, NEW);
+});
+
+test('setGuard replaces a stale Hive guard once, keeps foreign and empty entries (claude)', () => {
+  const stale = "node '/h/.hive/bin/guard.mjs' claude old,list";
+  const cmd = "node '/h/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical";
+  checkSetGuard(spec(claude, '.claude/settings.local.json', cmd), stale, cmd);
+});
+
+describe('escalation agents', () => {
+  test('brain-opus.md', () => {
+    const f = spec(claude, '.claude/agents/brain-opus.md');
+    const text = f.next('');
+    const fm = parse(/^---\n([\s\S]*?)\n---\n/.exec(text)?.[1] ?? '') as Record<string, string>;
+    expect(fm).toEqual({ name: 'brain-opus', description: ESCALATION_DESC, model: 'opus' });
+    expect(text).toContain('DO NOT');
+    expect(text).toMatch(/edit/);
+    expect(text).toContain('Dispatches');
+    expect(f.owned?.('---\nname: brain-opus\n---\nmine')).toBe(false);
+    expect(f.owned?.(text)).toBe(true);
+  });
+
+  test('brain-sol.toml', () => {
+    const f = spec(codex, '.codex/agents/brain-sol.toml');
+    const t = f.next('');
+    expect(t.split('\n')[0]).toMatch(/^# hive:/);
+    expect(t).toContain('name = "brain-sol"');
+    expect(t).toContain('model = "gpt-6.2-sol"');
+    expect(t).not.toContain('\\');
+    expect(t.split('"' + '""').length - 1).toBe(2);
+    expect(f.owned?.('name = "x"')).toBe(false);
+    expect(f.owned?.(t)).toBe(true);
+  });
+});
+
+test('tier rules state the model call and escalation triggers', () => {
+  expect(TIER_RULES).toContain('`Model: <default> — routine`');
+  expect(TIER_RULES).toContain('`Model: <strong> — <reason>`');
+  for (const re of [/security, auth or secrets/, /SQL migrations or DB functions/, /new feature design or a changed shared interface/, /across repos/, /one quick look/, /below 75%/]) {
+    expect(TIER_RULES).toMatch(re);
+  }
 });
 
 test('tier rules name no model or provider', () => {
