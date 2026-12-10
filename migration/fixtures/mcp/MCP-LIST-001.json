@@ -1,0 +1,35 @@
+{
+  "id": "MCP-LIST-001",
+  "area": "mcp",
+  "contract": "hive_list returns sorted entries and hides .git",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_list",
+      "args": {}
+    }
+  ],
+  "expect": {
+    "result": [
+      {
+        "name": "notes",
+        "type": "dir"
+      },
+      {
+        "name": "project.md",
+        "type": "file"
+      }
+    ]
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

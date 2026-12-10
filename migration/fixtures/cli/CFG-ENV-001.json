@@ -1,0 +1,29 @@
+{
+  "id": "CFG-ENV-001",
+  "area": "cli",
+  "contract": "missing config is reported all at once",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/index.ts"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "Invalid Hive config:\\n- HIVE_CONTEXT_DIR: required\\n- HIVE_TOKENS: required\\n- PORT: must be an integer 1-65535"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

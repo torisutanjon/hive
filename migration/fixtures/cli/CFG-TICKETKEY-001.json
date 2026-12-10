@@ -1,0 +1,35 @@
+{
+  "id": "CFG-TICKETKEY-001",
+  "area": "cli",
+  "contract": "project.md without ticket_key stops the server",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "local",
+    "files": {
+      "project.md": "---\nverify: []\n---\n"
+    },
+    "env": {
+      "HIVE_CONTEXT_DIR": "$CONTEXT",
+      "HIVE_TOKENS": "{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":{\"name\":\"Ada\",\"email\":\"ada@example.com\"}}",
+      "PORT": "4000"
+    }
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/index.ts"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "project\\.md: ticket_key must be uppercase letters/digits starting with a letter, e\\.g\\. HIVE"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

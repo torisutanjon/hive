@@ -1,0 +1,38 @@
+{
+  "id": "MCP-HISTORY-001",
+  "area": "mcp",
+  "contract": "hive_history lists commits newest first with author, date and message",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_history",
+      "args": {
+        "path": "notes/a.md"
+      }
+    }
+  ],
+  "expect": {
+    "result": [
+      {
+        "commit": "<SHA>",
+        "author": {
+          "name": "Seed",
+          "email": "seed@x"
+        },
+        "date": "<TS>",
+        "message": "seed"
+      }
+    ]
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,0 +1,93 @@
+{
+  "id": "TIERS-BUILTIN-001",
+  "area": "tiers",
+  "contract": "built-in providers write their agents, models and guard hooks",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "$HOME/.claude/.keep": "",
+      "$HOME/.codex/.keep": ""
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "files": {
+      "$PROJECT/.claude/agents/hands-careful.md": {
+        "contains": [
+          "name: hands-careful",
+          "model: sonnet"
+        ]
+      },
+      "$PROJECT/.claude/agents/hands-mechanical.md": {
+        "contains": [
+          "name: hands-mechanical",
+          "model: haiku"
+        ]
+      },
+      "$PROJECT/.claude/agents/brain-opus.md": {
+        "contains": [
+          "name: brain-opus",
+          "model: opus"
+        ]
+      },
+      "$PROJECT/.claude/settings.local.json": {
+        "contains": [
+          "\"model\": \"sonnet\"",
+          "\"matcher\": \"Edit|Write|NotebookEdit|MultiEdit|Bash\"",
+          "<TMP>/home/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical"
+        ]
+      },
+      "$PROJECT/.codex/config.toml": {
+        "contains": [
+          "model = \"gpt-6.1-terra\""
+        ]
+      },
+      "$PROJECT/.codex/agents/hands-careful.toml": {
+        "contains": [
+          "name = \"hands-careful\"",
+          "model = \"gpt-6.1-terra\""
+        ]
+      },
+      "$PROJECT/.codex/agents/hands-mechanical.toml": {
+        "contains": [
+          "name = \"hands-mechanical\"",
+          "model = \"gpt-6-luna\""
+        ]
+      },
+      "$PROJECT/.codex/agents/brain-sol.toml": {
+        "contains": [
+          "name = \"brain-sol\"",
+          "model = \"gpt-6.2-sol\""
+        ]
+      },
+      "$PROJECT/.codex/hooks.json": {
+        "contains": [
+          "\"matcher\": \"^(Bash|apply_patch)$\"",
+          "<TMP>/home/.hive/bin/guard.mjs' codex hands-careful,hands-mechanical"
+        ]
+      },
+      "$HOME/.hive/bin/guard.mjs": {
+        "contains": [
+          "export function decide"
+        ]
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

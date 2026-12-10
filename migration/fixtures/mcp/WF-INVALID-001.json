@@ -1,0 +1,33 @@
+{
+  "id": "WF-INVALID-001",
+  "area": "mcp",
+  "contract": "an invalid workflow file is reported by name",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "workflow/bad.md": "no front matter\n"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_workflow",
+      "args": {
+        "name": "bad"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "workflow bad is invalid: missing frontmatter (--- ... ---)"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

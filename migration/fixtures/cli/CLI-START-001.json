@@ -1,0 +1,30 @@
+{
+  "id": "CLI-START-001",
+  "area": "cli",
+  "contract": "start in a project that was never set up fails",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "start"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "not set up here: run npx hive-collab-context <ssh-url> first"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

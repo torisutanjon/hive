@@ -1,0 +1,31 @@
+{
+  "id": "CLI-HELP-001",
+  "area": "cli",
+  "contract": "--help prints usage and exits 0",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "--help"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "usage:",
+    "stdout_not_match": "Context repo SSH URL"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "id": "SEED-QUOTEDKEY-001",
+  "area": "seed",
+  "contract": "a YAML-reserved key is written quoted",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/seed.ts",
+        "$HOME/ctx",
+        "--key",
+        "TRUE"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "files": {
+      "$HOME/ctx/project.md": {
+        "contains": [
+          "ticket_key: \"TRUE\""
+        ]
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

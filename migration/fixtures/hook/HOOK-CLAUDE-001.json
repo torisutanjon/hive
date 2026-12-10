@@ -1,0 +1,31 @@
+{
+  "id": "HOOK-CLAUDE-001",
+  "area": "hook",
+  "contract": "claude: a non-edit tool is allowed",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/hooks/guard.mjs",
+        "claude",
+        "hands-careful,hands-mechanical"
+      ],
+      "stdin": "{\"tool_name\":\"Read\"}"
+    }
+  ],
+  "expect": {
+    "exit": 0
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

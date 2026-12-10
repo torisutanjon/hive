@@ -1,0 +1,36 @@
+{
+  "id": "CLI-PROVIDER-002",
+  "area": "cli",
+  "contract": "provider add refuses a reserved id",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "provider",
+        "add",
+        "claude",
+        "--detect",
+        "/x",
+        "--register",
+        "echo {url}"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "provider id must be lowercase letters, digits and dashes, and not claude or codex"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

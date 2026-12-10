@@ -1,0 +1,31 @@
+{
+  "id": "MCP-WHOAMI-002",
+  "area": "mcp",
+  "contract": "hive_whoami reports shared=false without an origin",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "local",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_whoami",
+      "args": {},
+      "as": "bob"
+    }
+  ],
+  "expect": {
+    "result": {
+      "name": "Bob",
+      "email": "bob@example.com",
+      "shared": false
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

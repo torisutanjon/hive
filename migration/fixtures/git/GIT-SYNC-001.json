@@ -1,0 +1,49 @@
+{
+  "id": "GIT-SYNC-001",
+  "area": "git",
+  "contract": "a write pulls remote commits first, then pushes its own",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "sh",
+        "-c",
+        "git clone -q $ORIGIN $HOME/other && cd $HOME/other && printf '%s' 'remote\n' > remote.md && git add -A && git -c user.name=Bob -c user.email=bob@example.com -c commit.gpgsign=false commit -qm 'remote edit' && git push -q origin main"
+      ]
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "notes/c.md",
+        "content": "C\n",
+        "message": "add c"
+      }
+    }
+  ],
+  "expect": {
+    "files": {
+      "remote.md": "remote\n",
+      "notes/c.md": "C\n"
+    },
+    "git": {
+      "commits_added": 2,
+      "origin_commits_added": 2,
+      "log": [
+        "add c|Ada",
+        "remote edit|Bob"
+      ]
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "id": "GIT-REVERTNOOP-001",
+  "area": "git",
+  "contract": "reverting an already reverted commit returns commit null",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "r.md",
+        "content": "one\n",
+        "message": "add r"
+      },
+      "as": "ada",
+      "save": {
+        "c1": "commit"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "r.md",
+        "content": "two\n",
+        "message": "edit r",
+        "base": "2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806"
+      },
+      "as": "ada",
+      "save": {
+        "c2": "commit"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_revert",
+      "args": {
+        "commit": "{{c2}}"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_revert",
+      "args": {
+        "commit": "{{c2}}"
+      }
+    }
+  ],
+  "expect": {
+    "result": {
+      "reverted": "<SHA>",
+      "commit": null
+    },
+    "files": {
+      "r.md": "one\n"
+    },
+    "git": {
+      "commits_added": 3
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "id": "SRV-ROUTE-001",
+  "area": "mcp",
+  "contract": "a path other than /mcp gets 404",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "local",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "http",
+      "method": "POST",
+      "path": "/nope",
+      "as": "ada"
+    }
+  ],
+  "expect": {
+    "result": {
+      "status": 404,
+      "headers": {},
+      "body": {
+        "error": "not found"
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

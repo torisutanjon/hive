@@ -1,0 +1,37 @@
+{
+  "id": "CLI-PROVIDER-005",
+  "area": "cli",
+  "contract": "provider remove drops the entry",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {
+      "$HOME/.hive/config.json": "{\"contexts\":{},\"projects\":{},\"providers\":{\"acme\":{\"detect\":\"~/.acme\",\"register\":\"echo {url}\"}}}"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "provider",
+        "remove",
+        "acme"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "^acme: removed from Hive \\(its own registration in that agent stays\\)\\n$",
+    "files": {
+      "$HOME/.hive/config.json": "{\n  \"contexts\": {},\n  \"projects\": {},\n  \"providers\": {}\n}\n"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

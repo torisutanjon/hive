@@ -1,0 +1,33 @@
+{
+  "id": "MCP-ERROR-001",
+  "area": "mcp",
+  "contract": "a non-context failure is masked as internal error",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "notes/a.md/x.md",
+        "content": "x",
+        "message": "m"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "internal error"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "id": "GIT-ORIGINDOWN-001",
+  "area": "git",
+  "contract": "an unreachable origin fails the write",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "git",
+        "-C",
+        "$CONTEXT",
+        "remote",
+        "set-url",
+        "origin",
+        "$HOME/missing.git"
+      ]
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "notes/b.md",
+        "content": "B\n",
+        "message": "add b"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "can't reach origin; nothing written"
+    },
+    "files": {
+      "notes/b.md": null
+    },
+    "git": {
+      "commits_added": 0
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

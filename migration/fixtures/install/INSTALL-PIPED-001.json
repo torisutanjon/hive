@@ -1,0 +1,31 @@
+{
+  "id": "INSTALL-PIPED-001",
+  "area": "install",
+  "contract": "KNOWN BUG recorded as-is: piped stdin closes readline before the ticket-key question",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "empty_origin",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ],
+      "stdin": "KEY\n"
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "readline was closed"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "id": "MCP-REVERT-001",
+  "area": "mcp",
+  "contract": "hive_revert adds a revert commit authored by the caller",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "notes/b.md",
+        "content": "B\n",
+        "message": "add b"
+      },
+      "as": "ada",
+      "save": {
+        "c1": "commit"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_revert",
+      "args": {
+        "commit": "{{c1}}"
+      },
+      "as": "bob"
+    }
+  ],
+  "expect": {
+    "result": {
+      "reverted": "<SHA>",
+      "commit": "<SHA>"
+    },
+    "files": {
+      "notes/b.md": null
+    },
+    "git": {
+      "commits_added": 2,
+      "author": "Bob <bob@example.com>",
+      "message": "Revert \"add b\""
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

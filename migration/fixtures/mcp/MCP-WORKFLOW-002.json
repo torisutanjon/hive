@@ -1,0 +1,34 @@
+{
+  "id": "MCP-WORKFLOW-002",
+  "area": "mcp",
+  "contract": "hive_workflow with an unknown name lists the available ones",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "workflow/hello.md": "---\ndescription: Say hello\n---\nHello from Hive.\n",
+      "workflow/start-ticket.md": "---\ndescription: Start work on a ticket\narguments:\n  - name: key\n    description: Ticket key\n    required: true\n---\nRead tickets/{{key}}.md first.\n"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_workflow",
+      "args": {
+        "name": "nope"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "unknown workflow; available: hello, start-ticket"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

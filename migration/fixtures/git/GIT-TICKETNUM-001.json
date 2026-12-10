@@ -1,0 +1,55 @@
+{
+  "id": "GIT-TICKETNUM-001",
+  "area": "git",
+  "contract": "ticket numbers are never reused after a delete",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_new_ticket",
+      "args": {
+        "title": "one"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_delete",
+      "args": {
+        "path": "tickets/HIVE-001.md",
+        "message": "drop"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_new_ticket",
+      "args": {
+        "title": "two"
+      }
+    }
+  ],
+  "expect": {
+    "result": {
+      "key": "HIVE-002",
+      "path": "tickets/HIVE-002.md",
+      "version": "d8d710301c4f8b4f03f2d83ea03b145fe796a2322eb5e9cb5f32ce17028233ea",
+      "commit": "<SHA>"
+    },
+    "files": {
+      "tickets/HIVE-001.md": null,
+      "tickets/HIVE-002.md": "---\ntitle: \"two\"\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# HIVE-002: two\n"
+    },
+    "git": {
+      "commits_added": 3
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

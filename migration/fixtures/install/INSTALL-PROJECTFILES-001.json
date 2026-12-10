@@ -1,0 +1,49 @@
+{
+  "id": "INSTALL-PROJECTFILES-001",
+  "area": "install",
+  "contract": "install writes AGENTS.md, CLAUDE.md and the command stubs, and git-excludes them",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "files": {
+      "$PROJECT/AGENTS.md": {
+        "contains": [
+          "<!-- BEGIN:hive -->",
+          "MCP server `hive-acme-ctx`",
+          "### Tier rules",
+          "<!-- END:hive -->"
+        ]
+      },
+      "$PROJECT/CLAUDE.md": "@AGENTS.md\n",
+      "$PROJECT/.claude/commands/hive-start.md": "Call the `hive_workflow` tool of the `hive-acme-ctx` MCP server with name `start`, then follow the returned instructions.\n",
+      "$PROJECT/.claude/commands/hive-new.md": "Call the `hive_workflow` tool of the `hive-acme-ctx` MCP server with name `new` and {\"title\": \"$ARGUMENTS\"}, then follow the returned instructions.\n",
+      "$PROJECT/.git/info/exclude": {
+        "contains": [
+          "/AGENTS.md",
+          "/CLAUDE.md",
+          "/.claude/commands/hive-start.md"
+        ]
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "id": "GIT-PATHSPEC-001",
+  "area": "git",
+  "contract": "pathspec magic in a file name is literal",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": ":(glob)**",
+        "content": "x\n",
+        "message": "magic"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_delete",
+      "args": {
+        "path": ":(glob)**",
+        "message": "drop magic"
+      }
+    }
+  ],
+  "expect": {
+    "result": {
+      "path": ":(glob)**",
+      "version": null,
+      "commit": "<SHA>"
+    },
+    "files": {
+      "notes/a.md": "Hello World\n",
+      ":(glob)**": null
+    },
+    "git": {
+      "commits_added": 2
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

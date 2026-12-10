@@ -1,0 +1,31 @@
+{
+  "id": "MCP-REVERT-003",
+  "area": "mcp",
+  "contract": "hive_revert rejects a non-hex commit id",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_revert",
+      "args": {
+        "commit": "zzz"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "commit must be a hex commit id"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

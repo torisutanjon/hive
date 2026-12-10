@@ -1,0 +1,30 @@
+{
+  "id": "SEED-KEY-001",
+  "area": "seed",
+  "contract": "seeding without a key into a fresh dir fails",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/seed.ts",
+        "$HOME/ctx"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "--key is required: the ticket key for this context repo, e\\.g\\. --key HIVE"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

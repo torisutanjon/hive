@@ -1,0 +1,27 @@
+{
+  "id": "MCP-SERVERINFO-001",
+  "area": "mcp",
+  "contract": "serverInfo is hive 0.0.0",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_server_info"
+    }
+  ],
+  "expect": {
+    "result": {
+      "name": "hive",
+      "version": "0.0.0"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

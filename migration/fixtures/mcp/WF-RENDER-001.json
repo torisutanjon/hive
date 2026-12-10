@@ -1,0 +1,33 @@
+{
+  "id": "WF-RENDER-001",
+  "area": "mcp",
+  "contract": "declared placeholders are replaced and undeclared ones stay literal",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "workflow/render.md": "---\ndescription: Render\narguments:\n  - name: a\n---\nA={{a}} B={{b}} C={{ a }}\n"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_workflow",
+      "args": {
+        "name": "render",
+        "args": {
+          "a": "x"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": "A=x B={{b}} C=x\n"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

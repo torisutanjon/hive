@@ -1,0 +1,32 @@
+{
+  "id": "HOOK-CODEX-001",
+  "area": "hook",
+  "contract": "codex: apply_patch by the brain is denied",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/hooks/guard.mjs",
+        "codex",
+        "hands-careful,hands-mechanical"
+      ],
+      "stdin": "{\"tool_name\":\"apply_patch\",\"tool_input\":{}}"
+    }
+  ],
+  "expect": {
+    "exit": 2,
+    "stderr_match": "Hive: the brain plans; dispatch edits to hands-careful or hands-mechanical"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

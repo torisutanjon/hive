@@ -1,0 +1,46 @@
+{
+  "id": "TIERS-CUSTOM-001",
+  "area": "tiers",
+  "contract": "a user provider registers by command in advisory mode",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "$HOME/.acme/.keep": "",
+      "$HOME/.hive/config.json": "{\"contexts\":{},\"projects\":{},\"providers\":{\"acme\":{\"detect\":\"~/.acme\",\"register\":\"printf %s {url} > \\\"$HOME/acme.out\\\"\"}}}"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "acme: registered \\(advisory mode: role rules in AGENTS\\.md, no guard\\)",
+    "files": {
+      "$HOME/acme.out": {
+        "contains": [
+          "http://127.0.0.1:"
+        ]
+      },
+      "$PROJECT/AGENTS.md": {
+        "contains": [
+          "### Tier rules"
+        ]
+      },
+      "$PROJECT/.claude/settings.local.json": null
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

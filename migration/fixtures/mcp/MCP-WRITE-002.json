@@ -1,0 +1,39 @@
+{
+  "id": "MCP-WRITE-002",
+  "area": "mcp",
+  "contract": "hive_write without base on an existing file fails and changes nothing",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "notes/a.md",
+        "content": "x",
+        "message": "m"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "file exists; pass base (its current version) to overwrite"
+    },
+    "files": {
+      "notes/a.md": "Hello World\n"
+    },
+    "git": {
+      "commits_added": 0
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}
