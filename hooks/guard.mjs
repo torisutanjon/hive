@@ -3,7 +3,7 @@ import { argv, exit, stderr } from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 const EDIT_TOOLS = {
-  claude: ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash'],
+  claude: ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell', 'Monitor'],
   codex: ['Bash', 'apply_patch'],
 };
 const GIT_READ = ['status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'];

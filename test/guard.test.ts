@@ -88,6 +88,15 @@ const rows: Array<[string, 'claude' | 'codex', unknown, 'allow' | 'deny']> = [
   ['claude brain-opus rm', 'claude', bash('rm -rf x', { agent_type: 'brain-opus' }), 'deny'],
   ['claude brain-opus git log', 'claude', bash('git log --oneline -5', { agent_type: 'brain-opus' }), 'allow'],
   ['codex Edit is not a codex edit tool', 'codex', claude('Edit'), 'allow'],
+  ['claude PowerShell brain write', 'claude', claude('PowerShell', { tool_input: { command: 'Set-Content x hi' } }), 'deny'],
+  ['claude PowerShell brain read-looking', 'claude', claude('PowerShell', { tool_input: { command: 'Get-ChildItem' } }), 'deny'],
+  ['claude Monitor brain', 'claude', claude('Monitor', { tool_input: { command: 'tail -f log' } }), 'deny'],
+  ['claude PowerShell careful hand', 'claude', claude('PowerShell', { tool_input: { command: 'Set-Content x hi' }, agent_type: 'hands-careful' }), 'allow'],
+  ['claude Monitor careful hand', 'claude', claude('Monitor', { tool_input: { command: 'tail -f log' }, agent_type: 'hands-careful' }), 'allow'],
+  ['claude plugin-prefixed hands role Edit', 'claude', claude('Edit', { agent_type: 'plugin:hands-careful' }), 'deny'],
+  ['codex unified exec brain sed -i', 'codex', codex('Bash', { command: 'sed -i s/a/b/ f' }), 'deny'],
+  ['codex unified exec brain ls', 'codex', codex('Bash', { command: 'ls' }), 'allow'],
+  ['codex unified exec careful sed -i', 'codex', codex('Bash', { command: 'sed -i s/a/b/ f' }, { agent_type: 'hands-careful' }), 'allow'],
 ];
 
 describe('decide', () => {
@@ -130,6 +139,12 @@ describe('guard process', () => {
     const args = ['codex', 'hands-careful,hands-mechanical'];
     expect(runWith(args, JSON.stringify(codex('apply_patch', {}))).status).toBe(2);
     expect(runWith(args, JSON.stringify(codex('apply_patch', {}, { agent_type: 'hands-careful' }))).status).toBe(0);
+  });
+
+  test('claude PowerShell brain payload exits 2 with the Hive message', () => {
+    const r = run('{"tool_name":"PowerShell","tool_input":{"command":"Set-Content x hi"}}');
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('Hive:');
   });
 
   test('empty hands list never matches an empty agent_type', () => {
