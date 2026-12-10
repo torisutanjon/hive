@@ -6,6 +6,9 @@ import { request } from 'node:http';
 import { createServer as netServer } from 'node:net';
 import { cpus, platform, release, tmpdir, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
+import process from 'node:process';
+import { setTimeout, clearTimeout } from 'node:timers';
+import console from 'node:console';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -24,9 +27,8 @@ const mk = (p) => {
   return d;
 };
 const cleanEnv = (extra = {}) => {
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
-  for (const k of Object.keys(env)) if (k.startsWith('HIVE_') || k === 'PORT') delete env[k];
-  return { ...env, ...extra };
+  const kept = Object.entries(process.env).filter(([k]) => !k.startsWith('HIVE_') && k !== 'PORT');
+  return { ...Object.fromEntries(kept), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...extra };
 };
 const git = (cwd, args, env = {}) =>
   execFileSync('git', ['-c', 'user.name=Seed', '-c', 'user.email=seed@x', '-c', 'commit.gpgsign=false', ...args], { cwd, env: cleanEnv(env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
