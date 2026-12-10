@@ -32,6 +32,7 @@ Defaults: the brain runs on `sonnet` (Claude) or `gpt-6.1-terra` (Codex). Each a
 
 Guard limits:
 
+- The guard is a role check, not a sandbox. Its read-only allowlist includes the project's test, lint and type-check commands, and those run project code.
 - The guard covers only `Edit`, `Write`, `NotebookEdit`, `MultiEdit` and `Bash` on Claude, and `Bash` and `apply_patch` on Codex. It does not cover MCP tools.
 - The Codex sandbox is not per-agent, so `brain-sol` is read-only only through the guard.
 - A guard of your own in `~/.claude/settings.json` replaces Hive's on Claude.
