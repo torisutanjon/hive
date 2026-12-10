@@ -293,9 +293,9 @@ class World {
       expect(out.error?.code, where).toBe(e.error.code);
       if (e.error.message !== undefined) expect(msg, where).toBe(e.error.message);
       if (e.error.message_match !== undefined) expect(msg, where).toMatch(new RegExp(e.error.message_match));
-    } else if (e.result !== undefined) {
+    } else {
       expect(out.error?.message, `${where}: unexpected tool error`).toBeUndefined();
-      expect(this.norm(out.result as Json), where).toEqual(e.result);
+      if (e.result !== undefined) expect(this.norm(out.result as Json), where).toEqual(e.result);
     }
     if (e.exit !== undefined) expect(out.exit, `${where}: exit (stderr: ${out.stderr})`).toBe(e.exit);
     if (e.stdout_match !== undefined) expect(this.norm(out.stdout ?? '') as string, where).toMatch(new RegExp(e.stdout_match));

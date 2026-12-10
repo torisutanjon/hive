@@ -16,6 +16,7 @@ Agents, scripts and `AGENTS.md` blocks call the v1 tool names (`hive_whoami`, `h
 - npm `hive-collab-context` stays the v1 channel; 2.0 is distributed through GitHub Releases (ADR 0002, 0007).
 - The contract fixtures are the acceptance suite: a Rust runner replays the same JSON (`migration/fixtures/README.md`); `migrate` rows keep their fixture as the legacy record and gain a 2.0 expectation.
 - A `preserve` row may change only through a new ADR.
+- The one `migrate` row that fixes a v1 bug is INSTALL-PIPED-001 (piped stdin closes readline before the ticket-key question). 2.0 takes the key from a flag or stdin without racing the clone; the v1 fixture stays as the legacy record and gains a 2.0 expectation.
 
 ## Alternatives considered
 
