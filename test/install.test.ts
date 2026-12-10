@@ -560,6 +560,55 @@ describe('tiers', () => {
     expect(lines).toContain('skipped .claude/agents/brain-opus.md: symlink or not a regular file');
   });
 
+  const fakeVersion = (out: string | null): void => {
+    writeFileSync(join(fakeBin, 'claude'), `#!/bin/sh\n[ "$1" = --version ] && ${out === null ? 'exit 1' : `{ echo '${out}'; exit 0; }`}\nexit 0\n`);
+    chmodSync(join(fakeBin, 'claude'), 0o755);
+  };
+  const claudeHook = (): Array<Record<string, unknown>> =>
+    (JSON.parse(read('.claude/settings.local.json')) as { hooks: { PreToolUse: Array<{ hooks: Array<Record<string, unknown>> }> } }).hooks.PreToolUse.flatMap((e) => e.hooks).filter((h) => String(h.command).includes('guard.mjs'));
+  const LOW = 'below 2.1.295, so the guard fails open if it crashes or times out; upgrade Claude Code';
+
+  test('Claude Code 2.1.337 gets onFailure block', async () => {
+    const env = setup();
+    fakeVersion('2.1.337 (Claude Code)');
+    await install(URL_, mkIo(env));
+    expect(claudeHook()).toEqual([{ type: 'command', command: `${guard()} claude hands-careful,hands-mechanical`, onFailure: 'block' }]);
+    expect(lines.some((l) => l.includes(LOW))).toBe(false);
+  });
+
+  test('Claude Code 2.1.200 gets no onFailure and a warning', async () => {
+    const env = setup();
+    fakeVersion('2.1.200 (Claude Code)');
+    await install(URL_, mkIo(env));
+    expect(claudeHook()[0]).not.toHaveProperty('onFailure');
+    expect(lines).toContain(`Claude Code 2.1.200: ${LOW}`);
+  });
+
+  test('a failing claude --version gets no onFailure and an unknown warning', async () => {
+    const env = setup();
+    fakeVersion(null);
+    await install(URL_, mkIo(env));
+    expect(claudeHook()[0]).not.toHaveProperty('onFailure');
+    expect(lines).toContain(`Claude Code unknown: ${LOW}`);
+  });
+
+  test('upgrades a HIVE-036 Claude hook: one Hive hook with new matcher and onFailure, foreign kept, byte-identical rerun', async () => {
+    const env = setup();
+    fakeVersion('2.1.337 (Claude Code)');
+    mkdirSync(join(project, '.claude'));
+    const cmd = `${guard()} claude hands-careful,hands-mechanical`;
+    writeFileSync(join(project, '.claude/settings.local.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Edit|Write|NotebookEdit|MultiEdit|Bash', hooks: [{ type: 'command', command: 'foreign' }, { type: 'command', command: cmd }] }] } }));
+    await install(URL_, mkIo(env));
+    const once = read('.claude/settings.local.json');
+    const pre = (JSON.parse(once) as { hooks: { PreToolUse: Array<{ matcher: string; hooks: unknown[] }> } }).hooks.PreToolUse;
+    expect(pre).toEqual([
+      { matcher: 'Edit|Write|NotebookEdit|MultiEdit|Bash', hooks: [{ type: 'command', command: 'foreign' }] },
+      { matcher: 'Edit|Write|NotebookEdit|MultiEdit|Bash|PowerShell|Monitor', hooks: [{ type: 'command', command: cmd, onFailure: 'block' }] },
+    ]);
+    await install(URL_, mkIo(envFor([[URL_, remote]])));
+    expect(read('.claude/settings.local.json')).toBe(once);
+  });
+
   test('upgrades a v1 install idempotently', async () => {
     const env = setup();
     const [claude, codex] = PROVIDERS;

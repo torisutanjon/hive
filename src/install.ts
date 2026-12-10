@@ -98,6 +98,18 @@ export async function ensureContext(dir: string, io: Io): Promise<string> {
 }
 
 const CLAUDE_FAILED = 'could not register';
+const MIN_FAIL_CLOSED = [2, 1, 295];
+
+// onFailure: "block" needs Claude Code 2.1.295+; older versions ignore it and fail open
+async function claudeFailClosed(io: Io): Promise<boolean> {
+  const out = await exec('claude', ['--version'], { env: io.env }).then((r) => r.stdout, () => '');
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(out);
+  const v = m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [];
+  const i = v.findIndex((n, k) => n !== MIN_FAIL_CLOSED[k]);
+  const ok = v.length > 0 && (i < 0 || (v[i] as number) > (MIN_FAIL_CLOSED[i] as number));
+  if (!ok) io.log(`Claude Code ${m ? m[0] : 'unknown'}: below 2.1.295, so the guard fails open if it crashes or times out; upgrade Claude Code`);
+  return ok;
+}
 
 export async function registerClaude(io: Io, root: string, name: string, url: string, token: string): Promise<string | null> {
   if (!existsSync(join(io.home, '.claude'))) return null;
@@ -366,7 +378,8 @@ export async function install(url: string, io: Io): Promise<void> {
     for (const p of providers) {
       const skip = p.id === 'claude' && own;
       if (skip) io.log('Claude: your own guard is active; Hive guard not added');
-      extra.push(...p.files({ home: io.home, guard: skip ? null : guardCommand(p, io.home), failClosed: false }));
+      const failClosed = p.id === 'claude' && !skip && (await claudeFailClosed(io));
+      extra.push(...p.files({ home: io.home, guard: skip ? null : guardCommand(p, io.home), failClosed }));
       if (p.id === 'codex') io.log('Codex: run /hooks once in this project to trust the Hive guard');
     }
   }
