@@ -36,6 +36,7 @@ describe('ci workflow', () => {
     }
     const checkout = steps.find((s) => s.uses?.startsWith('actions/checkout@v'));
     expect(checkout?.with?.['persist-credentials']).toBe(false);
+    expect(checkout?.with?.['fetch-depth']).toBe(0);
     const node = steps.find((s) => s.uses?.startsWith('actions/setup-node@v'));
     expect(String(node?.with?.['node-version'])).toBe('22');
   });

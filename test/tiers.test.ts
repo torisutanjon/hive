@@ -7,11 +7,15 @@ import { describe, expect, test } from 'vitest';
 import { DESC, ESCALATION_DESC, guardCommand, HANDS, PROVIDERS, TIER_RULES, type FileSpec, type Provider } from '../src/tiers.ts';
 
 const [claude, codex] = PROVIDERS as [Provider, Provider];
-const spec = (p: Provider, rel: string, guard: string | null = "node '/h/.hive/bin/guard.mjs' t"): FileSpec => {
-  const f = p.files({ home: '/h', guard }).find((x) => x.rel === rel);
+const spec = (p: Provider, rel: string, guard: string | null = "node '/h/.hive/bin/guard.mjs' t", failClosed = false): FileSpec => {
+  const f = p.files({ home: '/h', guard, failClosed }).find((x) => x.rel === rel);
   if (!f) throw new Error(`no ${rel}`);
   return f;
 };
+
+const GUARD = "node '/h/.hive/bin/guard.mjs' t";
+const MATCHER = 'Edit|Write|NotebookEdit|MultiEdit|Bash|PowerShell|Monitor';
+const OLD = 'Edit|Write|NotebookEdit|MultiEdit|Bash';
 
 describe('claude files', () => {
   test('hands agents carry the aliases', () => {
@@ -38,6 +42,36 @@ describe('claude files', () => {
     const again = f.next(f.next(cur));
     expect(again).toBe(f.next(cur));
     expect(f.next('')).toContain('"model": "sonnet"');
+  });
+
+  test('generated hook has the full matcher, and onFailure block only when failClosed', () => {
+    const hook = (failClosed: boolean): unknown => (JSON.parse(spec(claude, '.claude/settings.local.json', GUARD, failClosed).next('')) as { hooks: { PreToolUse: unknown[] } }).hooks.PreToolUse;
+    expect(hook(true)).toEqual([{ matcher: MATCHER, hooks: [{ type: 'command', command: GUARD, onFailure: 'block' }] }]);
+    expect(hook(false)).toEqual([{ matcher: MATCHER, hooks: [{ type: 'command', command: GUARD }] }]);
+  });
+
+  test('upgrade from the HIVE-036 state: one Hive hook, foreign kept in the shared entry, idempotent', () => {
+    const f = spec(claude, '.claude/settings.local.json', GUARD, true);
+    const foreign = { type: 'command', command: 'foreign' };
+    const cur = JSON.stringify({ hooks: { PreToolUse: [{ matcher: OLD, hooks: [foreign, { type: 'command', command: GUARD }] }] } });
+    const out = f.next(cur);
+    expect((JSON.parse(out) as { hooks: { PreToolUse: unknown[] } }).hooks.PreToolUse).toEqual([
+      { matcher: OLD, hooks: [foreign] },
+      { matcher: MATCHER, hooks: [{ type: 'command', command: GUARD, onFailure: 'block' }] },
+    ]);
+    expect(f.next(out)).toBe(out);
+  });
+
+  test('same command and matcher but no onFailure gains it; failClosed false removes it', () => {
+    const on = spec(claude, '.claude/settings.local.json', GUARD, true);
+    const off = spec(claude, '.claude/settings.local.json', GUARD, false);
+    const plain = JSON.stringify({ hooks: { PreToolUse: [{ matcher: MATCHER, hooks: [{ type: 'command', command: GUARD }] }] } });
+    const gained = on.next(plain);
+    expect(gained).toContain('"onFailure": "block"');
+    expect(gained.match(/guard\.mjs/g)).toHaveLength(1);
+    const dropped = off.next(gained);
+    expect(dropped).not.toContain('onFailure');
+    expect(dropped.match(/guard\.mjs/g)).toHaveLength(1);
   });
 
   test('no guard: model only; invalid JSON is not owned and stays unchanged', () => {
@@ -74,7 +108,7 @@ describe('codex files', () => {
     expect(out.hooks.PreToolUse.map((e) => e.matcher)).toEqual(['x', '^(Bash|apply_patch)$']);
     expect(out.hooks.Stop).toEqual([]);
     expect(f.next(f.next(cur))).toBe(f.next(cur));
-    expect(codex.files({ home: '/h', guard: null }).some((x) => x.rel === '.codex/hooks.json')).toBe(false);
+    expect(codex.files({ home: '/h', guard: null, failClosed: false }).some((x) => x.rel === '.codex/hooks.json')).toBe(false);
   });
 });
 
@@ -113,7 +147,7 @@ const hiveCmds = (f: FileSpec, input: unknown): Array<[string, string]> =>
 const hook = (command: string): object => ({ type: 'command', command });
 
 describe.each([
-  ['claude', claude, '.claude/settings.local.json', 'Edit|Write|NotebookEdit|MultiEdit|Bash', "node '/h/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical"],
+  ['claude', claude, '.claude/settings.local.json', 'Edit|Write|NotebookEdit|MultiEdit|Bash|PowerShell|Monitor', "node '/h/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical"],
   ['codex', codex, '.codex/hooks.json', '^(Bash|apply_patch)$', NEW],
 ] as const)('setGuard matcher and duplicates (%s)', (_n, p, rel, matcher, cmd) => {
   const f = spec(p, rel, cmd);

@@ -3,6 +3,7 @@
   "area": "tiers",
   "contract": "built-in providers write their agents, models and guard hooks",
   "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "updated_by": "HIVE-037",
   "setup": {
     "context": "basic",
     "files": {
@@ -45,7 +46,7 @@
       "$PROJECT/.claude/settings.local.json": {
         "contains": [
           "\"model\": \"sonnet\"",
-          "\"matcher\": \"Edit|Write|NotebookEdit|MultiEdit|Bash\"",
+          "\"matcher\": \"Edit|Write|NotebookEdit|MultiEdit|Bash|PowerShell|Monitor\"",
           "<TMP>/home/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical"
         ]
       },

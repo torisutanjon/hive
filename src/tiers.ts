@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 export type Tier = 'brain' | 'escalation' | 'careful' | 'mechanical';
 export type FileSpec = { rel: string; next: (cur: string) => string; owned?: (cur: string) => boolean };
-export type Provider = { id: 'claude' | 'codex'; detect(home: string): boolean; models: Record<Tier, string>; files(o: { home: string; guard: string | null }): FileSpec[] };
+export type Provider = { id: 'claude' | 'codex'; detect(home: string): boolean; models: Record<Tier, string>; files(o: { home: string; guard: string | null; failClosed: boolean }): FileSpec[] };
 
 export const HANDS = ['hands-careful', 'hands-mechanical'] as const;
 
@@ -68,12 +68,16 @@ const jsonMerge = (cur: string, edit: (o: Obj) => boolean): string => {
   return o !== null && edit(o) ? `${JSON.stringify(o, null, 2)}\n` : cur;
 };
 
+const CLAUDE_MATCHER = 'Edit|Write|NotebookEdit|MultiEdit|Bash|PowerShell|Monitor';
+
 const HIVE_GUARD = '.hive/bin/guard.mjs';
 const isHive = (h: unknown): h is Obj => isObj(h) && typeof h.command === 'string' && h.command.includes(HIVE_GUARD);
 
-// Keeps exactly one Hive guard hook: this command under this matcher. Removes every other Hive guard hook
-// (stale argv, duplicate, wrong matcher) and leaves all other hooks and already-empty entries alone.
-const setGuard = (o: Obj, matcher: string, command: string): boolean => {
+const sameExtra = (h: Obj, extra: Obj): boolean => (extra.onFailure ?? undefined) === (h.onFailure ?? undefined);
+
+// Keeps exactly one Hive guard hook: this command and onFailure under this matcher. Removes every other Hive guard hook
+// (stale argv, duplicate, wrong matcher, missing or unwanted onFailure) and leaves all other hooks and already-empty entries alone.
+const setGuard = (o: Obj, matcher: string, command: string, extra: Obj = {}): boolean => {
   const hooks = o.hooks === undefined ? (o.hooks = {} as Obj) : o.hooks;
   if (!isObj(hooks)) return false;
   const pre = hooks.PreToolUse === undefined ? (hooks.PreToolUse = [] as unknown[]) : hooks.PreToolUse;
@@ -88,7 +92,7 @@ const setGuard = (o: Obj, matcher: string, command: string): boolean => {
     }
     const list = e.hooks.filter((h) => {
       if (!isHive(h)) return true;
-      if (!kept && e.matcher === matcher && h.command === command) return (kept = true);
+      if (!kept && e.matcher === matcher && h.command === command && sameExtra(h, extra)) return (kept = true);
       changed = true;
       return false;
     });
@@ -96,7 +100,7 @@ const setGuard = (o: Obj, matcher: string, command: string): boolean => {
     else if (list.length > 0) out.push({ ...e, hooks: list });
   }
   if (!kept) {
-    out.push({ matcher, hooks: [{ type: 'command', command }] });
+    out.push({ matcher, hooks: [{ type: 'command', command, ...extra }] });
     changed = true;
   }
   if (changed) pre.splice(0, pre.length, ...out);
@@ -148,7 +152,7 @@ export const PROVIDERS: Provider[] = [
     id: 'claude',
     detect: (home) => existsSync(join(home, '.claude')),
     models: { brain: 'sonnet', escalation: 'opus', careful: 'sonnet', mechanical: 'haiku' },
-    files: ({ guard }) => [
+    files: ({ guard, failClosed }) => [
       claudeAgent('careful', 'sonnet'),
       claudeAgent('mechanical', 'haiku'),
       claudeBrain('opus'),
@@ -158,7 +162,7 @@ export const PROVIDERS: Provider[] = [
           jsonMerge(cur, (o) => {
             let changed = false;
             if (o.model !== 'sonnet') [o.model, changed] = ['sonnet', true];
-            if (guard !== null && setGuard(o, 'Edit|Write|NotebookEdit|MultiEdit|Bash', guard)) changed = true;
+            if (guard !== null && setGuard(o, CLAUDE_MATCHER, guard, failClosed ? { onFailure: 'block' } : {})) changed = true;
             return changed;
           }),
         owned: validJson,
