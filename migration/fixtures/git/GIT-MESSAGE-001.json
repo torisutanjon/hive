@@ -1,0 +1,39 @@
+{
+  "id": "GIT-MESSAGE-001",
+  "area": "git",
+  "contract": "a blank commit message is rejected",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "notes/b.md",
+        "content": "B\n",
+        "message": "  "
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "message must not be empty"
+    },
+    "files": {
+      "notes/b.md": null
+    },
+    "git": {
+      "commits_added": 0
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

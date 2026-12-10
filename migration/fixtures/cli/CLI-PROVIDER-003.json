@@ -1,0 +1,32 @@
+{
+  "id": "CLI-PROVIDER-003",
+  "area": "cli",
+  "contract": "provider remove of an unknown id fails",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "provider",
+        "remove",
+        "ghost"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 1,
+    "stderr_match": "no provider ghost"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

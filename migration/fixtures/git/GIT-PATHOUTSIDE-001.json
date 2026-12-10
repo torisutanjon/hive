@@ -1,0 +1,31 @@
+{
+  "id": "GIT-PATHOUTSIDE-001",
+  "area": "git",
+  "contract": "a path escaping the root is refused",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_read",
+      "args": {
+        "path": "../x"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "path outside the context repo"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

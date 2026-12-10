@@ -1,0 +1,48 @@
+{
+  "id": "INSTALL-REGISTER-001",
+  "area": "install",
+  "contract": "install registers the server with Claude Code and Codex",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "$HOME/.claude/.keep": "",
+      "$HOME/.codex/.keep": ""
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/src/cli.ts",
+        "git@github.com:acme/ctx.git"
+      ]
+    }
+  ],
+  "expect": {
+    "exit": 0,
+    "stdout_match": "Claude Code: registered hive-acme-ctx\\n[\\s\\S]*Codex: registered hive-acme-ctx\\n",
+    "files": {
+      "$HOME/calls.log": {
+        "contains": [
+          "claude mcp get hive-acme-ctx",
+          "claude mcp add --transport http -s local hive-acme-ctx http://127.0.0.1:",
+          "/mcp --header Authorization: Bearer "
+        ]
+      },
+      "$HOME/.codex/config.toml": {
+        "contains": [
+          "[mcp_servers.hive-acme-ctx]",
+          "/mcp\"\nhttp_headers = { Authorization = \"Bearer "
+        ]
+      }
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

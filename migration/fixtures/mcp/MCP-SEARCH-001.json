@@ -1,0 +1,34 @@
+{
+  "id": "MCP-SEARCH-001",
+  "area": "mcp",
+  "contract": "hive_search is case-insensitive and returns path, line, text",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_search",
+      "args": {
+        "query": "hello"
+      }
+    }
+  ],
+  "expect": {
+    "result": [
+      {
+        "path": "notes/a.md",
+        "line": 1,
+        "text": "Hello World"
+      }
+    ]
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

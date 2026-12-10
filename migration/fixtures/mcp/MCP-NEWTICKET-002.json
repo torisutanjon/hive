@@ -1,0 +1,34 @@
+{
+  "id": "MCP-NEWTICKET-002",
+  "area": "mcp",
+  "contract": "hive_new_ticket rejects a multi-line title",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_new_ticket",
+      "args": {
+        "title": "a\nb"
+      }
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "title must be one non-empty line of at most 200 characters"
+    },
+    "git": {
+      "commits_added": 0
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

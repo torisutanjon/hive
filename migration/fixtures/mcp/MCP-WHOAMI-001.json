@@ -1,0 +1,30 @@
+{
+  "id": "MCP-WHOAMI-001",
+  "area": "mcp",
+  "contract": "hive_whoami returns the caller and shared=true with an origin",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_whoami",
+      "args": {}
+    }
+  ],
+  "expect": {
+    "result": {
+      "name": "Ada",
+      "email": "ada@example.com",
+      "shared": true
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}
