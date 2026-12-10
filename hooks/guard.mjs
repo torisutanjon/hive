@@ -33,14 +33,18 @@ export function readOnly(cmd) {
   return segs.length > 0 && segs.every(segmentReadOnly);
 }
 
-/** @param {'claude'|'codex'} provider @param {string[]} hands @param {any} input @returns {'allow'|'deny'} */
+/**
+ * Callers are identified by role (`agent_type`) for both providers; `model` never grants mutation.
+ * Unknown, empty or non-string callers are denied.
+ * @param {'claude'|'codex'} provider @param {string[]} hands role names allowed to mutate @param {any} input @returns {'allow'|'deny'}
+ */
 export function decide(provider, hands, input) {
   const tool = input?.tool_name;
   const edits = EDIT_TOOLS[provider];
   if (!edits) return 'deny';
   if (!edits.includes(tool)) return 'allow';
-  const caller = provider === 'claude' ? input.agent_type : input.model;
-  if (typeof caller === 'string' && hands.includes(caller)) return 'allow';
+  const caller = input?.agent_type;
+  if (typeof caller === 'string' && caller !== '' && hands.includes(caller)) return 'allow';
   if (tool === 'Bash' && readOnly(input.tool_input?.command)) return 'allow';
   return 'deny';
 }
@@ -53,7 +57,7 @@ if (argv[1] && realpathSync(argv[1]) === realpathSync(fileURLToPath(import.meta.
     // unparseable: treat as an edit by an unknown caller
     input = { tool_name: 'Bash' };
   }
-  const hands = (argv[3] ?? '').split(',');
+  const hands = (argv[3] ?? '').split(',').filter((h) => h !== '');
   if (decide(/** @type {'claude'|'codex'} */ (argv[2]), hands, input) === 'deny') {
     stderr.write('Hive: the brain plans; dispatch edits to hands-careful or hands-mechanical\n');
     exit(2);

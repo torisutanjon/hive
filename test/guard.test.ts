@@ -4,8 +4,20 @@ import { describe, expect, test } from 'vitest';
 import { decide, readOnly } from '../hooks/guard.mjs';
 
 const HANDS = ['hands-careful', 'hands-mechanical'];
-const CODEX_HANDS = ['gpt-6.1-terra', 'gpt-6-luna'];
 const claude = (tool_name: string, extra: object = {}): unknown => ({ tool_name, ...extra });
+const codex = (tool_name: string, tool_input: object, extra: object = {}): unknown => ({
+  cwd: '/p',
+  hook_event_name: 'PreToolUse',
+  model: 'gpt-6.1-terra',
+  permission_mode: 'default',
+  session_id: 's',
+  tool_input,
+  tool_name,
+  tool_use_id: 't',
+  transcript_path: null,
+  turn_id: 'u',
+  ...extra,
+});
 const bash = (command: string, extra: object = {}): unknown => ({ tool_name: 'Bash', tool_input: { command }, ...extra });
 
 const rows: Array<[string, 'claude' | 'codex', unknown, 'allow' | 'deny']> = [
@@ -55,18 +67,32 @@ const rows: Array<[string, 'claude' | 'codex', unknown, 'allow' | 'deny']> = [
   ['missing tool_name', 'claude', {}, 'allow'],
   ['null input', 'claude', null, 'allow'],
   ['bash without command', 'claude', { tool_name: 'Bash' }, 'deny'],
-  ['codex apply_patch sol', 'codex', { tool_name: 'apply_patch', model: 'gpt-6.2-sol' }, 'deny'],
-  ['codex apply_patch terra', 'codex', { tool_name: 'apply_patch', model: 'gpt-6.1-terra' }, 'allow'],
-  ['codex Bash grep', 'codex', bash('grep -rn x src', { model: 'gpt-6.2-sol' }), 'allow'],
-  ['codex Bash sed -i', 'codex', bash('sed -i s/a/b/ f', { model: 'gpt-6.2-sol' }), 'deny'],
-  ['codex Bash sed -i luna', 'codex', bash('sed -i s/a/b/ f', { model: 'gpt-6-luna' }), 'allow'],
-  ['codex ignores agent_type', 'codex', { tool_name: 'apply_patch', agent_type: 'hands-careful', model: 'gpt-6.2-sol' }, 'deny'],
+  ['codex terra brain apply_patch', 'codex', codex('apply_patch', {}), 'deny'],
+  ['codex terra brain sed -i', 'codex', codex('Bash', { command: 'sed -i s/a/b/ f' }), 'deny'],
+  ['codex terra brain redirect', 'codex', codex('Bash', { command: 'echo x > f' }), 'deny'],
+  ['codex terra brain grep', 'codex', codex('Bash', { command: 'grep -rn x src' }), 'allow'],
+  ['codex careful apply_patch', 'codex', codex('apply_patch', {}, { agent_type: 'hands-careful' }), 'allow'],
+  ['codex careful sed -i', 'codex', codex('Bash', { command: 'sed -i s/a/b/ f' }, { agent_type: 'hands-careful' }), 'allow'],
+  ['codex mechanical apply_patch', 'codex', codex('apply_patch', {}, { agent_type: 'hands-mechanical', model: 'gpt-6-luna' }), 'allow'],
+  ['codex mechanical rm', 'codex', codex('Bash', { command: 'rm x' }, { agent_type: 'hands-mechanical', model: 'gpt-6-luna' }), 'allow'],
+  ['codex sol brain apply_patch', 'codex', codex('apply_patch', {}, { agent_type: 'brain-sol', model: 'gpt-6.2-sol' }), 'deny'],
+  ['codex sol brain sed -i', 'codex', codex('Bash', { command: 'sed -i s/a/b/ f' }, { agent_type: 'brain-sol', model: 'gpt-6.2-sol' }), 'deny'],
+  ['codex sol brain git status', 'codex', codex('Bash', { command: 'git status' }, { agent_type: 'brain-sol', model: 'gpt-6.2-sol' }), 'allow'],
+  ['codex agent_type worker on terra', 'codex', codex('apply_patch', {}, { agent_type: 'worker' }), 'deny'],
+  ['codex agent_type is a model name', 'codex', codex('apply_patch', {}, { agent_type: 'gpt-6.1-terra' }), 'deny'],
+  ['codex agent_type non-string', 'codex', codex('apply_patch', {}, { agent_type: 123 }), 'deny'],
+  ['claude brain-opus Edit', 'claude', claude('Edit', { agent_type: 'brain-opus' }), 'deny'],
+  ['claude brain-opus Write', 'claude', claude('Write', { agent_type: 'brain-opus' }), 'deny'],
+  ['claude brain-opus NotebookEdit', 'claude', claude('NotebookEdit', { agent_type: 'brain-opus' }), 'deny'],
+  ['claude brain-opus MultiEdit', 'claude', claude('MultiEdit', { agent_type: 'brain-opus' }), 'deny'],
+  ['claude brain-opus rm', 'claude', bash('rm -rf x', { agent_type: 'brain-opus' }), 'deny'],
+  ['claude brain-opus git log', 'claude', bash('git log --oneline -5', { agent_type: 'brain-opus' }), 'allow'],
   ['codex Edit is not a codex edit tool', 'codex', claude('Edit'), 'allow'],
 ];
 
 describe('decide', () => {
   test.each(rows)('%s', (_n, provider, input, want) => {
-    expect(decide(provider, provider === 'claude' ? HANDS : CODEX_HANDS, input)).toBe(want);
+    expect(decide(provider, HANDS, input)).toBe(want);
   });
 });
 
@@ -78,6 +104,8 @@ describe('readOnly', () => {
 });
 
 describe('guard process', () => {
+  const runWith = (args: string[], input: string): { status: number | null; stderr: string; stdout: string } =>
+    spawnSync(process.execPath, ['hooks/guard.mjs', ...args], { input, encoding: 'utf8' });
   const run = (input: string): { status: number | null; stderr: string; stdout: string } =>
     spawnSync(process.execPath, ['hooks/guard.mjs', 'claude', 'hands-careful,hands-mechanical'], { input, encoding: 'utf8' });
 
@@ -96,5 +124,15 @@ describe('guard process', () => {
   test('allow exits 0 silently', () => {
     const r = run('{"tool_name":"Read"}');
     expect([r.status, r.stderr, r.stdout]).toEqual([0, '', '']);
+  });
+
+  test('codex: apply_patch without agent_type exits 2, with a hands role exits 0', () => {
+    const args = ['codex', 'hands-careful,hands-mechanical'];
+    expect(runWith(args, JSON.stringify(codex('apply_patch', {}))).status).toBe(2);
+    expect(runWith(args, JSON.stringify(codex('apply_patch', {}, { agent_type: 'hands-careful' }))).status).toBe(0);
+  });
+
+  test('empty hands list never matches an empty agent_type', () => {
+    expect(runWith(['claude'], '{"tool_name":"Edit","agent_type":""}').status).toBe(2);
   });
 });
