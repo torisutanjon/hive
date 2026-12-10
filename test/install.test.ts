@@ -3,9 +3,9 @@ import { chmodSync, readdirSync, symlinkSync, existsSync, mkdirSync, mkdtempSync
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
-import { PROVIDERS } from '../src/tiers.ts';
+import { PROVIDERS, type Provider } from '../src/tiers.ts';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { ensureClone, ensureContext, freePort, install, parseSshUrl, readHiveConfig, registerClaude, registerCodex, serverName, startEnv, upsertBlock, upsertCodexTable, writeHiveConfig, writeProjectFiles, type Io } from '../src/install.ts';
 
@@ -454,7 +454,7 @@ describe('install', () => {
 describe('tiers', () => {
   const read = (f: string): string => readFileSync(join(project, f), 'utf8');
   const exclude = (): string[] => read('.git/info/exclude').split('\n');
-  const TIER_FILES = ['.claude/agents/hands-careful.md', '.claude/agents/hands-mechanical.md', '.claude/settings.local.json', '.codex/agents/hands-careful.toml', '.codex/agents/hands-mechanical.toml', '.codex/config.toml', '.codex/hooks.json'];
+  const TIER_FILES = ['.claude/agents/hands-careful.md', '.claude/agents/hands-mechanical.md', '.claude/agents/brain-opus.md', '.claude/settings.local.json', '.codex/agents/hands-careful.toml', '.codex/agents/hands-mechanical.toml', '.codex/agents/brain-sol.toml', '.codex/config.toml', '.codex/hooks.json'];
   const setup = (): NodeJS.ProcessEnv => {
     mkdirSync(join(home, '.claude'));
     mkdirSync(join(home, '.codex'));
@@ -470,9 +470,11 @@ describe('tiers', () => {
     expect(statSync(join(home, '.hive/bin')).mode & 0o777).toBe(0o700);
     expect(statSync(join(home, '.hive/bin/guard.mjs')).mode & 0o777).toBe(0o755);
     expect(read('.claude/agents/hands-careful.md')).toContain('model: sonnet');
+    expect(read('.claude/agents/brain-opus.md')).toContain('model: opus');
+    expect(read('.claude/settings.local.json')).toContain('"model": "sonnet"');
     expect(read('.claude/settings.local.json')).toContain(`${guard()} claude hands-careful,hands-mechanical`);
-    expect(read('.codex/hooks.json')).toContain(`${guard()} codex gpt-6.1-terra,gpt-6-luna`);
-    expect(read('.codex/config.toml')).toBe('model = "gpt-6.2-sol"\n');
+    expect(read('.codex/hooks.json')).toContain(`${guard()} codex hands-careful,hands-mechanical`);
+    expect(read('.codex/config.toml')).toBe('model = "gpt-6.1-terra"\n');
     expect(lines).toContain('Codex: run /hooks once in this project to trust the Hive guard');
     expect(run(project, 'status', '--porcelain')).toBe('');
     const before = TIER_FILES.map(read);
@@ -487,7 +489,7 @@ describe('tiers', () => {
     expect(read('AGENTS.md')).not.toMatch(/opus|sonnet|haiku|gpt-|claude|codex|fable|astra/i);
   });
 
-  test('existing settings and hooks survive; brain model pinned; no duplicate on re-run', async () => {
+  test('existing settings and hooks survive; brain model pinned to the routine default; no duplicate on re-run', async () => {
     const env = setup();
     mkdirSync(join(project, '.claude'));
     writeFileSync(join(project, '.claude/settings.local.json'), JSON.stringify({ permissions: { allow: ['a'] }, model: 'fable', hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'foreign' }] }] } }));
@@ -498,9 +500,9 @@ describe('tiers', () => {
     await install(URL_, mkIo(env));
     const s = JSON.parse(read('.claude/settings.local.json')) as { permissions: unknown; model: string; hooks: { PreToolUse: unknown[] } };
     expect(s.permissions).toEqual({ allow: ['a'] });
-    expect(s.model).toBe('opus');
+    expect(s.model).toBe('sonnet');
     expect(s.hooks.PreToolUse).toHaveLength(2);
-    expect(read('.codex/config.toml')).toBe('model = "gpt-6.2-sol"\n[x]\n');
+    expect(read('.codex/config.toml')).toBe('model = "gpt-6.1-terra"\n[x]\n');
     expect((JSON.parse(read('.codex/hooks.json')) as { hooks: { PreToolUse: unknown[] } }).hooks.PreToolUse).toHaveLength(2);
   });
 
@@ -523,7 +525,7 @@ describe('tiers', () => {
     writeFileSync(join(home, '.claude/settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Edit|Write|Bash', hooks: [{ type: 'command', command: '~/.claude/hooks/brain-hands-guard.sh' }] }] } }));
     await install(URL_, mkIo(env));
     expect(read('.claude/settings.local.json')).not.toContain('hooks');
-    expect(read('.claude/settings.local.json')).toContain('"model": "opus"');
+    expect(read('.claude/settings.local.json')).toContain('"model": "sonnet"');
     expect(lines).toContain('Claude: your own guard is active; Hive guard not added');
     expect(read('.codex/hooks.json')).toContain("guard.mjs' codex");
   });
@@ -545,6 +547,54 @@ describe('tiers', () => {
     expect(readdirSync(out)).toEqual([]);
     expect(lines).toContain('skipped .codex/agents/hands-careful.toml: symlink or not a regular file');
     expect(existsSync(join(project, '.claude/agents/hands-careful.md'))).toBe(true);
+  });
+
+  test('a symlinked .claude/agents dir is skipped', async () => {
+    const env = setup();
+    const out = join(root, 'claudeout');
+    mkdirSync(out);
+    mkdirSync(join(project, '.claude'));
+    symlinkSync(out, join(project, '.claude/agents'));
+    await install(URL_, mkIo(env));
+    expect(readdirSync(out)).toEqual([]);
+    expect(lines).toContain('skipped .claude/agents/brain-opus.md: symlink or not a regular file');
+  });
+
+  test('upgrades a v1 install idempotently', async () => {
+    const env = setup();
+    const [claude, codex] = PROVIDERS;
+    const put = (f: string, text: string): void => {
+      mkdirSync(dirname(join(project, f)), { recursive: true });
+      writeFileSync(join(project, f), text);
+    };
+    const v1 = (p: typeof claude, rel: string): string => (p?.files({ home, guard: null }).find((x) => x.rel === rel)?.next('') ?? '');
+    const foreign = { matcher: 'Bash', hooks: [{ type: 'command', command: 'foreign' }] };
+    put('.claude/settings.local.json', JSON.stringify({ model: 'opus', permissions: { allow: ['a'] }, hooks: { PreToolUse: [foreign, { matcher: 'Edit|Write|NotebookEdit|MultiEdit|Bash', hooks: [{ type: 'command', command: `${guard()} claude hands-careful,hands-mechanical` }] }] } }));
+    put('.codex/config.toml', 'model = "gpt-6.2-sol"\n[x]\n');
+    put('.codex/hooks.json', JSON.stringify({ hooks: { PreToolUse: [foreign, { matcher: '^(Bash|apply_patch)$', hooks: [{ type: 'command', command: `${guard()} codex gpt-6.1-terra,gpt-6-luna` }] }] } }));
+    for (const t of ['careful', 'mechanical']) {
+      put(`.claude/agents/hands-${t}.md`, v1(claude as Provider, `.claude/agents/hands-${t}.md`));
+      put(`.codex/agents/hands-${t}.toml`, v1(codex as Provider, `.codex/agents/hands-${t}.toml`));
+    }
+    const mine = '---\nname: brain-opus\n---\nmine\n';
+    put('.claude/agents/brain-opus.md', mine);
+    await install(URL_, mkIo(env));
+    const after1 = TIER_FILES.map(read);
+    await install(URL_, mkIo(env));
+    expect(TIER_FILES.map(read)).toEqual(after1);
+
+    type Hooks = { hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
+    const cmds = (f: string): string[] => (JSON.parse(read(f)) as Hooks).hooks.PreToolUse.flatMap((e) => e.hooks.map((h) => h.command));
+    const s = JSON.parse(read('.claude/settings.local.json')) as { model: string; permissions: unknown };
+    expect(s.model).toBe('sonnet');
+    expect(s.permissions).toEqual({ allow: ['a'] });
+    expect(cmds('.claude/settings.local.json')).toEqual(['foreign', `${guard()} claude hands-careful,hands-mechanical`]);
+    expect(cmds('.claude/settings.local.json').filter((c) => c.includes('.hive/bin/guard.mjs'))).toHaveLength(1);
+    expect(cmds('.codex/hooks.json')).toEqual(['foreign', `${guard()} codex hands-careful,hands-mechanical`]);
+    expect(read('.codex/config.toml')).toBe('model = "gpt-6.1-terra"\n[x]\n');
+    expect(existsSync(join(project, '.codex/agents/brain-sol.toml'))).toBe(true);
+    expect(read('.claude/agents/brain-opus.md')).toBe(mine);
+    expect(lines).toContain('kept .claude/agents/brain-opus.md: not written by Hive');
   });
 
   test('the context repo is untouched by a re-run that writes tier files', async () => {
