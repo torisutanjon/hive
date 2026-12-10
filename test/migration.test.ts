@@ -127,3 +127,36 @@ describe('fixtures', () => {
     }
   });
 });
+
+describe('citations', () => {
+  const git = (...args: string[]): { status: number | null; stdout: string } => {
+    const r = spawnSync('git', args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 26, env: { ...process.env, GIT_LITERAL_PATHSPECS: '1' } });
+    return { status: r.status, stdout: r.stdout };
+  };
+  const docs = (): string[] => [
+    ...readdirSync(join(ROOT, 'migration')).filter((f) => f.endsWith('.md')).map((f) => `migration/${f}`),
+    ...readdirSync(join(ROOT, 'docs/adr')).filter((f) => f.endsWith('.md')).map((f) => `docs/adr/${f}`),
+  ];
+
+  it('keeps every file:line citation inside the file at the pin', () => {
+    const p = pin();
+    const lines = new Map<string, number | null>();
+    const count = (path: string): number | null => {
+      if (!lines.has(path)) {
+        const exists = git('cat-file', '-e', `${p}:${path}`).status === 0;
+        const text = exists ? git('show', `${p}:${path}`).stdout : '';
+        lines.set(path, exists ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : null);
+      }
+      return lines.get(path) ?? null;
+    };
+    const bad: string[] = [];
+    for (const doc of docs()) {
+      for (const m of read(doc).matchAll(/(?<![\w./-])((?:src|hooks|seed|test|docs)\/[\w./-]*\w|package\.json|LICENSE):(\d+(?:[-,]\d+)*)/g)) {
+        const max = count(m[1] as string);
+        if (max === null) continue;
+        for (const n of (m[2] as string).split(/[-,]/).map(Number)) if (n < 1 || n > max) bad.push(`${doc}: ${m[0]} (file has ${max} lines)`);
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+});

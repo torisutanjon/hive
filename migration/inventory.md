@@ -53,7 +53,7 @@ Files written in the project (install.ts:226-273 plus tiers): `AGENTS.md` (Hive 
 
 Prompts: URL (above), ticket key (`Ticket key for this new context repo (e.g. HIVE): `), and name/email if git config is empty. Known bug (TRAPS): with piped stdin the readline interface is closed before the ticket-key question, so install fails with `readline was closed`.
 
-Seed CLI (`node src/seed.ts <dir> --key KEY`, seed.ts:307-324): prints `added|skipped PATH` lines and `seeded DIR`; usage error exit 1.
+Seed CLI (`node src/seed.ts <dir> --key KEY`, seed.ts:118-135): prints `added|skipped PATH` lines and `seeded DIR`; usage error exit 1.
 
 ## 4. Hooks (hooks/guard.mjs)
 
@@ -67,7 +67,7 @@ Invoked as `node ~/.hive/bin/guard.mjs <claude|codex> <hands,csv>` with the tool
 
 ## 5. Seed (src/seed.ts, seed/)
 
-17 files: `project.md` (front matter `base_branch, verify, commit_format, tracker, github_repo`; `ticket_key` is added first, quoted), README placeholders in `claims/ decisions/ sessions/ specs/ tickets/`, and 11 workflows in `workflow/`: `ci end moved new-issue new-jira new review-pr rollbar start-ticket start work`. Behavior: never overwrite (`skipped`), never write through a symlink, skip files already tracked (case-insensitive), `git init -b main` when the target is not a repo root, commit `seed: Hive context repo`, roll back on failure (seed.ts:217-305).
+17 files: `project.md` (front matter `base_branch, verify, commit_format, tracker, github_repo`; `ticket_key` is added first, quoted), README placeholders in `claims/ decisions/ sessions/ specs/ tickets/`, and 11 workflows in `workflow/`: `ci end moved new-issue new-jira new review-pr rollbar start-ticket start work`. Behavior: never overwrite (`skipped`), never write through a symlink, skip files already tracked (case-insensitive), `git init -b main` when the target is not a repo root, commit `seed: Hive context repo`, roll back on failure (seed.ts:28-116).
 
 ## 6. Providers and tiers (src/tiers.ts)
 
