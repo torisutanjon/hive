@@ -4,6 +4,6 @@ Pinned SHA: 174193ab7d8e76f40da1e9eab691d25eabb2b336. v1 fixes that land after t
 
 | Fix commit | Ticket | Status | Notes |
 |------------|--------|--------|-------|
-| pending: filled when HIVE-037 merges | HIVE-037 guard gaps (PowerShell/Monitor, onFailure) | outstanding | Developed in a separate worktree. Affects HOOK-CLAUDE-* and TIERS-BUILTIN-001 fixtures and threat-model items T-HOOK-01 to 03. |
+| HIVE-037/guard-gaps (merge commit filled when the PR merges) | HIVE-037 guard gaps (PowerShell/Monitor, onFailure) | outstanding | Developed in a separate worktree. Affects HOOK-CLAUDE-* and TIERS-BUILTIN-001 fixtures and threat-model items T-HOOK-01 to 03. |
 
 Commits on `develop` after the pin at the time of writing: none other than the HIVE-024 audit branch itself.

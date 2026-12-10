@@ -1,0 +1,32 @@
+{
+  "id": "HOOK-POWERSHELL-001",
+  "area": "hook",
+  "contract": "claude: PowerShell by the brain is denied (added by HIVE-037)",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "none",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "node",
+        "$REPO/hooks/guard.mjs",
+        "claude",
+        "hands-careful,hands-mechanical"
+      ],
+      "stdin": "{\"tool_name\": \"PowerShell\", \"tool_input\": {\"command\": \"Set-Content x hi\"}}"
+    }
+  ],
+  "expect": {
+    "exit": 2,
+    "stderr_match": "Hive: the brain plans; dispatch edits to hands-careful or hands-mechanical"
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}
