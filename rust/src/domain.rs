@@ -44,6 +44,35 @@ pub struct DeleteRequest {
     pub author: Author,
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub struct RevertRequest {
+    pub commit: String,
+    pub author: Author,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct RevertResult {
+    pub reverted: String,
+    pub commit: Option<String>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub struct TicketRequest {
+    pub key: String,
+    pub title: String,
+    pub author: Author,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct TicketResult {
+    pub key: String,
+    pub path: String,
+    pub version: String,
+    pub commit: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WriteResult {
     pub path: String,
@@ -161,6 +190,11 @@ fn check_commit(message: &str, author: &Author) -> Result<String, DomainError> {
     if message.contains('\0') {
         return Err(context("message must not contain a NUL byte"));
     }
+    author_line(author)
+}
+
+/// The `--author` value, refused if git would read it as another identity.
+fn author_line(author: &Author) -> Result<String, DomainError> {
     if [&author.name, &author.email]
         .iter()
         .any(|s| s.trim().is_empty() || s.contains(['<', '>', '\n', '\r', '\0']))
@@ -377,37 +411,56 @@ pub fn write(
     authorize(project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
     repo.sync(|| {
-        let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
-        let path = utf8(&rel)?;
-        match (req.base.as_deref(), current_version(&abs)?) {
-            (None, Some(_)) => {
-                return Err(context(
-                    "file exists; pass base (its current version) to overwrite",
-                ));
-            }
-            (Some(_), None) => return Err(context("not found")),
-            (Some(base), Some(current)) if base != current => {
-                return Err(DomainError::Context(format!(
-                    "file changed since base; current version {current}"
-                )));
-            }
-            _ => {}
-        }
-        let commit = repo.restoring(&abs, &rel, || {
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
-            }
-            fs::write(&abs, &req.content).map_err(|_| DomainError::Internal)?;
-            repo.add(&rel)?;
-            Ok::<_, DomainError>(repo.commit(&req.message, &author)?)
-        })?;
-        let result = WriteResult {
-            path,
-            version: Some(sha256(req.content.as_bytes())),
-            commit: commit.clone(),
-        };
-        Ok((result, commit))
+        write_locked(
+            repo,
+            &req.path,
+            &req.content,
+            req.base.as_deref(),
+            &req.message,
+            &author,
+        )
     })
+}
+
+/// The body of write's sync closure, shared with new_ticket.
+fn write_locked(
+    repo: &ContextRepo,
+    path: &str,
+    content: &str,
+    base: Option<&str>,
+    message: &str,
+    author: &str,
+) -> Result<(WriteResult, Option<String>), DomainError> {
+    let (abs, rel) = repo.resolve_for_write(Path::new(path))?;
+    let path = utf8(&rel)?;
+    match (base, current_version(&abs)?) {
+        (None, Some(_)) => {
+            return Err(context(
+                "file exists; pass base (its current version) to overwrite",
+            ));
+        }
+        (Some(_), None) => return Err(context("not found")),
+        (Some(base), Some(current)) if base != current => {
+            return Err(DomainError::Context(format!(
+                "file changed since base; current version {current}"
+            )));
+        }
+        _ => {}
+    }
+    let commit = repo.restoring(&abs, &rel, || {
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
+        }
+        fs::write(&abs, content).map_err(|_| DomainError::Internal)?;
+        repo.add(&rel)?;
+        Ok::<_, DomainError>(repo.commit(message, author)?)
+    })?;
+    let result = WriteResult {
+        path,
+        version: Some(sha256(content.as_bytes())),
+        commit: commit.clone(),
+    };
+    Ok((result, commit))
 }
 
 pub fn delete(
@@ -435,6 +488,116 @@ pub fn delete(
         };
         Ok((result, commit))
     })
+}
+
+/// Adds a commit that undoes `req.commit`; `commit` is `None` if there was nothing to undo.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn revert(
+    repo: &ContextRepo,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
+    req: RevertRequest,
+) -> Result<RevertResult, DomainError> {
+    authorize(project, receipt)?;
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if !(7..=40).contains(&req.commit.len()) || !req.commit.bytes().all(hex) {
+        return Err(context("commit must be a hex commit id"));
+    }
+    let author = author_line(&req.author)?;
+    repo.sync(|| {
+        let Some(sha) = repo.commit_id(&req.commit)? else {
+            return Err(context("unknown commit"));
+        };
+        let subject = repo.subject(&sha)?;
+        if !repo.revert_staged(&sha)? {
+            return Err(DomainError::Context(format!(
+                "revert of {} conflicts with later changes; edit the file instead",
+                &sha[..7]
+            )));
+        }
+        let message = format!(
+            "Revert \"{}\"\n\nThis reverts commit {sha}.",
+            js_trim(&subject)
+        );
+        // From here on the tree holds the staged revert: no `?` may skip the undo.
+        let made = match repo.commit(&message, &author) {
+            Ok(made) => made,
+            Err(error) => {
+                repo.undo_revert()?;
+                return Err(error.into());
+            }
+        };
+        if made.is_none() {
+            repo.quit_revert();
+        }
+        let result = RevertResult {
+            reverted: sha,
+            commit: made.clone(),
+        };
+        Ok((result, made))
+    })
+}
+
+/// Creates `tickets/KEY-NNN.md`, numbered above every ticket there has ever been.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn new_ticket(
+    repo: &ContextRepo,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
+    req: TicketRequest,
+) -> Result<TicketResult, DomainError> {
+    authorize(project, receipt)?;
+    let key = req.key.as_str();
+    if !key.starts_with(|c: char| c.is_ascii_uppercase())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err(context("ticket key must be uppercase letters/digits"));
+    }
+    let title = js_trim(&req.title);
+    if title.is_empty() || req.title.contains(['\r', '\n']) || title.encode_utf16().count() > 200 {
+        return Err(context(
+            "title must be one non-empty line of at most 200 characters",
+        ));
+    }
+    let author = author_line(&req.author)?;
+    let quoted = serde_json::to_string(title).map_err(|_| DomainError::Internal)?;
+    repo.sync(|| {
+        let next = repo
+            .ticket_names()?
+            .iter()
+            .filter_map(|name| ticket_number(name, key))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let k = format!("{key}-{next:03}");
+        let path = format!("tickets/{k}.md");
+        let content = format!(
+            "---\ntitle: {quoted}\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# {k}: {title}\n"
+        );
+        let message = format!("{k}: new ticket");
+        let (written, made) = write_locked(repo, &path, &content, None, &message, &author)?;
+        let result = TicketResult {
+            key: k,
+            path: written.path,
+            version: sha256(content.as_bytes()),
+            commit: written.commit,
+        };
+        Ok((result, made))
+    })
+}
+
+/// The number in `{key}-NNN.md` (three digits or more).
+fn ticket_number(name: &str, key: &str) -> Option<u64> {
+    let digits = name
+        .strip_prefix(key)?
+        .strip_prefix('-')?
+        .strip_suffix(".md")?;
+    if digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 #[cfg(test)]

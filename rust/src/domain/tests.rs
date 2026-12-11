@@ -1,12 +1,15 @@
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
-use super::{DomainError, Project, delete, history, js_trim, list, search, shared, write};
+use super::{
+    Author, DomainError, Project, RevertRequest, RevertResult, TicketRequest, TicketResult, delete,
+    history, js_trim, list, new_ticket, revert, search, shared, write,
+};
 use crate::security::TrustReceipt;
 use crate::storage::tests::shared as basic;
 use crate::storage::tests::{
-    INSIDE_GIT, OUTSIDE, commit_file, delete_request, gated_repo, git, real_git, snapshot,
-    write_request,
+    INSIDE_GIT, OUTSIDE, Shared, author, commit_file, delete_request, gated_repo, git, real_git,
+    snapshot, write_request,
 };
 use crate::storage::{ContextRepo, Git};
 
@@ -32,7 +35,7 @@ fn add_manifest(app: &Path, manifest: &str) {
     std::fs::write(app.join(".hive/project.yaml"), manifest).unwrap();
 }
 
-/// Every mutation, results dropped to `()`. Goal 3 appends revert and new_ticket.
+/// Every mutation, results dropped to `()`.
 fn mutations(
     repo: &ContextRepo,
     project: &Project,
@@ -41,6 +44,20 @@ fn mutations(
     vec![
         write(repo, project, receipt, write_request("notes/b.md", None)).map(drop),
         delete(repo, project, receipt, delete_request("a.md")).map(drop),
+        revert(
+            repo,
+            project,
+            receipt,
+            revert_request(&"a".repeat(7), author()),
+        )
+        .map(drop),
+        new_ticket(
+            repo,
+            project,
+            receipt,
+            ticket_request("HIVE", "t", author()),
+        )
+        .map(drop),
     ]
 }
 
@@ -239,5 +256,240 @@ fn history_guards_the_path_and_treats_dot_as_the_root() {
     assert_eq!(
         json(&history(&s.repo, Some("."), None).unwrap()),
         json(&history(&s.repo, None, None).unwrap())
+    );
+}
+
+fn revert_request(commit: &str, author: Author) -> RevertRequest {
+    RevertRequest {
+        commit: commit.into(),
+        author,
+    }
+}
+
+fn ticket_request(key: &str, title: &str, author: Author) -> TicketRequest {
+    TicketRequest {
+        key: key.into(),
+        title: title.into(),
+        author,
+    }
+}
+
+fn developer(name: &str) -> Author {
+    Author {
+        name: name.into(),
+        email: format!("{}@example.com", name.to_lowercase()),
+    }
+}
+
+fn write_as_ada(s: &Shared, path: &str, content: &str, message: &str) -> String {
+    let mut request = write_request(path, None);
+    request.content = content.into();
+    request.message = message.into();
+    request.author = developer("Ada");
+    if let Ok(old) = std::fs::read(s.local.join(path)) {
+        request.base = Some(super::sha256(&old));
+    }
+    let written = write(&s.repo, &s.project, None, request).unwrap();
+    written.commit.unwrap()
+}
+
+fn revert_as_bob(s: &Shared, commit: &str) -> Result<RevertResult, DomainError> {
+    let request = revert_request(commit, developer("Bob"));
+    revert(&s.repo, &s.project, None, request)
+}
+
+fn ticket(s: &Shared, title: &str) -> Result<TicketResult, DomainError> {
+    let request = ticket_request("HIVE", title, developer("Ada"));
+    new_ticket(&s.repo, &s.project, None, request)
+}
+
+fn commits(dir: &Path) -> usize {
+    git(dir, &["rev-list", "--count", "main"]).parse().unwrap()
+}
+
+fn head(dir: &Path, format: &str) -> String {
+    git(dir, &["log", "-1", &format!("--format={format}")])
+}
+
+fn file(s: &Shared, path: &str) -> String {
+    std::fs::read_to_string(s.local.join(path)).unwrap()
+}
+
+fn assert_clean(s: &Shared) {
+    assert_eq!(git(&s.local, &["status", "--porcelain"]), "");
+    assert!(!s.local.join(".git/REVERT_HEAD").exists());
+}
+
+// MCP-REVERT-001/002/003, GIT-REVERTCONFLICT-001, GIT-REVERTNOOP-001
+#[test]
+fn revert_matches_v1_fixtures() {
+    let s = basic();
+    let before = commits(&s.local);
+    let c1 = write_as_ada(&s, "notes/b.md", "B\n", "add b");
+    let reverted = revert_as_bob(&s, &c1).unwrap();
+    assert_eq!(reverted.reverted, c1);
+    assert_eq!(reverted.commit, Some(git(&s.local, &["rev-parse", "HEAD"])));
+    assert!(!s.local.join("notes/b.md").exists());
+    assert_eq!(commits(&s.local), before + 2);
+    assert_eq!(commits(&s.origin), before + 2);
+    assert_eq!(head(&s.local, "%an <%ae>"), "Bob <bob@example.com>");
+    assert_eq!(head(&s.local, "%s"), "Revert \"add b\"");
+
+    assert_eq!(message(revert_as_bob(&s, "deadbeef")), "unknown commit");
+    assert_eq!(
+        message(revert_as_bob(&s, "zzz")),
+        "commit must be a hex commit id"
+    );
+
+    let s = basic();
+    let before = commits(&s.local);
+    let c1 = write_as_ada(&s, "r.md", "one\n", "add r");
+    write_as_ada(&s, "r.md", "two\n", "edit r");
+    assert_eq!(
+        message(revert_as_bob(&s, &c1)),
+        format!(
+            "revert of {} conflicts with later changes; edit the file instead",
+            &c1[..7]
+        )
+    );
+    assert_eq!(file(&s, "r.md"), "two\n");
+    assert_eq!(commits(&s.local), before + 2);
+    assert_clean(&s);
+
+    let s = basic();
+    let before = commits(&s.local);
+    write_as_ada(&s, "r.md", "one\n", "add r");
+    let c2 = write_as_ada(&s, "r.md", "two\n", "edit r");
+    revert_as_bob(&s, &c2).unwrap();
+    let again = revert_as_bob(&s, &c2).unwrap();
+    assert_eq!(again.reverted, c2);
+    assert_eq!(again.commit, None);
+    assert_eq!(file(&s, "r.md"), "one\n");
+    assert_eq!(commits(&s.local), before + 3);
+    assert_clean(&s);
+}
+
+// MCP-NEWTICKET-001/002, GIT-TICKETNUM-001
+#[test]
+fn new_ticket_matches_v1_fixtures() {
+    let s = basic();
+    let before = commits(&s.local);
+    let made = ticket(&s, "First ticket").unwrap();
+    assert_eq!(
+        json(&made),
+        format!(
+            r#"{{"key":"HIVE-001","path":"tickets/HIVE-001.md","version":"680d8215c4cf8c2b83bdd0f20298e1cd6214c945430ad424f0b4348d3acea51d","commit":"{}"}}"#,
+            git(&s.local, &["rev-parse", "HEAD"])
+        )
+    );
+    assert_eq!(
+        file(&s, "tickets/HIVE-001.md"),
+        "---\ntitle: \"First ticket\"\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# HIVE-001: First ticket\n"
+    );
+    assert_eq!(commits(&s.local), before + 1);
+    assert_eq!(commits(&s.origin), before + 1);
+    assert_eq!(head(&s.local, "%an <%ae>"), "Ada <ada@example.com>");
+    assert_eq!(head(&s.local, "%s"), "HIVE-001: new ticket");
+
+    let s = basic();
+    let before = commits(&s.local);
+    assert_eq!(
+        message(ticket(&s, "a\nb")),
+        "title must be one non-empty line of at most 200 characters"
+    );
+    assert_eq!(commits(&s.local), before);
+
+    ticket(&s, "one").unwrap();
+    let mut drop_it = delete_request("tickets/HIVE-001.md");
+    drop_it.message = "drop".into();
+    delete(&s.repo, &s.project, None, drop_it).unwrap();
+    let two = ticket(&s, "two").unwrap();
+    assert_eq!(two.key, "HIVE-002");
+    assert_eq!(two.path, "tickets/HIVE-002.md");
+    assert_eq!(
+        two.version,
+        "d8d710301c4f8b4f03f2d83ea03b145fe796a2322eb5e9cb5f32ce17028233ea"
+    );
+    assert!(!s.local.join("tickets/HIVE-001.md").exists());
+    assert_eq!(
+        file(&s, "tickets/HIVE-002.md"),
+        "---\ntitle: \"two\"\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# HIVE-002: two\n"
+    );
+    assert_eq!(commits(&s.local), before + 3);
+}
+
+#[test]
+fn revert_of_a_merge_commit_reports_conflict_and_stays_clean() {
+    let s = basic();
+    git(&s.local, &["checkout", "-q", "-b", "side"]);
+    commit_file(&s.local, "side.md", "s", "side");
+    git(&s.local, &["checkout", "-q", "main"]);
+    git(&s.local, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    git(&s.local, &["push", "-q", "origin", "main"]);
+    let merge = git(&s.local, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        message(revert_as_bob(&s, &merge)),
+        format!(
+            "revert of {} conflicts with later changes; edit the file instead",
+            &merge[..7]
+        )
+    );
+    assert_eq!(git(&s.local, &["rev-parse", "HEAD"]), merge);
+    assert_clean(&s);
+}
+
+#[test]
+fn revert_subject_with_quotes_is_kept_verbatim() {
+    let s = basic();
+    let c1 = write_as_ada(&s, "q.md", "q\n", "add \"q\" $1");
+    revert_as_bob(&s, &c1).unwrap();
+    assert_eq!(head(&s.local, "%s"), "Revert \"add \"q\" $1\"");
+}
+
+#[test]
+fn failed_commit_after_a_staged_revert_stays_clean() {
+    let s = basic();
+    let c1 = write_as_ada(&s, "h.md", "h\n", "add h");
+    let hook = s.local.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(message(revert_as_bob(&s, &c1)), "internal error");
+    assert_eq!(git(&s.local, &["rev-parse", "HEAD"]), c1);
+    assert_eq!(file(&s, "h.md"), "h\n");
+    assert_clean(&s);
+}
+
+#[test]
+fn title_limit_counts_utf16_units() {
+    let s = basic();
+    ticket(&s, &"😀".repeat(100)).unwrap();
+    assert_eq!(
+        message(ticket(&s, &"😀".repeat(101))),
+        "title must be one non-empty line of at most 200 characters"
+    );
+}
+
+#[test]
+fn title_trim_is_js_trim() {
+    let s = basic();
+    ticket(&s, "\u{feff}x").unwrap();
+    assert!(file(&s, "tickets/HIVE-001.md").ends_with("# HIVE-001: x\n"));
+}
+
+#[test]
+fn title_with_quote_and_backslash_is_json_quoted() {
+    let s = basic();
+    ticket(&s, r#"a "b" \c"#).unwrap();
+    assert!(file(&s, "tickets/HIVE-001.md").contains("title: \"a \\\"b\\\" \\\\c\"\n"));
+}
+
+#[test]
+fn lowercase_ticket_key_is_refused() {
+    let s = basic();
+    let request = ticket_request("hive", "t", author());
+    assert_eq!(
+        message(new_ticket(&s.repo, &s.project, None, request)),
+        "ticket key must be uppercase letters/digits"
     );
 }
