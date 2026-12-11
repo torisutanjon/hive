@@ -2,7 +2,7 @@
 #![allow(dead_code)] // removed in G7
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, Permissions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -31,6 +31,13 @@ pub enum StorageError {
     Diverged,
     #[error("can't reach origin; nothing written")]
     Unreachable,
+    #[error(
+        "push failed and the context repo changed meanwhile; \
+         the edit and the local commit were kept; resolve it by hand in the context repo"
+    )]
+    Kept,
+    #[error("could not restore the file after a failed change; check the context repo by hand")]
+    Restore,
     #[error("origin is busy; try again")]
     Busy,
     #[error("git failed")]
@@ -110,6 +117,18 @@ fn resolve_safe(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
     })?;
     check_real(&root.canonicalize().map_err(StorageError::Io)?, &real)?;
     Ok(real)
+}
+
+/// Writes `bytes` and `mode` back; a file that already holds them is not rewritten.
+fn put_back(path: &Path, bytes: &[u8], mode: Permissions) -> std::io::Result<()> {
+    if fs::read(path).is_ok_and(|now| now == bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?; // `git rm` removes emptied directories
+    }
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, mode)
 }
 
 /// System git, run in one repo. `program` is injected so tests can instrument it.
@@ -195,6 +214,51 @@ impl ContextRepo {
         }
     }
 
+    /// Runs `change` on the clean file `rel`; if it fails, puts that one path back,
+    /// on disk and in the index, as it was.
+    pub fn restoring<T, E: From<StorageError>>(
+        &self,
+        abs: &Path,
+        rel: &Path,
+        change: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let before = match fs::read(abs) {
+            Ok(bytes) => {
+                let mode = fs::metadata(abs).map_err(StorageError::Io)?.permissions();
+                Some((bytes, mode))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(StorageError::Io(e).into()),
+        };
+        let new_dirs: Vec<&Path> = abs
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| !dir.exists())
+            .collect();
+        change().map_err(|error| {
+            // The tree was clean, so the index entry to go back to is the one in HEAD.
+            let index = self.on_path(&["reset", "-q"], rel);
+            let file = match before {
+                Some((bytes, mode)) => put_back(abs, &bytes, mode),
+                None => match fs::remove_file(abs) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                    _ => {
+                        for dir in new_dirs {
+                            // Fails, rightly, if something else is in it by now.
+                            let _ = fs::remove_dir(dir);
+                        }
+                        Ok(())
+                    }
+                },
+            };
+            if index.is_ok() && file.is_ok() {
+                error
+            } else {
+                StorageError::Restore.into()
+            }
+        })
+    }
+
     /// Commits what is staged. `None` if nothing is.
     pub fn commit(&self, message: &str, author: &str) -> Result<Option<String>, StorageError> {
         match self
@@ -252,8 +316,11 @@ impl ContextRepo {
             if push.status.success() {
                 return Ok(result);
             }
-            // The tree was clean at `tip`, so this destroys nothing uncommitted.
-            self.git.output(&["reset", "-q", "--hard", &tip])?;
+            // `--keep` refuses, rather than overwrites, an edit made since the commit.
+            let reset = self.git.call(&["reset", "-q", "--keep", &tip])?;
+            if !reset.status.success() {
+                return Err(StorageError::Kept.into());
+            }
             let rejected = String::from_utf8_lossy(&push.stdout).lines().any(|line| {
                 line.starts_with('!')
                     && (line.contains("[rejected]") || line.contains("[remote rejected]"))
@@ -261,6 +328,8 @@ impl ContextRepo {
             if !rejected {
                 return Err(StorageError::Unreachable.into());
             }
+            // An edit that survived the reset would make `pull` fail as if origin were down.
+            self.check_clean()?;
             self.pull(head)?;
         }
         Err(StorageError::Busy.into())

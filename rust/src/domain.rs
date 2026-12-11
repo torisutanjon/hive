@@ -162,15 +162,18 @@ pub fn write(
             }
             _ => {}
         }
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
-        }
-        fs::write(&abs, &req.content).map_err(|_| DomainError::Internal)?;
-        repo.add(&rel)?;
+        let commit = repo.restoring(&abs, &rel, || {
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
+            }
+            fs::write(&abs, &req.content).map_err(|_| DomainError::Internal)?;
+            repo.add(&rel)?;
+            Ok::<_, DomainError>(repo.commit(&req.message, &author)?)
+        })?;
         Ok(WriteResult {
             path,
             version: Some(sha256(req.content.as_bytes())),
-            commit: repo.commit(&req.message, &author)?,
+            commit,
         })
     })
 }
@@ -188,11 +191,14 @@ pub fn delete(
         if current_version(&abs)?.is_none() {
             return Err(context("not found"));
         }
-        repo.remove(&rel)?;
+        let commit = repo.restoring(&abs, &rel, || {
+            repo.remove(&rel)?;
+            Ok::<_, DomainError>(repo.commit(&req.message, &author)?)
+        })?;
         Ok(WriteResult {
             path,
             version: None,
-            commit: repo.commit(&req.message, &author)?,
+            commit,
         })
     })
 }

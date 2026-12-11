@@ -18,10 +18,11 @@ fn real_git() -> PathBuf {
 }
 
 /// A git that logs `$GIT_LITERAL_PATHSPECS`, `$#` and each argument, NUL-separated.
-fn instrumented_git(dir: &Path, log: &Path) -> PathBuf {
+/// `on_push` is shell run before every push, `$7` being the first argument after the `-c` prefix.
+fn instrumented_git(dir: &Path, log: &Path, on_push: &str) -> PathBuf {
     let script = dir.join("git");
     let text = format!(
-        "#!/bin/sh\nprintf '%s\\0' \"${{GIT_LITERAL_PATHSPECS-}}\" \"$#\" \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\0' \"${{GIT_LITERAL_PATHSPECS-}}\" \"$#\" \"$@\" >> '{}'\nif [ \"${{7-}}\" = push ]; then {{ :\n{on_push}\n}} >/dev/null 2>&1 || exit 99; fi\nexec '{}' \"$@\"\n",
         log.display(),
         real_git().display(),
     );
@@ -59,7 +60,7 @@ fn git_gets_one_argv_entry_per_argument_and_literal_pathspecs() {
     let repo = tempfile::tempdir().unwrap();
     let log = tools.path().join("log");
     let git = Git {
-        program: instrumented_git(tools.path(), &log).into(),
+        program: instrumented_git(tools.path(), &log, "").into(),
         root: repo.path().to_path_buf(),
     };
     let path = "a dir/:(glob)**";
@@ -246,7 +247,7 @@ fn gated_repo() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, ContextRepo) 
     let log = tools.path().join("log");
     std::fs::write(&log, "").unwrap();
     let repo = ContextRepo::new(Git {
-        program: instrumented_git(tools.path(), &log).into(),
+        program: instrumented_git(tools.path(), &log, "").into(),
         root: dir.path().to_path_buf(),
     })
     .unwrap();
@@ -695,4 +696,122 @@ fn repo_without_origin_commits_locally_even_when_unborn() {
         written.commit.unwrap(),
         git(dir.path(), &["rev-parse", "HEAD"])
     );
+}
+
+/// The shared repo, behind a git that runs `on_push` (given the tmp dir) before every push.
+fn on_push(on_push: impl FnOnce(&Path) -> String) -> (Shared, PathBuf) {
+    let mut s = shared();
+    let log = s.tmp.path().join("log");
+    s.repo = ContextRepo::new(Git {
+        program: instrumented_git(s.tmp.path(), &log, &on_push(s.tmp.path())).into(),
+        root: s.local.clone(),
+    })
+    .unwrap();
+    (s, log)
+}
+
+fn reject_pushes(s: &Shared) {
+    // `ln` of an existing program: writing a script here could hit ETXTBSY.
+    symlink("/bin/false", s.origin.join("hooks/pre-receive")).unwrap();
+}
+
+#[test]
+fn hand_edit_made_during_a_rejected_push_survives() {
+    let (s, _log) = on_push(|tmp| format!("echo mine >> '{}/local/notes/a.md'", tmp.display()));
+    reject_pushes(&s);
+    let head = git(&s.local, &["rev-parse", "HEAD"]);
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "context repo has uncommitted changes; commit or remove them first"
+    );
+    let a = std::fs::read_to_string(s.local.join("notes/a.md")).unwrap();
+    assert_eq!(a, format!("{HELLO}mine\n"));
+    assert!(!s.local.join("notes/b.md").exists());
+    assert_eq!(git(&s.local, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&s.origin, &["rev-parse", "main"]), head);
+}
+
+#[test]
+fn hand_edit_to_the_pushed_file_keeps_the_commit_and_is_never_forced() {
+    let (s, _log) = on_push(|tmp| format!("echo mine > '{}/local/notes/b.md'", tmp.display()));
+    reject_pushes(&s);
+    let origin = git(&s.origin, &["rev-parse", "main"]);
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "push failed and the context repo changed meanwhile; \
+         the edit and the local commit were kept; resolve it by hand in the context repo"
+    );
+    let b = std::fs::read(s.local.join("notes/b.md")).unwrap();
+    assert_eq!(b, b"mine\n");
+    let ahead = ["rev-list", "--count", "origin/main..HEAD"];
+    assert_eq!(git(&s.local, &ahead), "1");
+    assert_eq!(git(&s.origin, &["rev-parse", "main"]), origin);
+}
+
+/// Worktree, index and refs.
+fn local_state(dir: &Path) -> impl PartialEq + std::fmt::Debug + use<> {
+    (
+        snapshot(dir),
+        git(dir, &["ls-files", "-s"]),
+        git(dir, &["status", "--porcelain", "--untracked-files=all"]),
+        git(dir, &["for-each-ref"]),
+    )
+}
+
+#[test]
+fn rejected_commit_restores_the_one_path() {
+    let s = shared();
+    // executable, so a restored delete has to bring the mode back
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(s.local.join("notes/a.md"), executable).unwrap();
+    commit_file(&s.local, "only/one.md", "1\n", "mode and dir");
+    git(&s.local, &["push", "-q", "origin", "main"]);
+    symlink("/bin/false", s.local.join(".git/hooks/pre-commit")).unwrap();
+    let before = local_state(&s.local);
+    for path in ["new.md", "deep/er/new.md"] {
+        domain::write(&s.repo, None, write_request(path, None)).unwrap_err();
+        assert_eq!(local_state(&s.local), before, "write {path}");
+    }
+    domain::write(&s.repo, None, write_request("notes/a.md", Some(HELLO_SHA))).unwrap_err();
+    assert_eq!(local_state(&s.local), before, "overwrite");
+    for path in ["notes/a.md", "only/one.md"] {
+        domain::delete(&s.repo, None, delete_request(path)).unwrap_err();
+        assert_eq!(local_state(&s.local), before, "delete {path}");
+    }
+}
+
+#[test]
+fn ignored_path_is_left_as_it_was() {
+    let s = shared();
+    std::fs::write(s.local.join(".git/info/exclude"), "ignored*\n").unwrap();
+    std::fs::write(s.local.join("ignored.md"), HELLO).unwrap();
+    let before = local_state(&s.local);
+    for (path, base) in [
+        ("ignored-new.md", None),
+        ("ignored-dir/new.md", None),
+        ("ignored.md", Some(HELLO_SHA)),
+    ] {
+        domain::write(&s.repo, None, write_request(path, base)).unwrap_err();
+        assert_eq!(local_state(&s.local), before, "{path}");
+    }
+    domain::delete(&s.repo, None, delete_request("ignored.md")).unwrap_err();
+    assert_eq!(local_state(&s.local), before, "delete");
+}
+
+#[test]
+fn rejected_commit_in_an_unborn_repo_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    symlink("/bin/false", dir.path().join(".git/hooks/pre-commit")).unwrap();
+    let repo = ContextRepo::new(Git {
+        program: real_git().into(),
+        root: dir.path().to_path_buf(),
+    })
+    .unwrap();
+    let error = domain::write(&repo, None, write_request("a.md", None)).unwrap_err();
+    assert_eq!(error.to_string(), "internal error");
+    let status = ["status", "--porcelain", "--untracked-files=all"];
+    assert_eq!(git(dir.path(), &status), "");
 }
