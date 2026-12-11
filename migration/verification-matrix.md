@@ -25,7 +25,7 @@ Source for versions, dates, licenses and MSRV (`rust-version`): `https://crates.
 **Overall MSRV floor: about Rust 1.89** (rusqlite 0.44.0 needs 1.89.0; serde-saphyr 3.0.0 needs 1.89).
 
 Gaps (labelled, not hidden):
-- Transitive dependencies are not audited. No `Cargo.lock` exists yet. Run `cargo audit` and `cargo deny check` once a lockfile exists (risk R-11).
+- `rust/Cargo.lock` exists since HIVE-025. `cargo audit` and `cargo deny check` passed locally on 2026-12-11 and run in CI (risk R-11). Crates added later need a new run.
 - The rmcp MCP spec-version statement (85%) was read from `main`, not a release tag.
 - Whether 2.0 needs SQLite at all is open (ADR 0004); rusqlite is verified because AC5 lists it, not because it is decided.
 - Version numbers are point-in-time; recheck on the day each crate is added.
@@ -44,7 +44,7 @@ v1 reads front matter with the npm `yaml` package (YAML 1.2 core schema), so `TR
 | yaml-rust2 | 0.13.2, active, no serde integration | not enough alone |
 | **serde-saphyr** | **3.0.0 (2026-12-06)**, MSRV 1.89, MIT OR Apache-2.0, pure Rust, `unsafe` forbidden, input budgets | **accepted** (ADR 0002; 80% confidence) |
 
-Decision (ADR 0002): **serde-saphyr 3.0.0** with `strict_booleans: true` to match YAML 1.2 core behavior as read by the npm `yaml` package. Nullable fields are `Option<String>` (a `NULL` value into a plain `String` is an error unless `null_as_string` is set). Risk: option churn between 3.x minors, so pin the minor version. Source: `https://crates.io/crates/serde-saphyr` and its repository, retrieved 2026-12-10. Acceptance test before ADR 0002 is approved: parse every seeded `project.md` and the SEED-* fixtures with the chosen parser and compare to the fixture expectations.
+Decision (ADR 0002): **serde-saphyr 3.0.0** with `strict_booleans: true` to match YAML 1.2 core behavior as read by the npm `yaml` package. Nullable fields are `Option<String>` (a `NULL` value into a plain `String` is an error unless `null_as_string` is set). Risk: option churn between 3.x minors, so pin the minor version. Source: `https://crates.io/crates/serde-saphyr` and its repository, retrieved 2026-12-10. Acceptance test before ADR 0002 is approved: parse every seeded `project.md` and the SEED-* fixtures with the chosen parser and compare to the fixture expectations. HIVE-025 runs this for `seed/project.md` and SEED-QUOTEDKEY-001 in rust/src/config.rs (`yaml_matches_v1`), with `no_schema: true` as well.
 
 ## 3. Hook contracts compared with `hooks/guard.mjs` at the pin
 
