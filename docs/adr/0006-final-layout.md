@@ -1,6 +1,6 @@
 # ADR 0006: Final layout
 
-- Status: Proposed
+- Status: Accepted (approved 2026-12-11 at fec9389)
 - Date: 2026-12-10
 - Ticket: HIVE-024 (AC8)
 

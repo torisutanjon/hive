@@ -1,6 +1,6 @@
-import { readFileSync } from 'node:fs';
-import { describe, expect, test } from 'vitest';
-import { parse } from 'yaml';
+import { readFileSync } from "node:fs";
+import { describe, expect, test } from "vitest";
+import { parse } from "yaml";
 
 interface Step {
   uses?: string;
@@ -10,43 +10,80 @@ interface Step {
 interface Workflow {
   on: { push: { branches: string[] }; pull_request: { branches: string[] } };
   permissions: Record<string, string>;
-  jobs: Record<string, { steps: Step[] }>;
+  jobs: Record<
+    string,
+    { steps: Step[]; defaults?: { run: Record<string, string> } }
+  >;
 }
 
 const wf = parse(
-  readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'),
+  readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"),
 ) as Workflow;
-const jobs = Object.values(wf.jobs);
-const steps = jobs[0]?.steps ?? [];
+const steps = wf.jobs.yarn?.steps ?? [];
+const rust = wf.jobs.rust;
+const allSteps = Object.values(wf.jobs).flatMap((j) => j.steps);
 
-describe('ci workflow', () => {
-  test('runs on develop pushes and PRs only', () => {
-    expect(wf.on.push.branches).toEqual(['develop']);
-    expect(wf.on.pull_request.branches).toEqual(['develop']);
+describe("ci workflow", () => {
+  test("runs on develop pushes and PRs only", () => {
+    expect(wf.on.push.branches).toEqual(["develop"]);
+    expect(wf.on.pull_request.branches).toEqual(["develop"]);
   });
 
-  test('token is read-only', () => {
-    expect(wf.permissions).toEqual({ contents: 'read' });
+  test("token is read-only", () => {
+    expect(wf.permissions).toEqual({ contents: "read" });
   });
 
-  test('one job with pinned actions, safe checkout, node 22', () => {
-    expect(jobs).toHaveLength(1);
-    for (const s of steps.filter((x) => x.uses)) {
-      expect(s.uses).toMatch(/^[\w-]+\/[\w-]+@v\d+$/);
+  test("has exactly the yarn and rust jobs", () => {
+    expect(Object.keys(wf.jobs)).toEqual(["yarn", "rust"]);
+  });
+
+  test("GitHub actions pin a major, third-party actions a full SHA", () => {
+    for (const { uses } of allSteps.filter((x) => x.uses)) {
+      expect(uses).toMatch(
+        uses?.startsWith("actions/")
+          ? /^actions\/[\w-]+@v\d+$/
+          : /^[\w-]+\/[\w-]+@[0-9a-f]{40}$/,
+      );
     }
-    const checkout = steps.find((s) => s.uses?.startsWith('actions/checkout@v'));
-    expect(checkout?.with?.['persist-credentials']).toBe(false);
-    expect(checkout?.with?.['fetch-depth']).toBe(0);
-    const node = steps.find((s) => s.uses?.startsWith('actions/setup-node@v'));
-    expect(String(node?.with?.['node-version'])).toBe('22');
   });
 
-  test('runs install, type-check, lint, test in order', () => {
+  test("yarn job has safe checkout, node 22", () => {
+    const checkout = steps.find((s) =>
+      s.uses?.startsWith("actions/checkout@v"),
+    );
+    expect(checkout?.with?.["persist-credentials"]).toBe(false);
+    expect(checkout?.with?.["fetch-depth"]).toBe(0);
+    const node = steps.find((s) => s.uses?.startsWith("actions/setup-node@v"));
+    expect(String(node?.with?.["node-version"])).toBe("22");
+  });
+
+  test("runs install, type-check, lint, test in order", () => {
     expect(steps.filter((s) => s.run).map((s) => s.run)).toEqual([
-      'yarn install --frozen-lockfile',
-      'yarn type-check',
-      'yarn lint',
-      'yarn test',
+      "yarn install --frozen-lockfile",
+      "yarn type-check",
+      "yarn lint",
+      "yarn test",
+    ]);
+  });
+
+  test("rust job has safe checkout and runs the gates and policy in order", () => {
+    expect(rust?.defaults?.run["working-directory"]).toBe("rust");
+    const checkout = rust?.steps.find((x) =>
+      x.uses?.startsWith("actions/checkout@v"),
+    );
+    expect(checkout?.with?.["persist-credentials"]).toBe(false);
+    const install = rust?.steps.find((x) =>
+      x.uses?.startsWith("taiki-e/install-action@"),
+    );
+    expect(install?.with?.tool).toBe("cargo-deny,cargo-audit");
+    expect(rust?.steps.filter((x) => x.run).map((x) => x.run)).toEqual([
+      "rustup toolchain install 1.89 --profile minimal --component rustfmt,clippy",
+      "cargo fmt --all -- --check",
+      "cargo clippy --all-targets --locked -- -D warnings",
+      "cargo test --locked",
+      "cargo build --release --locked",
+      "cargo deny check",
+      "cargo audit",
     ]);
   });
 });

@@ -66,7 +66,7 @@ Maps each observed Hive v1 (TypeScript) behavior to its Hive 2.0 policy: `preser
 | SRV-LOOPBACK-001 | The server listens on `127.0.0.1` only and prints `hive listening on http://127.0.0.1:PORT` (src/run.ts:23-25). | Same bind address and ready line. | preserve | none — needs a long-running process; the ready line is measured by the G4 benchmark | not fixtured |
 | CFG-ENV-001 | Missing `HIVE_CONTEXT_DIR`, `HIVE_TOKENS` or a bad `PORT` exits 1 with `Invalid Hive config:` and one `- problem` line each (src/config.ts:36-93, src/run.ts:7-15). | Same checks; message layout may change. | migrate | CFG-ENV-001 | covered |
 | CFG-TOKENS-001 | Tokens shorter than 32 chars and entries without name and email are rejected; the JSON parse error is never echoed (src/config.ts:49-78). | Same checks and the no-echo rule. | preserve | CFG-TOKENS-001 | covered |
-| CFG-TICKETKEY-001 | `project.md` front matter must carry `ticket_key` (uppercase letters/digits); otherwise start fails (src/config.ts:11-30). | `project.md` becomes a manifest with `schema_version` (ADR 0004); ticket_key moves into it. | migrate | CFG-TICKETKEY-001 | covered |
+| CFG-TICKETKEY-001 | `project.md` front matter must carry `ticket_key` (uppercase letters/digits); otherwise start fails (src/config.ts:11-30). | The app repo's `.hive/project.yaml` manifest (`schema_version: 2`) carries `project_key` in the `ticket_key` format, parsed by rust/src/config.rs; context-repo `project.md` migration stays with ADR 0004. | migrate | CFG-TICKETKEY-001 | covered |
 | RUN-ORIGIN-001 | Start refuses an origin that cannot be reached: `cannot reach the context repo's origin; check the remote URL and your SSH key`, exit 1 (src/run.ts:17-21, src/repo.ts:34-46). | Same check and message. | preserve | RUN-ORIGIN-001 | covered |
 | CLI-HELP-001 | `--help` prints usage and exits 0 without prompting (src/cli.ts:8-14,20). | clap-generated help for the `hive` binary. | migrate | CLI-HELP-001 | covered |
 | CLI-NOARG-001 | No argument and a non-TTY stdin prints usage and exits 0 (src/cli.ts:20). | Same: never prompt without a TTY. | preserve | CLI-NOARG-001 | covered |
@@ -113,3 +113,11 @@ Maps each observed Hive v1 (TypeScript) behavior to its Hive 2.0 policy: `preser
 | PKG-BIN-001 | npm package `hive-collab-context` exposes bin `hive-collab-context` -> `dist/cli.js` and ships `dist`, `hooks`, `seed` (package.json:8-15). | v1 stays on npm unchanged; v2 ships the `hive` binary through GitHub Releases (ADR 0002, 0003). | retire | none — packaging metadata, asserted by test/build.test.ts; retired only after HIVE-035 approves the TypeScript retirement | not fixtured |
 | PKG-NODE-001 | Requires Node >= 22.18 and runs `.ts` sources directly in dev (package.json:17-19). | Retired: a single Rust binary has no Node runtime requirement. | retire | none — runtime requirement, not observable behaviour | not fixtured |
 | PKG-LICENSE-001 | Root `LICENSE` is MIT and `package.json` declares MIT (LICENSE:1, package.json:6). | Rust crate keeps MIT; dependency licences are checked with cargo-deny in 2.0. | preserve | none — legal metadata; evidence in migration/inventory.md | not fixtured |
+
+## Approval
+
+- Approver: Tristan (maintainer)
+- Date: 2026-12-11
+- Revision: fec9389
+- Scope: the compatibility map, ADRs 0001–0007, the risk register and the release policy.
+- G8: closed.

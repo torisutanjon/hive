@@ -153,21 +153,22 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 
 ### Hooks (B4)
 
-**T-HOOK-01 Claude matcher misses write-capable tools (known gap, fix in HIVE-037).**
+**T-HOOK-01 Claude matcher misses write-capable tools (gap at the pin, fixed by HIVE-037).**
 - Surface: the Claude guard matcher is `Edit|Write|NotebookEdit|MultiEdit|Bash` (src/tiers.ts:161) and `EDIT_TOOLS.claude` lists the same names (hooks/guard.mjs:5-8). `PowerShell` is not listed, and `decide()` allows every tool not in the list (guard.mjs:45), so the brain can write files through it. `Monitor` is reached only through the `Bash` matcher, on Claude Code 2.1.314 or later.
-- Controls: none for the missing tools.
-- Residual: high until HIVE-037 merges.
+- Controls: none for the missing tools at the pin. Fixed on `develop` by HIVE-037 (`34715b7`): the matcher and `EDIT_TOOLS.claude` include `PowerShell` and `Monitor`; the pin still has the gap.
+- Residual: medium. MCP tools are not covered; existing installs keep the old matcher until the installer is re-run in each project.
 - Migration: matcher and tool lists become data owned by the Claude adapter, checked against the verification matrix; default-deny for unknown write-capable tools in the strict profile (ADR 0005).
 
 **T-HOOK-02 Claude PreToolUse command hooks fail open.**
 - Surface: a hook that crashes, times out or exits with a code other than 2 does not block unless the hook object sets `"onFailure": "block"` (Claude Code 2.1.295 or later). The installer writes `{type:'command', command}` only (src/tiers.ts:99).
 - Controls: the script itself fails closed on bad input (guard.mjs:54-59) and on unknown providers (guard.mjs:44), but a crash of `node` or a missing file is outside it.
-- Residual: high until HIVE-037 (installer will enable `onFailure: "block"` on 2.1.295 or later).
+- Fixed by HIVE-037 (`34715b7`): the installer writes `onFailure: "block"` on Claude Code 2.1.295 or later; the pin still has the gap.
+- Residual: medium. Older Claude Code still fails open on a crash or timeout (the installer warns); existing installs need a re-run.
 - Migration: adapter writes `onFailure: "block"` when the detected version supports it, and reports it in a doctor check.
 
 **T-HOOK-03 `claude --agent hands-careful` gives the main thread hands rights.**
 - Surface: the guard trusts `agent_type` from the payload (guard.mjs:46-47); Claude sets it on the main thread when the session starts with `--agent`.
-- Controls: none; documented limit (HIVE-037).
+- Controls: none. HIVE-037 (`34715b7`) did not fix this; it documents the limit in README.
 - Residual: medium. The brain role is a convention, not an identity.
 - Migration: state this limit in ADR 0005 (hooks are not an OS security boundary); strict profile could compare `agent_id` against known subagents.
 
@@ -180,8 +181,8 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 **T-HOOK-05 Read-only Bash classifier bypass and arbitrary-code commands.**
 - Surface: the brain may run `yarn test|lint|type-check`, `npm test`, `node --test` (guard.mjs:24-26), which execute project-defined scripts, and `cat`/`grep` of any file.
 - Controls: segment splitting on `&&`, `||`, `;`, `|`, `&`, newline; reject quotes, backticks, `>`, `\`, `$`, braces, `<(` (guard.mjs:31-33); `git --output*`, `find -delete/-exec`, `rg --pre` rejected (guard.mjs:17,21-22).
-- Also: `git branch` is allowed when every later argument starts with `-` (guard.mjs:18). Branch options that set upstream configuration (for example `--set-upstream-to`) write `.git/config` through this read-only check. Fixed by HIVE-037 (pending merge, `migration/fix-ledger.md`); the pin still has the gap.
-- Residual: medium. String parsing is not shell parsing; allowed commands can run repo code or read secrets or, until HIVE-037, write git config.
+- Also: `git branch` is allowed when every later argument starts with `-` (guard.mjs:18). Branch options that set upstream configuration (for example `--set-upstream-to`) write `.git/config` through this read-only check. Fixed by HIVE-037 (`34715b7`, `migration/fix-ledger.md`) with a read-only option allowlist; the pin still has the gap.
+- Residual: medium. String parsing is not shell parsing; allowed commands can run repo code or read secrets (HIVE-037 did not change this); at the pin they can also write git config.
 - Migration: keep as heuristic; label it advisory; fixtures HOOK-CLAUDE-004 to 006 freeze today's decisions.
 
 **T-HOOK-06 Codex trust, fail-open outputs and gaps.**
