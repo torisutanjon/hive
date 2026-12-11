@@ -31,4 +31,4 @@ Hive 2.0 is a Rust binary. The dependency set must be current, maintained and fr
 - MSRV floor about 1.89 (matrix); users do not build from source.
 - serde-saphyr is a young dependency; the SEED-QUOTEDKEY-001 and `project.md` fixtures are its acceptance tests (risk R-02).
 - rmcp must be 3.13.0 or later (advisories, risk R-03).
-- Transitive dependencies remain unaudited until a lockfile exists (risk R-11).
+- Transitive dependencies are locked in `rust/Cargo.lock`; the CI `rust` job runs `cargo deny check` (`rust/deny.toml`) and `cargo audit` on it (risk R-11).

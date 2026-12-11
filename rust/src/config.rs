@@ -255,10 +255,17 @@ fn is_ssh_remote(url: &str) -> bool {
         })
 }
 
+/// `git check-ref-format --branch` rules, plus no bare `@` and no Unicode whitespace.
 fn is_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && !branch.starts_with(['-', '/'])
+    !matches!(branch, "@" | "HEAD")
+        && !branch.starts_with('-')
+        && !branch.ends_with('.')
         && !branch.contains("..")
+        && !branch.contains("@{")
+        // Empty parts also cover an empty name, a leading or trailing '/' and "//".
+        && branch
+            .split('/')
+            .all(|p| !p.is_empty() && !p.starts_with('.') && !p.ends_with(".lock"))
         && !branch
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
@@ -527,6 +534,16 @@ workflow:
                     "a*",
                     "'a[b'",
                     "'a\\b'",
+                    "main.lock",
+                    "a/",
+                    "a//b",
+                    "'a@{1}'",
+                    "'@'",
+                    "a.",
+                    ".a",
+                    "a/.b",
+                    "a.lock/b",
+                    "HEAD",
                 ],
             ),
             (
@@ -567,6 +584,12 @@ workflow:
             }
         }
         assert!(with(remote, "ssh://git@host.example:22/owner/repo").is_ok());
+        for good in ["main", "feature/x", "v1.0"] {
+            assert!(
+                with("branch: main", &format!("branch: {good}")).is_ok(),
+                "{good}"
+            );
+        }
     }
 
     fn load_error(path: &Path) -> String {
