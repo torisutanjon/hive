@@ -5,6 +5,6 @@ mod mcp;
 mod security;
 mod storage;
 
-fn main() {
-    cli::run();
+fn main() -> std::process::ExitCode {
+    cli::run()
 }
