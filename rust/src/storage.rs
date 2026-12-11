@@ -1,1 +1,408 @@
 //! owned by HIVE-038
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, Permissions};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("cannot run git")]
+    Spawn(#[source] std::io::Error),
+    #[error("path outside the context repo")]
+    Outside,
+    #[error("path inside .git is not allowed")]
+    InsideGit,
+    #[error("path must name a file")]
+    NotAFile,
+    #[error("cannot access path")]
+    Io(#[source] std::io::Error),
+    #[error("not found")]
+    NotFound,
+    #[error("context repo has uncommitted changes; commit or remove them first")]
+    Dirty,
+    #[error("context repo has an unfinished rebase; finish or abort it first")]
+    Rebasing,
+    #[error("context repo is not on a branch; check one out first")]
+    Detached,
+    #[error("context repo diverged from origin; resolve it by hand in the context repo")]
+    Diverged,
+    #[error("can't reach origin; nothing written")]
+    Unreachable,
+    #[error(
+        "push failed and the context repo changed meanwhile; \
+         the edit and the local commit were kept; resolve it by hand in the context repo"
+    )]
+    Kept,
+    #[error("could not restore the file after a failed change; check the context repo by hand")]
+    Restore,
+    #[error("origin is busy; try again")]
+    Busy,
+    #[error("git failed")]
+    Git,
+}
+
+/// Lexical checks only. Resolves `.` and `..` before any symlink, as v1 does.
+fn lexical(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
+    if rel.as_os_str().as_encoded_bytes().contains(&0) || rel.is_absolute() {
+        return Err(StorageError::Outside);
+    }
+    let mut abs = PathBuf::new();
+    for part in root.join(rel).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                abs.pop();
+            }
+            part => abs.push(part),
+        }
+    }
+    check_real(root, &abs)?;
+    Ok(abs)
+}
+
+/// `path` is under `root` and has no `.git` segment. NTFS ignores case, so `.GIT` is `.git`.
+fn check_real(root: &Path, path: &Path) -> Result<(), StorageError> {
+    let rel = path.strip_prefix(root).map_err(|_| StorageError::Outside)?;
+    if rel.iter().any(|s| s.eq_ignore_ascii_case(".git")) {
+        return Err(StorageError::InsideGit);
+    }
+    Ok(())
+}
+
+/// The target may not exist yet, so the nearest existing ancestor is resolved and re-checked.
+/// Returns the real target and its path relative to the real root.
+fn resolve_for_write(root: &Path, rel: &Path) -> Result<(PathBuf, PathBuf), StorageError> {
+    let abs = lexical(root, rel)?;
+    if abs == root {
+        return Err(StorageError::NotAFile);
+    }
+    let real_root = root.canonicalize().map_err(StorageError::Io)?;
+    let mut probe = abs.as_path();
+    let mut rest = Vec::new();
+    let mut target = loop {
+        match probe.canonicalize() {
+            Ok(real) => break real,
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(StorageError::Io(e)),
+            Err(e) => {
+                // A dangling symlink: writing would follow it to an unchecked place.
+                if probe.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                    return Err(StorageError::Outside);
+                }
+                let (Some(parent), Some(name)) = (probe.parent(), probe.file_name()) else {
+                    return Err(StorageError::Io(e));
+                };
+                rest.push(name);
+                probe = parent;
+            }
+        }
+    };
+    target.extend(rest.iter().rev());
+    check_real(&real_root, &target)?;
+    let rel = target
+        .strip_prefix(&real_root)
+        .map_err(|_| StorageError::Outside)?
+        .to_path_buf();
+    Ok((target, rel))
+}
+
+/// For reads: the target must exist. Returns its real path.
+fn resolve_safe(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
+    let abs = lexical(root, rel)?;
+    let real = abs.canonicalize().map_err(|e| match e.kind() {
+        ErrorKind::NotFound => StorageError::NotFound,
+        _ => StorageError::Io(e),
+    })?;
+    check_real(&root.canonicalize().map_err(StorageError::Io)?, &real)?;
+    Ok(real)
+}
+
+/// Writes `bytes` and `mode` back; a file that already holds them is not rewritten.
+fn put_back(path: &Path, bytes: &[u8], mode: Permissions) -> std::io::Result<()> {
+    if fs::read(path).is_ok_and(|now| now == bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?; // `git rm` removes emptied directories
+    }
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, mode)
+}
+
+/// System git, run in one repo. `program` is injected so tests can instrument it.
+pub struct Git {
+    pub program: OsString,
+    pub root: PathBuf,
+}
+
+impl Git {
+    /// Any exit status is `Ok`; callers decide what a failure means.
+    fn run(&self, args: &[&OsStr]) -> Result<Output, StorageError> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(["-c", "user.name=Hive", "-c", "user.email=hive@localhost"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            command.env(
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o ConnectTimeout=10",
+            );
+        }
+        command.output().map_err(StorageError::Spawn)
+    }
+
+    fn call(&self, args: &[&str]) -> Result<Output, StorageError> {
+        self.run(&args.iter().map(OsStr::new).collect::<Vec<_>>())
+    }
+
+    /// Stdout without the trailing newline; a non-zero exit is an error.
+    fn output(&self, args: &[&str]) -> Result<String, StorageError> {
+        let output = self.call(args)?;
+        if !output.status.success() {
+            return Err(StorageError::Git);
+        }
+        let text = String::from_utf8(output.stdout).map_err(|_| StorageError::Git)?;
+        Ok(text.trim_end_matches('\n').into())
+    }
+}
+
+pub struct ContextRepo {
+    git: Git,
+    /// Canonical.
+    root: PathBuf,
+}
+
+impl ContextRepo {
+    pub fn new(git: Git) -> Result<Self, StorageError> {
+        let root = git.root.canonicalize().map_err(StorageError::Io)?;
+        Ok(Self { git, root })
+    }
+
+    /// The real target and its path relative to the root, guarded.
+    pub fn resolve_for_write(&self, rel: &Path) -> Result<(PathBuf, PathBuf), StorageError> {
+        resolve_for_write(&self.root, rel)
+    }
+
+    /// The real path of an existing file or directory, guarded.
+    pub fn resolve_safe(&self, rel: &Path) -> Result<PathBuf, StorageError> {
+        resolve_safe(&self.root, rel)
+    }
+
+    pub fn add(&self, rel: &Path) -> Result<(), StorageError> {
+        self.on_path(&["add"], rel)
+    }
+
+    pub fn remove(&self, rel: &Path) -> Result<(), StorageError> {
+        self.on_path(&["rm", "-q"], rel)
+    }
+
+    fn on_path(&self, command: &[&str], rel: &Path) -> Result<(), StorageError> {
+        let mut args: Vec<&OsStr> = command.iter().map(OsStr::new).collect();
+        args.extend([OsStr::new("--"), rel.as_os_str()]);
+        if self.git.run(&args)?.status.success() {
+            Ok(())
+        } else {
+            Err(StorageError::Git)
+        }
+    }
+
+    /// Runs `change` on the clean file `rel`; if it fails, puts that one path back,
+    /// on disk and in the index, as it was.
+    pub fn restoring<T, E: From<StorageError>>(
+        &self,
+        abs: &Path,
+        rel: &Path,
+        change: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let before = match fs::read(abs) {
+            Ok(bytes) => {
+                let mode = fs::metadata(abs).map_err(StorageError::Io)?.permissions();
+                Some((bytes, mode))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(StorageError::Io(e).into()),
+        };
+        let new_dirs: Vec<&Path> = abs
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| !dir.exists())
+            .collect();
+        change().map_err(|error| {
+            // The tree was clean, so the index entry to go back to is the one in HEAD.
+            let index = self.on_path(&["reset", "-q"], rel);
+            let file = match before {
+                Some((bytes, mode)) => put_back(abs, &bytes, mode),
+                None => match fs::remove_file(abs) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                    _ => {
+                        for dir in new_dirs {
+                            // Fails, rightly, if something else is in it by now.
+                            let _ = fs::remove_dir(dir);
+                        }
+                        Ok(())
+                    }
+                },
+            };
+            if index.is_ok() && file.is_ok() {
+                error
+            } else {
+                StorageError::Restore.into()
+            }
+        })
+    }
+
+    /// Commits what is staged. `None` if nothing is.
+    pub fn commit(&self, message: &str, author: &str) -> Result<Option<String>, StorageError> {
+        match self
+            .git
+            .call(&["diff", "--cached", "--quiet"])?
+            .status
+            .code()
+        {
+            Some(0) => return Ok(None),
+            Some(1) => {}
+            _ => return Err(StorageError::Git),
+        }
+        self.git
+            .output(&["commit", "-q", "-m", message, "--author", author])?;
+        self.git
+            .output(&["rev-parse", "--verify", "HEAD"])
+            .map(Some)
+    }
+
+    /// Runs `op` on a clean, locked, up to date repo and pushes what it committed.
+    /// `op` also returns the commit it made, if any.
+    pub fn sync<T, E: From<StorageError>>(
+        &self,
+        mut op: impl FnMut() -> Result<(T, Option<String>), E>,
+    ) -> Result<T, E> {
+        let _lock = self.lock()?; // released on drop
+        self.check_clean()?;
+        if !self
+            .git
+            .call(&["config", "--get", "remote.origin.url"])?
+            .status
+            .success()
+        {
+            return op().map(|(result, _)| result);
+        }
+        let head = self.git.call(&["symbolic-ref", "-q", "HEAD"])?;
+        if !head.status.success() {
+            return Err(StorageError::Detached.into());
+        }
+        // Full ref names: a branch may be called `+x`, which is a forced refspec when bare.
+        let head = String::from_utf8(head.stdout).map_err(|_| StorageError::Git)?;
+        let head = head.trim_end_matches('\n');
+        let branch = head.strip_prefix("refs/heads/").ok_or(StorageError::Git)?;
+        let refspec = format!("HEAD:{head}");
+        let range = format!("refs/remotes/origin/{branch}..HEAD");
+        self.pull(head)?;
+        for _ in 0..3 {
+            let tip = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
+            let (result, made) = op()?;
+            let ahead = self.git.output(&["rev-list", "--count", &range]);
+            let push = ahead.and_then(|ahead| match ahead.as_str() {
+                "0" => Ok(None),
+                _ => self
+                    .git
+                    .call(&["push", "--porcelain", "-q", "origin", &refspec])
+                    .map(Some),
+            });
+            let push = match push {
+                Ok(Some(push)) if !push.status.success() => Ok(push),
+                Err(error) => Err(error),
+                Ok(_) => return Ok(result),
+            };
+            if let Some(made) = made {
+                self.roll_back(&made, &tip)?;
+            }
+            let push = push?;
+            let rejected = String::from_utf8_lossy(&push.stdout).lines().any(|line| {
+                line.starts_with('!')
+                    && (line.contains("[rejected]") || line.contains("[remote rejected]"))
+            });
+            if !rejected {
+                return Err(StorageError::Unreachable.into());
+            }
+            // An edit that survived the reset would make `pull` fail as if origin were down.
+            self.check_clean()?;
+            self.pull(head)?;
+        }
+        Err(StorageError::Busy.into())
+    }
+
+    /// Resets only our own commit: HEAD is still `made`, and it sits directly on `tip`.
+    /// `Kept` if it does not, or if git cannot say or do so.
+    fn roll_back(&self, made: &str, tip: &str) -> Result<(), StorageError> {
+        let reset = || -> Result<bool, StorageError> {
+            let head = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
+            let parent = self
+                .git
+                .output(&["rev-parse", "--verify", &format!("{made}^")])?;
+            // `--keep` refuses, rather than overwrites, an edit made since the commit.
+            Ok(head == made
+                && parent == tip
+                && self
+                    .git
+                    .call(&["reset", "-q", "--keep", tip])?
+                    .status
+                    .success())
+        };
+        match reset() {
+            Ok(true) => Ok(()),
+            _ => Err(StorageError::Kept),
+        }
+    }
+
+    /// Excludes other `hive` processes (and threads) from this repo.
+    fn lock(&self) -> Result<File, StorageError> {
+        let path = self.git.output(&["rev-parse", "--git-path", "hive.lock"])?;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(path))
+            .map_err(StorageError::Io)?;
+        file.lock().map_err(StorageError::Io)?;
+        Ok(file)
+    }
+
+    fn check_clean(&self) -> Result<(), StorageError> {
+        // First, so `pull` below never runs `rebase --abort` on someone else's rebase.
+        for state in ["rebase-merge", "rebase-apply"] {
+            let path = self.git.output(&["rev-parse", "--git-path", state])?;
+            if fs::exists(self.root.join(path)).map_err(StorageError::Io)? {
+                return Err(StorageError::Rebasing);
+            }
+        }
+        let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
+        if self.git.output(&status)?.is_empty() {
+            Ok(())
+        } else {
+            Err(StorageError::Dirty)
+        }
+    }
+
+    fn pull(&self, head: &str) -> Result<(), StorageError> {
+        let pull = ["pull", "-q", "--rebase", "origin", head];
+        if self.git.call(&pull)?.status.success() {
+            return Ok(());
+        }
+        // As v1: there is a rebase to abort only if the pull conflicted.
+        if self.git.call(&["rebase", "--abort"])?.status.success() {
+            Err(StorageError::Diverged)
+        } else {
+            Err(StorageError::Unreachable)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

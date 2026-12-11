@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdir, readFile, realpath } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /** Messages are safe to show clients: never include absolute paths. */
@@ -74,6 +74,8 @@ export async function resolveForWrite(root: string, rel: string): Promise<{ abs:
       break;
     } catch (e) {
       if (code(e) !== 'ENOENT') throw e;
+      // A dangling symlink: writing would follow it to an unchecked place. Checked at every level.
+      if ((await lstat(probe).catch(() => null))?.isSymbolicLink()) throw new ContextError('path outside the context repo');
       rest.unshift(basename(probe));
       probe = dirname(probe);
     }
