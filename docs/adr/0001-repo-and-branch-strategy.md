@@ -7,7 +7,7 @@
 
 ## Context
 
-The Rust migration spec (section 2) calls for a long-lived `feat/hive-v2-rust` integration branch. The v1 TypeScript code keeps changing on `develop` (for example HIVE-036 and the pending HIVE-037), and every ticket is reviewed as its own pull request.
+The Rust migration spec (section 2) calls for a long-lived `feat/hive-v2-rust` integration branch. The v1 TypeScript code keeps changing on `develop` (for example HIVE-036 and HIVE-037), and every ticket is reviewed as its own pull request.
 
 ## Decision
 

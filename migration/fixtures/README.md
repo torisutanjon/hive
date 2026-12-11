@@ -2,7 +2,7 @@
 
 Language-neutral JSON cases that record what Hive v1 (TypeScript) does at the pinned SHA in `migration/baseline.md`. One file per case: `migration/fixtures/<area>/<ID>.json`, where `<ID>` equals the case `id` and the row `Test` cell in `migration/compatibility.md`. Areas: `mcp`, `cli`, `install`, `hook`, `seed`, `tiers`, `git`. (Server transport, auth, workflow and config cases live under `mcp` or `cli`, the surface a client sees.)
 
-Run against v1: `yarn test test/contracts.test.ts` (inside `yarn test`). The traceability guard is `yarn test test/migration.test.ts`. The runner executes the working tree, which `git diff develop -- src hooks seed` keeps identical to the pin.
+Run against v1: `yarn test test/contracts.test.ts` (inside `yarn test`). The traceability guard is `yarn test test/migration.test.ts`. The runner executes the working tree. Its `src` and `hooks` differ from the pin by HIVE-037 (`34715b7`, see `migration/fix-ledger.md`); `seed` is identical to the pin.
 
 Fixtures use temporary directories only (a temp HOME, a project repo, a bare origin and a clone) and fake tokens (`aaaa...`, `bbbb...`). They never read the real `~/.hive`, real tokens or a real context repo. `claude` and `codex` are replaced by stub scripts on `PATH`.
 
