@@ -70,7 +70,7 @@ Residual risk is the author's rating (low, medium, high) after the current contr
 - Surface: `path` arguments of list, read, search, write, delete, history.
 - Controls: lexical check for NUL, absolute and `..` (src/context.ts:27-34); `.git` segments denied case-insensitively (context.ts:19-20,31-33); real-path re-check for symlinks (context.ts:42-61,64-84); search skips escaping symlinks (context.ts:129-132); git runs with literal pathspecs (src/repo.ts:27-32).
 - Residual: low to medium. Check-then-use gap between `realpath` and the write (time of check to time of use); symlink creation inside the context dir by a local attacker.
-- Migration: preserve all messages (fixtures GIT-PATH*-001, GIT-SYMLINK-001); in Rust prefer `openat`-style no-follow opens.
+- Migration: preserve all messages (fixtures GIT-PATH*-001, GIT-SYMLINK-001, GIT-SYMLINK-002); in Rust prefer `openat`-style no-follow opens.
 
 **T-MCP-04 Attribution without authorization.**
 - Surface: any valid token can write, delete or revert any path.

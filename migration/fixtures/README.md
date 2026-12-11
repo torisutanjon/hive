@@ -2,9 +2,9 @@
 
 Language-neutral JSON cases that record what Hive v1 (TypeScript) does at the pinned SHA in `migration/baseline.md`. One file per case: `migration/fixtures/<area>/<ID>.json`, where `<ID>` equals the case `id` and the row `Test` cell in `migration/compatibility.md`. Areas: `mcp`, `cli`, `install`, `hook`, `seed`, `tiers`, `git`. (Server transport, auth, workflow and config cases live under `mcp` or `cli`, the surface a client sees.)
 
-Run against v1: `yarn test test/contracts.test.ts` (inside `yarn test`). The traceability guard is `yarn test test/migration.test.ts`. The runner executes the working tree. Its `src` and `hooks` differ from the pin by HIVE-037 (`34715b7`, see `migration/fix-ledger.md`); `seed` is identical to the pin.
+Run against v1: `yarn test test/contracts.test.ts` (inside `yarn test`). The traceability guard is `yarn test test/migration.test.ts`. The runner executes the working tree. Its `src` and `hooks` differ from the pin by HIVE-037 (`34715b7`) and HIVE-040 (`ba2a32a`; see `migration/fix-ledger.md`); `seed` is identical to the pin.
 
-Post-pin fixtures (added or changed by HIVE-037) describe post-fix behaviour, not the pin: `HOOK-BRANCH-001`, `HOOK-POWERSHELL-001`, `TIERS-BUILTIN-001`. To reproduce the pinned baseline, run the contracts at `a57ba91` (`src`, `hooks` and `seed` identical to pin `174193a`) in a throwaway worktree, from the repo root:
+Post-pin fixtures (added or changed by HIVE-037 or HIVE-040) describe post-fix behaviour, not the pin: `HOOK-BRANCH-001`, `HOOK-POWERSHELL-001`, `TIERS-BUILTIN-001`, `GIT-SYMLINK-002`. To reproduce the pinned baseline, run the contracts at `a57ba91` (`src`, `hooks` and `seed` identical to pin `174193a`) in a throwaway worktree, from the repo root:
 
 ```sh
 d=$(mktemp -d)
