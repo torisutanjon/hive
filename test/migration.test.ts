@@ -143,9 +143,8 @@ describe('citations', () => {
     const lines = new Map<string, number | null>();
     const count = (path: string): number | null => {
       if (!lines.has(path)) {
-        const exists = git('cat-file', '-e', `${p}:${path}`).status === 0;
-        const text = exists ? git('show', `${p}:${path}`).stdout : '';
-        lines.set(path, exists ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : null);
+        const { status, stdout: text } = git('show', `${p}:${path}`);
+        lines.set(path, status === 0 ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : null);
       }
       return lines.get(path) ?? null;
     };
@@ -153,7 +152,10 @@ describe('citations', () => {
     for (const doc of docs()) {
       for (const m of read(doc).matchAll(/(?<![\w./-])((?:src|hooks|seed|test|docs)\/[\w./-]*\w|package\.json|LICENSE):(\d+(?:[-,]\d+)*)/g)) {
         const max = count(m[1] as string);
-        if (max === null) continue;
+        if (max === null) {
+          bad.push(`${doc}: ${m[0]} (not readable at the pin)`);
+          continue;
+        }
         for (const n of (m[2] as string).split(/[-,]/).map(Number)) if (n < 1 || n > max) bad.push(`${doc}: ${m[0]} (file has ${max} lines)`);
       }
     }

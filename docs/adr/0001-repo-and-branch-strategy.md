@@ -1,13 +1,13 @@
 # ADR 0001: Repo and branch strategy
 
-- Status: Proposed
+- Status: Accepted (approved 2026-12-11 at fec9389)
 - Date: 2026-12-10
 - Ticket: HIVE-024 (AC8, AC12)
-- Deciders: maintainer (Tristan); decision recorded 2026-12-10, approval record added in G8
+- Deciders: maintainer (Tristan); decision recorded 2026-12-10, approved 2026-12-11 at fec9389
 
 ## Context
 
-The Rust migration spec (section 2) calls for a long-lived `feat/hive-v2-rust` integration branch. The v1 TypeScript code keeps changing on `develop` (for example HIVE-036 and the pending HIVE-037), and every ticket is reviewed as its own pull request.
+The Rust migration spec (section 2) calls for a long-lived `feat/hive-v2-rust` integration branch. The v1 TypeScript code keeps changing on `develop` (for example HIVE-036 and HIVE-037), and every ticket is reviewed as its own pull request.
 
 ## Decision
 

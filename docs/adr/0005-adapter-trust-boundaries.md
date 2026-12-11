@@ -1,6 +1,6 @@
 # ADR 0005: Adapter trust boundaries
 
-- Status: Proposed
+- Status: Accepted (approved 2026-12-11 at fec9389)
 - Date: 2026-12-10
 - Ticket: HIVE-024 (AC8)
 - Evidence: `migration/threat-model.md` (T-HOOK-01 to 08, T-MCP-06, T-TIER-01 to 04), `migration/verification-matrix.md` section 3

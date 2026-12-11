@@ -1,6 +1,6 @@
 # ADR 0004: Storage, schema and migration (the migration ADR)
 
-- Status: Proposed
+- Status: Accepted (approved 2026-12-11 at fec9389)
 - Date: 2026-12-10
 - Ticket: HIVE-024 (AC5, AC8)
 
@@ -8,7 +8,7 @@
 
 v1 keeps shared context in a separate git repo (`~/.hive/<owner>/<repo>`; layout `project.md`, `tickets/`, `specs/`, `decisions/`, `sessions/`, `claims/`, `workflow/`) and `~/.hive/config.json` (contexts, projects, providers). `project.md` front matter carries `ticket_key`. There is no schema version. Git is the source of truth; there is no database.
 
-## Decision (proposed migration approach)
+## Decision (migration approach)
 
 1. The context repo stays separate from the application repo and remains the source of truth, in git.
 2. Add `schema_version` to `project.md` (absent means 1). 2.0 reads schema 1 and 2.
@@ -25,7 +25,7 @@ Phased: (a) 2.0 reads and writes schema 1 behind the compatibility layer; (b) op
 
 - Before migration: nothing changed.
 - After the migration commit is made but **not pushed**: a local `git reset --hard refs/hive/pre-migrate-<date>` in the context repo is valid, because no other clone has the commit.
-- After it is pushed (the default for a shared origin): the default rollback is a **pushed revert commit of the migration commit** (`hive migrate --rollback`). History is kept and nothing is force-pushed. A reset does not work here, because v1 writes with `git pull --rebase` (src/repo.ts:80-93, retry loop :94-123) and would pull the migration commit straight back.
+- After it is pushed (the default for a shared origin): the default rollback is a **pushed revert commit of the migration commit** (`hive migrate --rollback`). Automatic rollback is allowed only when no commit follows the migration commit on the shared branch. If any commit follows it, the command refuses and rollback is a manual, maintainer-approved procedure: stop all writers, then convert or consciously discard the later schema-2 changes. History is kept and nothing is force-pushed. A reset does not work here, because v1 writes with `git pull --rebase` (src/repo.ts:80-93, retry loop :94-123) and would pull the migration commit straight back.
 - A coordinated force-push of the pre-migration state is an exceptional procedure that needs explicit maintainer approval each time, with every user's clone reset by hand. It is not part of the default flow.
 - After rollback, start v1 (after the manual stop step above is reversed).
 

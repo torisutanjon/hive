@@ -1,6 +1,6 @@
 # ADR 0002: Rust dependencies and packaging
 
-- Status: Proposed
+- Status: Accepted (approved 2026-12-11 at fec9389)
 - Date: 2026-12-10
 - Ticket: HIVE-024 (AC5, AC8)
 - Evidence: `migration/verification-matrix.md` (retrieved 2026-12-10)
@@ -11,7 +11,7 @@ Hive 2.0 is a Rust binary. The dependency set must be current, maintained and fr
 
 ## Decision
 
-- Proposed crates (versions and MSRV in the verification matrix): rmcp 3.13.0 (stdio via `transport-io`, streamable HTTP via `transport-streamable-http-server`), clap 4.6.10, serde 1.0.230, serde_json 1.0.157 or later, tokio 1.54.1, tracing with tracing-subscriber 0.3.20 or later, thiserror 2, anyhow 1.0.103 or later, sha2 0.11, tempfile 3 (dev).
+- Crates (versions and MSRV in the verification matrix): rmcp 3.13.0 (stdio via `transport-io`, streamable HTTP via `transport-streamable-http-server`), clap 4.6.10, serde 1.0.230, serde_json 1.0.157 or later, tokio 1.54.1, tracing with tracing-subscriber 0.3.20 or later, thiserror 2, anyhow 1.0.103 or later, sha2 0.11, tempfile 3 (dev).
 - YAML parser: **serde-saphyr 3.0.0** with `strict_booleans: true`, nullable fields as `Option<String>`, minor version pinned. Fallback: serde_norway. `serde_yaml` (archived) and `serde_yml` (RUSTSEC-2025-0068) are rejected.
 - SQLite (rusqlite 0.44.0) is verified but its use is not decided here (ADR 0004). If used, `bundled` needs a C compiler in CI.
 - Toolchain: pin Rust 1.89 in `rust-toolchain.toml`.
