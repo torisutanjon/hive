@@ -1,9 +1,9 @@
 # ADR 0001: Repo and branch strategy
 
-- Status: Proposed
+- Status: Accepted (approved 2026-12-11 at fec9389)
 - Date: 2026-12-10
 - Ticket: HIVE-024 (AC8, AC12)
-- Deciders: maintainer (Tristan); decision recorded 2026-12-10, approval record added in G8
+- Deciders: maintainer (Tristan); decision recorded 2026-12-10, approved 2026-12-11 at fec9389
 
 ## Context
 

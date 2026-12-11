@@ -1,6 +1,6 @@
 # ADR 0004: Storage, schema and migration (the migration ADR)
 
-- Status: Proposed
+- Status: Accepted (approved 2026-12-11 at fec9389)
 - Date: 2026-12-10
 - Ticket: HIVE-024 (AC5, AC8)
 
@@ -8,7 +8,7 @@
 
 v1 keeps shared context in a separate git repo (`~/.hive/<owner>/<repo>`; layout `project.md`, `tickets/`, `specs/`, `decisions/`, `sessions/`, `claims/`, `workflow/`) and `~/.hive/config.json` (contexts, projects, providers). `project.md` front matter carries `ticket_key`. There is no schema version. Git is the source of truth; there is no database.
 
-## Decision (proposed migration approach)
+## Decision (migration approach)
 
 1. The context repo stays separate from the application repo and remains the source of truth, in git.
 2. Add `schema_version` to `project.md` (absent means 1). 2.0 reads schema 1 and 2.

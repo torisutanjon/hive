@@ -42,9 +42,9 @@ v1 reads front matter with the npm `yaml` package (YAML 1.2 core schema), so `TR
 | serde_yaml_ng | stale | avoid |
 | saphyr | 0.4.1, active, no serde integration | not enough alone |
 | yaml-rust2 | 0.13.2, active, no serde integration | not enough alone |
-| **serde-saphyr** | **3.0.0 (2026-12-06)**, MSRV 1.89, MIT OR Apache-2.0, pure Rust, `unsafe` forbidden, input budgets | **proposed** (80% confidence) |
+| **serde-saphyr** | **3.0.0 (2026-12-06)**, MSRV 1.89, MIT OR Apache-2.0, pure Rust, `unsafe` forbidden, input budgets | **accepted** (ADR 0002; 80% confidence) |
 
-Proposal: **serde-saphyr 3.0.0** with `strict_booleans: true` to match YAML 1.2 core behavior as read by the npm `yaml` package. Nullable fields are `Option<String>` (a `NULL` value into a plain `String` is an error unless `null_as_string` is set). Risk: option churn between 3.x minors, so pin the minor version. Source: `https://crates.io/crates/serde-saphyr` and its repository, retrieved 2026-12-10. Acceptance test before ADR 0002 is approved: parse every seeded `project.md` and the SEED-* fixtures with the chosen parser and compare to the fixture expectations.
+Decision (ADR 0002): **serde-saphyr 3.0.0** with `strict_booleans: true` to match YAML 1.2 core behavior as read by the npm `yaml` package. Nullable fields are `Option<String>` (a `NULL` value into a plain `String` is an error unless `null_as_string` is set). Risk: option churn between 3.x minors, so pin the minor version. Source: `https://crates.io/crates/serde-saphyr` and its repository, retrieved 2026-12-10. Acceptance test before ADR 0002 is approved: parse every seeded `project.md` and the SEED-* fixtures with the chosen parser and compare to the fixture expectations.
 
 ## 3. Hook contracts compared with `hooks/guard.mjs` at the pin
 

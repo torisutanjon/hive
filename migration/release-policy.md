@@ -1,6 +1,6 @@
-# Proposed release and support policy
+# Release and support policy
 
-Status: proposal. The 90-day window below was decided by the maintainer on 2026-12-10; the policy as a whole stays a proposal until the approval record (G8) exists. The Approval section of `migration/compatibility.md` is pending G8. Pinned v1 SHA: 174193ab7d8e76f40da1e9eab691d25eabb2b336.
+Status: approved by the maintainer (Tristan) on 2026-12-11 at revision fec9389. The 90-day window below was decided on 2026-12-10. The approval record is the Approval section of `migration/compatibility.md`. Pinned v1 SHA: 174193ab7d8e76f40da1e9eab691d25eabb2b336.
 
 ## Channels
 

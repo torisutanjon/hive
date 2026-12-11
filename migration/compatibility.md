@@ -113,3 +113,11 @@ Maps each observed Hive v1 (TypeScript) behavior to its Hive 2.0 policy: `preser
 | PKG-BIN-001 | npm package `hive-collab-context` exposes bin `hive-collab-context` -> `dist/cli.js` and ships `dist`, `hooks`, `seed` (package.json:8-15). | v1 stays on npm unchanged; v2 ships the `hive` binary through GitHub Releases (ADR 0002, 0003). | retire | none — packaging metadata, asserted by test/build.test.ts; retired only after HIVE-035 approves the TypeScript retirement | not fixtured |
 | PKG-NODE-001 | Requires Node >= 22.18 and runs `.ts` sources directly in dev (package.json:17-19). | Retired: a single Rust binary has no Node runtime requirement. | retire | none — runtime requirement, not observable behaviour | not fixtured |
 | PKG-LICENSE-001 | Root `LICENSE` is MIT and `package.json` declares MIT (LICENSE:1, package.json:6). | Rust crate keeps MIT; dependency licences are checked with cargo-deny in 2.0. | preserve | none — legal metadata; evidence in migration/inventory.md | not fixtured |
+
+## Approval
+
+- Approver: Tristan (maintainer)
+- Date: 2026-12-11
+- Revision: fec9389
+- Scope: the compatibility map, ADRs 0001–0007, the risk register and the release policy.
+- G8: closed.
