@@ -113,5 +113,23 @@ impl Git {
     }
 }
 
+pub struct ContextRepo {
+    git: Git,
+    /// Canonical.
+    root: PathBuf,
+}
+
+impl ContextRepo {
+    pub fn new(git: Git) -> Result<Self, StorageError> {
+        let root = git.root.canonicalize().map_err(StorageError::Io)?;
+        Ok(Self { git, root })
+    }
+
+    /// The real target and its path relative to the root, guarded.
+    pub fn resolve_for_write(&self, rel: &Path) -> Result<(PathBuf, PathBuf), StorageError> {
+        resolve_for_write(&self.root, rel)
+    }
+}
+
 #[cfg(test)]
 mod tests;
