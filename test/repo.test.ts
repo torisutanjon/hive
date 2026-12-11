@@ -105,6 +105,47 @@ describe('guards', () => {
       rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  const refused = async (call: Promise<unknown>, outside: string, label: string): Promise<void> => {
+    const e = await call.then(() => null, (err: unknown) => err);
+    expect(e, label).toBeInstanceOf(ContextError);
+    const { message } = e as ContextError;
+    expect(message, label).toBe('path outside the context repo');
+    expect(message).not.toContain(root);
+    expect(message).not.toContain(outside);
+  };
+
+  test('a dangling symlink is refused and nothing is written through it', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'hive-repo-out-'));
+    try {
+      symlinkSync(join(root, '.git/hooks/pre-commit'), join(root, 'dangle-git'));
+      symlinkSync(join(outside, 'new.md'), join(root, 'dangle'));
+      symlinkSync(join(outside, 'nodir'), join(root, 'dangledir'));
+      // Commit the links first, or write() would commit them as manual edits.
+      g('add', '-A');
+      g('-c', 'user.name=Seed', '-c', 'user.email=seed@x', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'links');
+      const count = g('rev-list', '--count', 'HEAD');
+      for (const p of ['dangle-git', 'dangle', 'dangledir/x.md']) {
+        await refused(repo.write(p, 'x', 'm', ada), outside, p);
+      }
+      expect(existsSync(join(root, '.git/hooks/pre-commit'))).toBe(false);
+      expect(readdirSync(outside)).toEqual([]);
+      expect(g('rev-list', '--count', 'HEAD')).toBe(count);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('newTicket through a dangling tickets dir is refused', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'hive-repo-out-'));
+    try {
+      symlinkSync(join(outside, 't'), join(root, 'tickets'));
+      await refused(repo.newTicket('X', 't', ada), outside, 'tickets');
+      expect(readdirSync(outside)).toEqual([]);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('pathspec magic', () => {
