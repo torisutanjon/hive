@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use super::{ContextRepo, Git, resolve_for_write};
-use crate::domain::{self, Author, DeleteRequest, DomainError, WriteRequest};
+use crate::domain::{self, Author, DeleteRequest, DomainError, ReadRequest, WriteRequest};
 use crate::security::{TrustContext, TrustError, TrustReceipt};
 
 fn real_git() -> PathBuf {
@@ -25,8 +25,15 @@ fn instrumented_git(dir: &Path, log: &Path) -> PathBuf {
         log.display(),
         real_git().display(),
     );
-    std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A child writes it: a write fd held here leaks into other tests' forks (ETXTBSY).
+    let mut writer = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(&script)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut writer.stdin.take().unwrap(), text.as_bytes()).unwrap();
+    assert!(writer.wait().unwrap().success());
     script
 }
 
@@ -233,8 +240,9 @@ fn delete_request(path: &str) -> DeleteRequest {
 /// A context repo behind an instrumented git. Returns the tools dir, repo dir, log and repo.
 fn gated_repo() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, ContextRepo) {
     let tools = tempfile::tempdir().unwrap();
-    let dir = context_repo();
-    std::fs::write(dir.path().join("a.md"), "old").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    commit_file(dir.path(), "a.md", "old", "init");
     let log = tools.path().join("log");
     std::fs::write(&log, "").unwrap();
     let repo = ContextRepo::new(Git {
@@ -369,4 +377,322 @@ fn ungated_write_and_delete_keep_v1_guard_and_base_errors() {
         assert_eq!(result.unwrap_err().to_string(), text);
     }
     assert_eq!(snapshot(dir.path()), before);
+}
+
+/// Real git for test setup, bypassing the instrumented one. Returns trimmed stdout.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new(real_git())
+        .args(["-c", "user.name=Bob", "-c", "user.email=bob@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+fn commit_file(dir: &Path, path: &str, content: &str, message: &str) {
+    std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+    std::fs::write(dir.join(path), content).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", message]);
+}
+
+const HELLO: &str = "Hello World\n";
+const HELLO_SHA: &str = "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26";
+const UNREACHABLE: &str = "can't reach origin; nothing written";
+
+/// The "basic" fixture: a bare origin and a clone of it, used as the context repo.
+struct Shared {
+    tmp: tempfile::TempDir,
+    origin: PathBuf,
+    local: PathBuf,
+    repo: ContextRepo,
+}
+
+fn shared() -> Shared {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin.git");
+    let local = tmp.path().join("local");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    git(tmp.path(), &["clone", "-q", "origin.git", "local"]);
+    git(&local, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    commit_file(&local, "notes/a.md", HELLO, "init");
+    git(&local, &["push", "-q", "origin", "main"]);
+    let repo = ContextRepo::new(Git {
+        program: real_git().into(),
+        root: local.clone(),
+    })
+    .unwrap();
+    Shared {
+        tmp,
+        origin,
+        local,
+        repo,
+    }
+}
+
+impl Shared {
+    /// Another developer commits `path` and pushes it.
+    fn remote_edit(&self, path: &str, content: &str) {
+        git(self.tmp.path(), &["clone", "-q", "origin.git", "other"]);
+        let other = self.tmp.path().join("other");
+        commit_file(&other, path, content, "remote edit");
+        git(&other, &["push", "-q", "origin", "main"]);
+    }
+
+    /// Everything a refused write must leave alone.
+    fn state(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+        (
+            snapshot(&self.local),
+            git(&self.local, &["rev-parse", "HEAD"]),
+            git(&self.local, &["for-each-ref", "refs/heads"]),
+            git(&self.origin, &["for-each-ref"]),
+        )
+    }
+
+    fn refuses(&self, request: WriteRequest, text: &str) {
+        let before = self.state();
+        let error = domain::write(&self.repo, None, request).unwrap_err();
+        assert_eq!(error.to_string(), text);
+        assert_eq!(self.state(), before);
+    }
+}
+
+// GIT-SYNC-001
+#[test]
+fn write_pulls_then_commits_as_the_author_and_pushes() {
+    let s = shared();
+    s.remote_edit("remote.md", "remote\n");
+    let written = domain::write(&s.repo, None, write_request("notes/c.md", None)).unwrap();
+    assert_eq!(
+        std::fs::read(s.local.join("remote.md")).unwrap(),
+        b"remote\n"
+    );
+    let head = git(&s.local, &["rev-parse", "HEAD"]);
+    assert_eq!(written.commit.as_deref(), Some(head.as_str()));
+    assert_eq!(git(&s.origin, &["rev-parse", "main"]), head);
+    assert_eq!(
+        git(&s.origin, &["log", "-2", "--format=%s|%an|%ae|%cn", "main"]),
+        "m|A|a@example.com|Hive\nremote edit|Bob|bob@example.com|Bob"
+    );
+}
+
+// GIT-NOOP-001
+#[test]
+fn identical_overwrite_makes_no_commit() {
+    let s = shared();
+    let before = s.state();
+    let mut request = write_request("notes/a.md", Some(HELLO_SHA));
+    request.content = HELLO.into();
+    let written = domain::write(&s.repo, None, request).unwrap();
+    assert_eq!(written.commit, None);
+    assert_eq!(written.version.as_deref(), Some(HELLO_SHA));
+    assert_eq!(s.state(), before);
+}
+
+// GIT-STALE-001, GIT-BASE-001, GIT-MESSAGE-001
+#[test]
+fn stale_base_missing_base_and_blank_message_are_refused() {
+    let s = shared();
+    s.refuses(
+        write_request("notes/a.md", Some("stale")),
+        &format!("file changed since base; current version {HELLO_SHA}"),
+    );
+    s.refuses(write_request("nope.md", Some("x")), "not found");
+    let mut request = write_request("notes/b.md", None);
+    request.message = "  ".into();
+    s.refuses(request, "message must not be empty");
+    let mut request = delete_request("notes/a.md");
+    request.message = "\r\n".into();
+    let error = domain::delete(&s.repo, None, request).unwrap_err();
+    assert_eq!(error.to_string(), "message must not be empty");
+}
+
+// GIT-ORIGINDOWN-001
+#[test]
+fn unreachable_origin_fails_the_write() {
+    let s = shared();
+    git(&s.local, &["remote", "set-url", "origin", "../missing.git"]);
+    s.refuses(write_request("notes/b.md", None), UNREACHABLE);
+}
+
+// GIT-DIVERGED-001. v1 committed the local edit itself; Rust refuses dirty trees, so commit it here.
+#[test]
+fn conflicting_pull_is_aborted_and_reported_as_diverged() {
+    let s = shared();
+    s.remote_edit("notes/a.md", "remote change\n");
+    commit_file(&s.local, "notes/a.md", "local change\n", "local edit");
+    s.refuses(
+        write_request("notes/b.md", None),
+        "context repo diverged from origin; resolve it by hand in the context repo",
+    );
+    assert!(!s.local.join(".git/rebase-merge").exists());
+}
+
+#[test]
+fn dirty_tree_is_refused() {
+    let s = shared();
+    std::fs::write(s.local.join("untracked.md"), "mine").unwrap();
+    s.refuses(
+        write_request("notes/b.md", None),
+        "context repo has uncommitted changes; commit or remove them first",
+    );
+}
+
+#[test]
+fn rejected_push_resets_to_the_tip_and_reports_busy() {
+    let s = shared();
+    let hook = s.origin.join("hooks/pre-receive");
+    // `ln` of an existing program: writing a script here could hit ETXTBSY.
+    symlink("/bin/false", hook).unwrap();
+    s.refuses(
+        write_request("notes/b.md", None),
+        "origin is busy; try again",
+    );
+}
+
+#[test]
+fn glob_like_names_touch_only_their_own_file() {
+    let s = shared();
+    for name in ["notes/*.md", ":(glob)**"] {
+        domain::write(&s.repo, None, write_request(name, None)).unwrap();
+        let changed = ["show", "--format=", "--name-status", "HEAD"];
+        assert_eq!(git(&s.local, &changed), format!("A\t{name}"));
+        domain::delete(&s.repo, None, delete_request(name)).unwrap();
+        assert_eq!(git(&s.local, &changed), format!("D\t{name}"));
+        assert!(!s.local.join(name).exists());
+    }
+    let a = std::fs::read(s.local.join("notes/a.md")).unwrap();
+    assert_eq!(Sha256::digest(&a), Sha256::digest(HELLO));
+    assert_eq!(
+        git(&s.origin, &["rev-parse", "main"]),
+        git(&s.local, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn read_returns_content_and_version_without_running_git() {
+    let (_tools, dir, log, repo) = gated_repo();
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    std::fs::write(dir.path().join(".hive"), "not: [valid").unwrap();
+    let read = |path: &str| domain::read(&repo, ReadRequest { path: path.into() });
+    let result = read("a.md").unwrap();
+    assert_eq!(
+        (result.content.as_str(), result.version.as_str()),
+        ("old", OLD)
+    );
+    for (path, text) in [
+        ("x.md", "not found"),
+        ("d", "not a file"),
+        (".git/config", INSIDE_GIT),
+        ("../x", OUTSIDE),
+    ] {
+        assert_eq!(read(path).unwrap_err().to_string(), text, "{path}");
+    }
+    assert_eq!(std::fs::read(log).unwrap(), b"");
+}
+
+// Review Focus
+#[test]
+fn author_that_would_forge_the_identity_line_is_refused() {
+    let s = shared();
+    for bad in ["Eve <eve@x>", "a>b", "a\nb", "a\rb", "a\0b", " "] {
+        for (name, email) in [(bad, "a@example.com"), ("A", bad)] {
+            let mut request = write_request("notes/b.md", None);
+            request.author = Author {
+                name: name.into(),
+                email: email.into(),
+            };
+            s.refuses(
+                request,
+                "author name and email must be non-empty, without <, > or line breaks",
+            );
+        }
+    }
+}
+
+// Review Focus
+#[test]
+fn message_may_hold_cr_but_not_nul() {
+    let s = shared();
+    let mut request = write_request("notes/b.md", None);
+    request.message = "a\0b".into();
+    s.refuses(request, "message must not contain a NUL byte");
+    let mut request = write_request("notes/b.md", None);
+    request.message = "subject\r\n".into();
+    domain::write(&s.repo, None, request).unwrap();
+    assert_eq!(git(&s.local, &["log", "-1", "--format=%s"]), "subject");
+}
+
+// Review Focus
+#[test]
+fn detached_head_is_refused() {
+    let s = shared();
+    git(&s.local, &["checkout", "-q", "--detach"]);
+    s.refuses(
+        write_request("notes/b.md", None),
+        "context repo is not on a branch; check one out first",
+    );
+}
+
+// Review Focus: v1 reports a branch that origin has never seen as unreachable.
+#[test]
+fn never_pushed_branch_is_refused_like_v1() {
+    let s = shared();
+    git(&s.local, &["checkout", "-q", "-b", "new"]);
+    s.refuses(write_request("notes/b.md", None), UNREACHABLE);
+}
+
+// Review Focus: a clean tree mid-rebase, which `rebase --abort` would throw away.
+#[test]
+fn interrupted_rebase_is_left_alone() {
+    let s = shared();
+    commit_file(&s.local, "notes/b.md", "B\n", "local");
+    let stopped = std::process::Command::new(real_git())
+        .args(["-c", "user.name=Bob", "-c", "user.email=bob@example.com"])
+        .args([
+            "rebase",
+            "-q",
+            "--force-rebase",
+            "--exec",
+            "false",
+            "HEAD~1",
+        ])
+        .current_dir(&s.local)
+        .output()
+        .unwrap();
+    assert!(!stopped.status.success());
+    let rebase = s.local.join(".git/rebase-merge");
+    assert!(rebase.exists());
+    for origin in [true, false] {
+        if !origin {
+            git(&s.local, &["remote", "remove", "origin"]);
+        }
+        s.refuses(
+            write_request("notes/c.md", None),
+            "context repo has an unfinished rebase; finish or abort it first",
+        );
+        assert!(rebase.exists());
+    }
+}
+
+#[test]
+fn repo_without_origin_commits_locally_even_when_unborn() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let repo = ContextRepo::new(Git {
+        program: real_git().into(),
+        root: dir.path().to_path_buf(),
+    })
+    .unwrap();
+    let written = domain::write(&repo, None, write_request("a.md", None)).unwrap();
+    assert_eq!(
+        written.commit.unwrap(),
+        git(dir.path(), &["rev-parse", "HEAD"])
+    );
 }

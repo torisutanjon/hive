@@ -2,6 +2,7 @@
 #![allow(dead_code)] // removed in G7
 
 use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -18,6 +19,22 @@ pub enum StorageError {
     NotAFile,
     #[error("cannot access path")]
     Io(#[source] std::io::Error),
+    #[error("not found")]
+    NotFound,
+    #[error("context repo has uncommitted changes; commit or remove them first")]
+    Dirty,
+    #[error("context repo has an unfinished rebase; finish or abort it first")]
+    Rebasing,
+    #[error("context repo is not on a branch; check one out first")]
+    Detached,
+    #[error("context repo diverged from origin; resolve it by hand in the context repo")]
+    Diverged,
+    #[error("can't reach origin; nothing written")]
+    Unreachable,
+    #[error("origin is busy; try again")]
+    Busy,
+    #[error("git failed")]
+    Git,
 }
 
 /// Lexical checks only. Resolves `.` and `..` before any symlink, as v1 does.
@@ -84,6 +101,17 @@ fn resolve_for_write(root: &Path, rel: &Path) -> Result<(PathBuf, PathBuf), Stor
     Ok((target, rel))
 }
 
+/// For reads: the target must exist. Returns its real path.
+fn resolve_safe(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
+    let abs = lexical(root, rel)?;
+    let real = abs.canonicalize().map_err(|e| match e.kind() {
+        ErrorKind::NotFound => StorageError::NotFound,
+        _ => StorageError::Io(e),
+    })?;
+    check_real(&root.canonicalize().map_err(StorageError::Io)?, &real)?;
+    Ok(real)
+}
+
 /// System git, run in one repo. `program` is injected so tests can instrument it.
 pub struct Git {
     pub program: OsString,
@@ -111,6 +139,20 @@ impl Git {
         }
         command.output().map_err(StorageError::Spawn)
     }
+
+    fn call(&self, args: &[&str]) -> Result<Output, StorageError> {
+        self.run(&args.iter().map(OsStr::new).collect::<Vec<_>>())
+    }
+
+    /// Stdout without the trailing newline; a non-zero exit is an error.
+    fn output(&self, args: &[&str]) -> Result<String, StorageError> {
+        let output = self.call(args)?;
+        if !output.status.success() {
+            return Err(StorageError::Git);
+        }
+        let text = String::from_utf8(output.stdout).map_err(|_| StorageError::Git)?;
+        Ok(text.trim_end_matches('\n').into())
+    }
 }
 
 pub struct ContextRepo {
@@ -128,6 +170,142 @@ impl ContextRepo {
     /// The real target and its path relative to the root, guarded.
     pub fn resolve_for_write(&self, rel: &Path) -> Result<(PathBuf, PathBuf), StorageError> {
         resolve_for_write(&self.root, rel)
+    }
+
+    /// The real path of an existing file or directory, guarded.
+    pub fn resolve_safe(&self, rel: &Path) -> Result<PathBuf, StorageError> {
+        resolve_safe(&self.root, rel)
+    }
+
+    pub fn add(&self, rel: &Path) -> Result<(), StorageError> {
+        self.on_path(&["add"], rel)
+    }
+
+    pub fn remove(&self, rel: &Path) -> Result<(), StorageError> {
+        self.on_path(&["rm", "-q"], rel)
+    }
+
+    fn on_path(&self, command: &[&str], rel: &Path) -> Result<(), StorageError> {
+        let mut args: Vec<&OsStr> = command.iter().map(OsStr::new).collect();
+        args.extend([OsStr::new("--"), rel.as_os_str()]);
+        if self.git.run(&args)?.status.success() {
+            Ok(())
+        } else {
+            Err(StorageError::Git)
+        }
+    }
+
+    /// Commits what is staged. `None` if nothing is.
+    pub fn commit(&self, message: &str, author: &str) -> Result<Option<String>, StorageError> {
+        match self
+            .git
+            .call(&["diff", "--cached", "--quiet"])?
+            .status
+            .code()
+        {
+            Some(0) => return Ok(None),
+            Some(1) => {}
+            _ => return Err(StorageError::Git),
+        }
+        self.git
+            .output(&["commit", "-q", "-m", message, "--author", author])?;
+        self.git
+            .output(&["rev-parse", "--verify", "HEAD"])
+            .map(Some)
+    }
+
+    /// Runs `op` on a clean, locked, up to date repo and pushes what it committed.
+    pub fn sync<T, E: From<StorageError>>(
+        &self,
+        mut op: impl FnMut() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let _lock = self.lock()?; // released on drop
+        self.check_clean()?;
+        if !self
+            .git
+            .call(&["config", "--get", "remote.origin.url"])?
+            .status
+            .success()
+        {
+            return op();
+        }
+        let head = self.git.call(&["symbolic-ref", "-q", "HEAD"])?;
+        if !head.status.success() {
+            return Err(StorageError::Detached.into());
+        }
+        // Full ref names: a branch may be called `+x`, which is a forced refspec when bare.
+        let head = String::from_utf8(head.stdout).map_err(|_| StorageError::Git)?;
+        let head = head.trim_end_matches('\n');
+        let branch = head.strip_prefix("refs/heads/").ok_or(StorageError::Git)?;
+        let refspec = format!("HEAD:{head}");
+        let range = format!("refs/remotes/origin/{branch}..HEAD");
+        self.pull(head)?;
+        for _ in 0..3 {
+            let tip = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
+            let result = op()?;
+            if self.git.output(&["rev-list", "--count", &range])? == "0" {
+                return Ok(result);
+            }
+            let push = self
+                .git
+                .call(&["push", "--porcelain", "-q", "origin", &refspec])?;
+            if push.status.success() {
+                return Ok(result);
+            }
+            // The tree was clean at `tip`, so this destroys nothing uncommitted.
+            self.git.output(&["reset", "-q", "--hard", &tip])?;
+            let rejected = String::from_utf8_lossy(&push.stdout).lines().any(|line| {
+                line.starts_with('!')
+                    && (line.contains("[rejected]") || line.contains("[remote rejected]"))
+            });
+            if !rejected {
+                return Err(StorageError::Unreachable.into());
+            }
+            self.pull(head)?;
+        }
+        Err(StorageError::Busy.into())
+    }
+
+    /// Excludes other `hive` processes (and threads) from this repo.
+    fn lock(&self) -> Result<File, StorageError> {
+        let path = self.git.output(&["rev-parse", "--git-path", "hive.lock"])?;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(path))
+            .map_err(StorageError::Io)?;
+        file.lock().map_err(StorageError::Io)?;
+        Ok(file)
+    }
+
+    fn check_clean(&self) -> Result<(), StorageError> {
+        // First, so `pull` below never runs `rebase --abort` on someone else's rebase.
+        for state in ["rebase-merge", "rebase-apply"] {
+            let path = self.git.output(&["rev-parse", "--git-path", state])?;
+            if fs::exists(self.root.join(path)).map_err(StorageError::Io)? {
+                return Err(StorageError::Rebasing);
+            }
+        }
+        let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
+        if self.git.output(&status)?.is_empty() {
+            Ok(())
+        } else {
+            Err(StorageError::Dirty)
+        }
+    }
+
+    fn pull(&self, head: &str) -> Result<(), StorageError> {
+        let pull = ["pull", "-q", "--rebase", "origin", head];
+        if self.git.call(&pull)?.status.success() {
+            return Ok(());
+        }
+        // As v1: there is a rebase to abort only if the pull conflicted.
+        if self.git.call(&["rebase", "--abort"])?.status.success() {
+            Err(StorageError::Diverged)
+        } else {
+            Err(StorageError::Unreachable)
+        }
     }
 }
 

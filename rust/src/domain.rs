@@ -60,10 +60,8 @@ pub enum DomainError {
 impl From<StorageError> for DomainError {
     fn from(error: StorageError) -> Self {
         match error {
-            StorageError::Outside | StorageError::InsideGit | StorageError::NotAFile => {
-                Self::Context(error.to_string())
-            }
-            StorageError::Spawn(_) | StorageError::Io(_) => Self::Internal,
+            StorageError::Spawn(_) | StorageError::Io(_) | StorageError::Git => Self::Internal,
+            error => Self::Context(error.to_string()),
         }
     }
 }
@@ -104,36 +102,76 @@ fn utf8(path: &Path) -> Result<String, DomainError> {
         .ok_or_else(|| context("path is not valid UTF-8"))
 }
 
+/// Refuses what git would reject after the file is changed, or read as another identity.
+/// Returns the `--author` value.
+fn check_commit(message: &str, author: &Author) -> Result<String, DomainError> {
+    if message.trim().is_empty() {
+        return Err(context("message must not be empty"));
+    }
+    if message.contains('\0') {
+        return Err(context("message must not contain a NUL byte"));
+    }
+    if [&author.name, &author.email]
+        .iter()
+        .any(|s| s.trim().is_empty() || s.contains(['<', '>', '\n', '\r', '\0']))
+    {
+        return Err(context(
+            "author name and email must be non-empty, without <, > or line breaks",
+        ));
+    }
+    Ok(format!("{} <{}>", author.name, author.email))
+}
+
+/// No git, no lock, no manifest.
+pub fn read(repo: &ContextRepo, req: ReadRequest) -> Result<ReadResult, DomainError> {
+    let abs = repo.resolve_safe(Path::new(&req.path))?;
+    // A file that vanished since it was resolved reads as `None`.
+    let bytes = match fs::read(abs) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::IsADirectory => return Err(context("not a file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(context("not found")),
+        Err(_) => return Err(DomainError::Internal),
+    };
+    Ok(ReadResult {
+        version: sha256(&bytes),
+        content: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
 pub fn write(
     repo: &ContextRepo,
     trust: Trust,
     req: WriteRequest,
 ) -> Result<WriteResult, DomainError> {
     authorize(trust)?;
-    let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
-    let path = utf8(&rel)?;
-    match (req.base, current_version(&abs)?) {
-        (None, Some(_)) => {
-            return Err(context(
-                "file exists; pass base (its current version) to overwrite",
-            ));
+    let author = check_commit(&req.message, &req.author)?;
+    repo.sync(|| {
+        let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
+        let path = utf8(&rel)?;
+        match (req.base.as_deref(), current_version(&abs)?) {
+            (None, Some(_)) => {
+                return Err(context(
+                    "file exists; pass base (its current version) to overwrite",
+                ));
+            }
+            (Some(_), None) => return Err(context("not found")),
+            (Some(base), Some(current)) if base != current => {
+                return Err(DomainError::Context(format!(
+                    "file changed since base; current version {current}"
+                )));
+            }
+            _ => {}
         }
-        (Some(_), None) => return Err(context("not found")),
-        (Some(base), Some(current)) if base != current => {
-            return Err(DomainError::Context(format!(
-                "file changed since base; current version {current}"
-            )));
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
         }
-        _ => {}
-    }
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
-    }
-    fs::write(&abs, &req.content).map_err(|_| DomainError::Internal)?;
-    Ok(WriteResult {
-        path,
-        version: Some(sha256(req.content.as_bytes())),
-        commit: None,
+        fs::write(&abs, &req.content).map_err(|_| DomainError::Internal)?;
+        repo.add(&rel)?;
+        Ok(WriteResult {
+            path,
+            version: Some(sha256(req.content.as_bytes())),
+            commit: repo.commit(&req.message, &author)?,
+        })
     })
 }
 
@@ -143,15 +181,18 @@ pub fn delete(
     req: DeleteRequest,
 ) -> Result<WriteResult, DomainError> {
     authorize(trust)?;
-    let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
-    let path = utf8(&rel)?;
-    if current_version(&abs)?.is_none() {
-        return Err(context("not found"));
-    }
-    fs::remove_file(&abs).map_err(|_| DomainError::Internal)?;
-    Ok(WriteResult {
-        path,
-        version: None,
-        commit: None,
+    let author = check_commit(&req.message, &req.author)?;
+    repo.sync(|| {
+        let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
+        let path = utf8(&rel)?;
+        if current_version(&abs)?.is_none() {
+            return Err(context("not found"));
+        }
+        repo.remove(&rel)?;
+        Ok(WriteResult {
+            path,
+            version: None,
+            commit: repo.commit(&req.message, &author)?,
+        })
     })
 }
