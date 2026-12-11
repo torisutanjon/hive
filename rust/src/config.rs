@@ -72,6 +72,21 @@ pub enum ManifestError {
     },
 }
 
+impl ManifestError {
+    /// Same error with `file` relative to `root` (fallback: file name): MCP clients see it.
+    pub fn strip_root(mut self, root: &Path) -> Self {
+        let (Self::Io { file, .. }
+        | Self::Invalid { file, .. }
+        | Self::UnsupportedSchema { file, .. }
+        | Self::RuntimeTooOld { file, .. }) = &mut self;
+        *file = match file.strip_prefix(root) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => file.file_name().map(PathBuf::from).unwrap_or_default(),
+        };
+        self
+    }
+}
+
 pub fn yaml_options() -> serde_saphyr::Options {
     serde_saphyr::options! { strict_booleans: true, no_schema: true }
 }

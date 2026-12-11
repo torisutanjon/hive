@@ -173,6 +173,23 @@ impl Git {
     }
 }
 
+/// The git toplevel containing `dir`, or `None` outside a repository.
+pub fn app_toplevel(dir: &Path) -> Result<Option<PathBuf>, StorageError> {
+    let git = Git {
+        program: "git".into(),
+        root: dir.into(),
+    };
+    let output = git.call(&["rev-parse", "--show-toplevel"])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let mut text = String::from_utf8(output.stdout).map_err(|_| StorageError::Git)?;
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Ok(Some(text.into()))
+}
+
 pub struct ContextRepo {
     git: Git,
     /// Canonical.
@@ -405,4 +422,4 @@ impl ContextRepo {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

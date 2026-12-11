@@ -50,6 +50,57 @@ pub fn check(receipt: Option<&TrustReceipt>, expected: &TrustContext) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    fn hex(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    fn receipt(project_id: &str, bundle_hash: &str) -> TrustReceipt {
+        TrustReceipt {
+            project_id: project_id.into(),
+            bundle_hash: bundle_hash.into(),
+        }
+    }
+
+    #[test]
+    fn check_accepts_only_a_matching_well_formed_receipt() {
+        let expected = TrustContext {
+            project_id: "p1".into(),
+            bundle_hash: hex('a'),
+        };
+        for (receipt, result) in [
+            (None, Err(TrustError::Missing)),
+            (Some(receipt("p1", "xyz")), Err(TrustError::Invalid)),
+            (Some(receipt("p1", &hex('A'))), Err(TrustError::Invalid)),
+            (Some(receipt("p1", &hex('g'))), Err(TrustError::Invalid)),
+            (Some(receipt("p1", &hex('b'))), Err(TrustError::Invalid)),
+            (
+                Some(receipt("p2", &hex('a'))),
+                Err(TrustError::WrongProject),
+            ),
+            (
+                Some(receipt("p2", &hex('b'))),
+                Err(TrustError::WrongProject),
+            ),
+            (Some(receipt("p2", "xyz")), Err(TrustError::Invalid)),
+            (Some(receipt("p1", &hex('a'))), Ok(())),
+        ] {
+            assert_eq!(check(receipt.as_ref(), &expected), result);
+        }
+    }
+
+    #[test]
+    fn trust_errors_have_distinct_texts_without_paths() {
+        let texts = [
+            TrustError::Missing,
+            TrustError::Invalid,
+            TrustError::WrongProject,
+        ]
+        .map(|e| e.to_string());
+        assert!(texts.iter().all(|t| !t.contains('/')), "{texts:?}");
+        assert_eq!(BTreeSet::from(texts).len(), 3);
+    }
 
     #[test]
     fn git_alias_segments() {

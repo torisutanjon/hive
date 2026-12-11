@@ -2,12 +2,13 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::config;
 use crate::security::{self, TrustContext, TrustError, TrustReceipt};
-use crate::storage::{ContextRepo, StorageError};
+use crate::storage::{self, ContextRepo, StorageError};
 
 pub struct Author {
     pub name: String,
@@ -67,13 +68,46 @@ impl From<StorageError> for DomainError {
     }
 }
 
-/// `trust` is `None` exactly when the project is ungated (schema 1).
-type Trust<'a> = Option<(&'a TrustContext, Option<&'a TrustReceipt>)>;
+/// The app repo whose `.hive/project.yaml` gates every mutation. Built once per process.
+pub struct Project {
+    app_root: PathBuf,
+}
 
-fn authorize(trust: Trust) -> Result<(), TrustError> {
-    trust.map_or(Ok(()), |(expected, receipt)| {
-        security::check(receipt, expected)
-    })
+impl Project {
+    pub fn locate(dir: &Path) -> Result<Self, DomainError> {
+        let app_root = storage::app_toplevel(dir)?.ok_or_else(|| {
+            context("not inside a git repository; cannot tell whether this project is gated")
+        })?;
+        Ok(Self { app_root })
+    }
+}
+
+/// What a receipt must match; `None` = no manifest (schema 1). Read on every call.
+fn gate(project: &Project) -> Result<Option<TrustContext>, DomainError> {
+    let dir = project.app_root.join(".hive");
+    let path = dir.join("project.yaml");
+    // A symlinked `.hive` is never "absent": `load` refuses it.
+    if !dir.is_symlink()
+        && path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let manifest = config::load(&path)
+        .map_err(|e| DomainError::Context(e.strip_root(&project.app_root).to_string()))?;
+    Ok(Some(TrustContext {
+        project_id: manifest.project_id,
+        // No receipts until HIVE-030; a missing one is refused before this is compared.
+        bundle_hash: String::new(),
+    }))
+}
+
+fn authorize(project: &Project, receipt: Option<&TrustReceipt>) -> Result<(), DomainError> {
+    if let Some(expected) = gate(project)? {
+        security::check(receipt, &expected)?;
+    }
+    Ok(())
 }
 
 fn context(message: &str) -> DomainError {
@@ -141,10 +175,11 @@ pub fn read(repo: &ContextRepo, req: ReadRequest) -> Result<ReadResult, DomainEr
 
 pub fn write(
     repo: &ContextRepo,
-    trust: Trust,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
     req: WriteRequest,
 ) -> Result<WriteResult, DomainError> {
-    authorize(trust)?;
+    authorize(project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
     repo.sync(|| {
         let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
@@ -182,10 +217,11 @@ pub fn write(
 
 pub fn delete(
     repo: &ContextRepo,
-    trust: Trust,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
     req: DeleteRequest,
 ) -> Result<WriteResult, DomainError> {
-    authorize(trust)?;
+    authorize(project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
     repo.sync(|| {
         let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
@@ -205,3 +241,6 @@ pub fn delete(
         Ok((result, commit))
     })
 }
+
+#[cfg(test)]
+mod tests;
