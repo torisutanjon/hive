@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
@@ -7,10 +7,9 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::{ContextRepo, Git, resolve_for_write};
-use crate::domain::{self, Author, DeleteRequest, DomainError, ReadRequest, WriteRequest};
-use crate::security::{TrustContext, TrustError, TrustReceipt};
+use crate::domain::{self, Author, DeleteRequest, Project, ReadRequest, WriteRequest};
 
-fn real_git() -> PathBuf {
+pub(crate) fn real_git() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("git"))
         .find(|git| git.is_file())
@@ -19,7 +18,7 @@ fn real_git() -> PathBuf {
 
 /// A git that logs `$GIT_LITERAL_PATHSPECS`, `$#` and each argument, NUL-separated.
 /// `on_push` is shell run before every push, `$7` being the first argument after the `-c` prefix.
-fn instrumented_git(dir: &Path, log: &Path, on_push: &str) -> PathBuf {
+pub(crate) fn instrumented_git(dir: &Path, log: &Path, on_push: &str) -> PathBuf {
     let script = dir.join("git");
     let text = format!(
         "#!/bin/sh\nprintf '%s\\0' \"${{GIT_LITERAL_PATHSPECS-}}\" \"$#\" \"$@\" >> '{}'\nif [ \"${{7-}}\" = push ]; then ( :\n{on_push}\n) >/dev/null 2>&1 || exit 99; fi\nexec '{}' \"$@\"\n",
@@ -120,8 +119,8 @@ fn guard_error(root: &Path, rel: &str) -> String {
         .to_string()
 }
 
-const OUTSIDE: &str = "path outside the context repo";
-const INSIDE_GIT: &str = "path inside .git is not allowed";
+pub(crate) const OUTSIDE: &str = "path outside the context repo";
+pub(crate) const INSIDE_GIT: &str = "path inside .git is not allowed";
 
 #[test]
 fn guards_refuse_fixture_paths_with_v1_texts() {
@@ -196,7 +195,7 @@ fn guard_io_errors_carry_no_paths() {
 }
 
 /// `path -> sha256` of every file outside `.git`.
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(crate) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -217,14 +216,14 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
-fn author() -> Author {
+pub(crate) fn author() -> Author {
     Author {
         name: "A".into(),
         email: "a@example.com".into(),
     }
 }
 
-fn write_request(path: &str, base: Option<&str>) -> WriteRequest {
+pub(crate) fn write_request(path: &str, base: Option<&str>) -> WriteRequest {
     WriteRequest {
         path: path.into(),
         content: "new".into(),
@@ -234,7 +233,7 @@ fn write_request(path: &str, base: Option<&str>) -> WriteRequest {
     }
 }
 
-fn delete_request(path: &str) -> DeleteRequest {
+pub(crate) fn delete_request(path: &str) -> DeleteRequest {
     DeleteRequest {
         path: path.into(),
         message: "m".into(),
@@ -243,7 +242,7 @@ fn delete_request(path: &str) -> DeleteRequest {
 }
 
 /// A context repo behind an instrumented git. Returns the tools dir, repo dir, log and repo.
-fn gated_repo() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, ContextRepo) {
+pub(crate) fn gated_repo() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, ContextRepo) {
     let tools = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q", "-b", "main"]);
@@ -262,122 +261,53 @@ fn hex(c: char) -> String {
     c.to_string().repeat(64)
 }
 
-fn receipt(project_id: &str, bundle_hash: &str) -> TrustReceipt {
-    TrustReceipt {
-        project_id: project_id.into(),
-        bundle_hash: bundle_hash.into(),
-    }
-}
-
-fn expected() -> TrustContext {
-    TrustContext {
-        project_id: "p1".into(),
-        bundle_hash: hex('a'),
-    }
+pub(crate) fn ungated() -> (tempfile::TempDir, Project) {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let project = Project::locate(dir.path()).unwrap();
+    (dir, project)
 }
 
 // sha256 of "old"
 const OLD: &str = "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4";
 
 #[test]
-fn valid_receipt_permits_write_and_delete() {
-    let (_tools, dir, _log, repo) = gated_repo();
-    let expected = expected();
-    let receipt = receipt("p1", &hex('a'));
-    let trust = Some((&expected, Some(&receipt)));
-
-    let written = domain::write(&repo, trust, write_request("notes/b.md", None)).unwrap();
-    assert_eq!(written.path, "notes/b.md");
-    assert_eq!(
-        written.version.unwrap(),
-        "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437"
-    );
-    assert_eq!(
-        std::fs::read(dir.path().join("notes/b.md")).unwrap(),
-        b"new"
-    );
-
-    let deleted = domain::delete(&repo, trust, delete_request("a.md")).unwrap();
-    assert_eq!(deleted.version, None);
-    assert!(!dir.path().join("a.md").exists());
-}
-
-#[test]
-fn refused_receipts_run_no_git_and_change_nothing() {
-    let (_tools, dir, log, repo) = gated_repo();
-    let expected = expected();
-    let before = snapshot(dir.path());
-    for (receipt, error) in [
-        (None, TrustError::Missing),
-        (Some(receipt("p1", "xyz")), TrustError::Invalid),
-        (Some(receipt("p1", &hex('A'))), TrustError::Invalid),
-        (Some(receipt("p1", &hex('g'))), TrustError::Invalid),
-        (Some(receipt("p1", &hex('b'))), TrustError::Invalid),
-        (Some(receipt("p2", &hex('a'))), TrustError::WrongProject),
-        (Some(receipt("p2", &hex('b'))), TrustError::WrongProject),
-        (Some(receipt("p2", "xyz")), TrustError::Invalid),
-    ] {
-        let trust = Some((&expected, receipt.as_ref()));
-        for result in [
-            domain::write(&repo, trust, write_request("notes/b.md", None)),
-            domain::write(&repo, trust, write_request("a.md", Some(OLD))),
-            domain::delete(&repo, trust, delete_request("a.md")),
-        ] {
-            let Err(DomainError::Trust(got)) = result else {
-                panic!("expected {error:?}, got {result:?}");
-            };
-            assert_eq!(got, error);
-        }
-        assert_eq!(std::fs::read(&log).unwrap(), b"");
-        assert_eq!(snapshot(dir.path()), before);
-    }
-}
-
-#[test]
-fn trust_errors_have_distinct_texts_without_paths() {
-    let texts = [
-        TrustError::Missing,
-        TrustError::Invalid,
-        TrustError::WrongProject,
-    ]
-    .map(|e| e.to_string());
-    assert!(texts.iter().all(|t| !t.contains('/')), "{texts:?}");
-    assert_eq!(BTreeSet::from(texts).len(), 3);
-}
-
-#[test]
 fn ungated_write_and_delete_keep_v1_guard_and_base_errors() {
     let (_tools, dir, _log, repo) = gated_repo();
+    let (_app, project) = ungated();
     std::fs::create_dir(dir.path().join("d")).unwrap();
     let before = snapshot(dir.path());
     let stale = format!("file changed since base; current version {OLD}");
     let zero = hex('0');
     for (result, text) in [
         (
-            domain::write(&repo, None, write_request("a.md", None)),
+            domain::write(&repo, &project, None, write_request("a.md", None)),
             "file exists; pass base (its current version) to overwrite",
         ),
         (
-            domain::write(&repo, None, write_request("x.md", Some(&zero))),
+            domain::write(&repo, &project, None, write_request("x.md", Some(&zero))),
             "not found",
         ),
         (
-            domain::write(&repo, None, write_request("a.md", Some(&zero))),
+            domain::write(&repo, &project, None, write_request("a.md", Some(&zero))),
             stale.as_str(),
         ),
         (
-            domain::write(&repo, None, write_request("d", None)),
+            domain::write(&repo, &project, None, write_request("d", None)),
             "not a file",
         ),
         (
-            domain::write(&repo, None, write_request(".git/config", None)),
+            domain::write(&repo, &project, None, write_request(".git/config", None)),
             INSIDE_GIT,
         ),
         (
-            domain::delete(&repo, None, delete_request("x.md")),
+            domain::delete(&repo, &project, None, delete_request("x.md")),
             "not found",
         ),
-        (domain::delete(&repo, None, delete_request("../x")), OUTSIDE),
+        (
+            domain::delete(&repo, &project, None, delete_request("../x")),
+            OUTSIDE,
+        ),
     ] {
         assert_eq!(result.unwrap_err().to_string(), text);
     }
@@ -385,7 +315,7 @@ fn ungated_write_and_delete_keep_v1_guard_and_base_errors() {
 }
 
 /// Real git for test setup, bypassing the instrumented one. Returns trimmed stdout.
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new(real_git())
         .args(["-c", "user.name=Bob", "-c", "user.email=bob@example.com"])
         .args(["-c", "commit.gpgsign=false"])
@@ -397,26 +327,30 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn commit_file(dir: &Path, path: &str, content: &str, message: &str) {
+pub(crate) fn commit_file(dir: &Path, path: &str, content: &str, message: &str) {
     std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
     std::fs::write(dir.join(path), content).unwrap();
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-qm", message]);
 }
 
-const HELLO: &str = "Hello World\n";
-const HELLO_SHA: &str = "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26";
+pub(crate) const HELLO: &str = "Hello World\n";
+pub(crate) const HELLO_SHA: &str =
+    "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26";
 const UNREACHABLE: &str = "can't reach origin; nothing written";
 
 /// The "basic" fixture: a bare origin and a clone of it, used as the context repo.
-struct Shared {
-    tmp: tempfile::TempDir,
-    origin: PathBuf,
-    local: PathBuf,
-    repo: ContextRepo,
+pub(crate) struct Shared {
+    pub(crate) tmp: tempfile::TempDir,
+    pub(crate) origin: PathBuf,
+    pub(crate) local: PathBuf,
+    pub(crate) repo: ContextRepo,
+    #[allow(dead_code)] // held so the app repo outlives `project`
+    pub(crate) app: tempfile::TempDir,
+    pub(crate) project: Project,
 }
 
-fn shared() -> Shared {
+pub(crate) fn shared() -> Shared {
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin.git");
     let local = tmp.path().join("local");
@@ -438,11 +372,14 @@ fn shared() -> Shared {
         root: local.clone(),
     })
     .unwrap();
+    let (app, project) = ungated();
     Shared {
         tmp,
         origin,
         local,
         repo,
+        app,
+        project,
     }
 }
 
@@ -467,7 +404,7 @@ impl Shared {
 
     fn refuses(&self, request: WriteRequest, text: &str) {
         let before = self.state();
-        let error = domain::write(&self.repo, None, request).unwrap_err();
+        let error = domain::write(&self.repo, &self.project, None, request).unwrap_err();
         assert_eq!(error.to_string(), text);
         assert_eq!(self.state(), before);
     }
@@ -478,7 +415,8 @@ impl Shared {
 fn write_pulls_then_commits_as_the_author_and_pushes() {
     let s = shared();
     s.remote_edit("remote.md", "remote\n");
-    let written = domain::write(&s.repo, None, write_request("notes/c.md", None)).unwrap();
+    let written =
+        domain::write(&s.repo, &s.project, None, write_request("notes/c.md", None)).unwrap();
     assert_eq!(
         std::fs::read(s.local.join("remote.md")).unwrap(),
         b"remote\n"
@@ -499,7 +437,7 @@ fn identical_overwrite_makes_no_commit() {
     let before = s.state();
     let mut request = write_request("notes/a.md", Some(HELLO_SHA));
     request.content = HELLO.into();
-    let written = domain::write(&s.repo, None, request).unwrap();
+    let written = domain::write(&s.repo, &s.project, None, request).unwrap();
     assert_eq!(written.commit, None);
     assert_eq!(written.version.as_deref(), Some(HELLO_SHA));
     assert_eq!(s.state(), before);
@@ -519,7 +457,7 @@ fn stale_base_missing_base_and_blank_message_are_refused() {
     s.refuses(request, "message must not be empty");
     let mut request = delete_request("notes/a.md");
     request.message = "\r\n".into();
-    let error = domain::delete(&s.repo, None, request).unwrap_err();
+    let error = domain::delete(&s.repo, &s.project, None, request).unwrap_err();
     assert_eq!(error.to_string(), "message must not be empty");
 }
 
@@ -570,10 +508,10 @@ fn rejected_push_resets_to_the_tip_and_reports_busy() {
 fn glob_like_names_touch_only_their_own_file() {
     let s = shared();
     for name in ["notes/*.md", ":(glob)**"] {
-        domain::write(&s.repo, None, write_request(name, None)).unwrap();
+        domain::write(&s.repo, &s.project, None, write_request(name, None)).unwrap();
         let changed = ["show", "--format=", "--name-status", "HEAD"];
         assert_eq!(git(&s.local, &changed), format!("A\t{name}"));
-        domain::delete(&s.repo, None, delete_request(name)).unwrap();
+        domain::delete(&s.repo, &s.project, None, delete_request(name)).unwrap();
         assert_eq!(git(&s.local, &changed), format!("D\t{name}"));
         assert!(!s.local.join(name).exists());
     }
@@ -635,7 +573,7 @@ fn message_may_hold_cr_but_not_nul() {
     s.refuses(request, "message must not contain a NUL byte");
     let mut request = write_request("notes/b.md", None);
     request.message = "subject\r\n".into();
-    domain::write(&s.repo, None, request).unwrap();
+    domain::write(&s.repo, &s.project, None, request).unwrap();
     assert_eq!(git(&s.local, &["log", "-1", "--format=%s"]), "subject");
 }
 
@@ -693,6 +631,7 @@ fn interrupted_rebase_is_left_alone() {
 
 #[test]
 fn repo_without_origin_commits_locally_even_when_unborn() {
+    let (_app, project) = ungated();
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q"]);
     let repo = ContextRepo::new(Git {
@@ -700,7 +639,7 @@ fn repo_without_origin_commits_locally_even_when_unborn() {
         root: dir.path().to_path_buf(),
     })
     .unwrap();
-    let written = domain::write(&repo, None, write_request("a.md", None)).unwrap();
+    let written = domain::write(&repo, &project, None, write_request("a.md", None)).unwrap();
     assert_eq!(
         written.commit.unwrap(),
         git(dir.path(), &["rev-parse", "HEAD"])
@@ -729,7 +668,8 @@ fn hand_edit_made_during_a_rejected_push_survives() {
     let (s, _log) = on_push(|tmp| format!("echo mine >> '{}/local/notes/a.md'", tmp.display()));
     reject_pushes(&s);
     let head = git(&s.local, &["rev-parse", "HEAD"]);
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(
         error.to_string(),
         "context repo has uncommitted changes; commit or remove them first"
@@ -746,7 +686,8 @@ fn hand_edit_to_the_pushed_file_keeps_the_commit_and_is_never_forced() {
     let (s, _log) = on_push(|tmp| format!("echo mine > '{}/local/notes/b.md'", tmp.display()));
     reject_pushes(&s);
     let origin = git(&s.origin, &["rev-parse", "main"]);
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(
         error.to_string(),
         "push failed and the context repo changed meanwhile; \
@@ -769,7 +710,8 @@ const COMMIT_THEIRS: &str = "-c user.name=Bob -c user.email=bob@example.com \
 fn keeps_commits_made_on_top(s: &Shared) {
     reject_pushes(s);
     let origin = git(&s.origin, &["rev-parse", "main"]);
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(error.to_string(), KEPT);
     let log = ["log", "--format=%s", "origin/main..HEAD"];
     assert_eq!(git(&s.local, &log), "theirs\nm");
@@ -821,13 +763,19 @@ fn rejected_commit_restores_the_one_path() {
     symlink("/bin/false", s.local.join(".git/hooks/pre-commit")).unwrap();
     let before = local_state(&s.local);
     for path in ["new.md", "deep/er/new.md"] {
-        domain::write(&s.repo, None, write_request(path, None)).unwrap_err();
+        domain::write(&s.repo, &s.project, None, write_request(path, None)).unwrap_err();
         assert_eq!(local_state(&s.local), before, "write {path}");
     }
-    domain::write(&s.repo, None, write_request("notes/a.md", Some(HELLO_SHA))).unwrap_err();
+    domain::write(
+        &s.repo,
+        &s.project,
+        None,
+        write_request("notes/a.md", Some(HELLO_SHA)),
+    )
+    .unwrap_err();
     assert_eq!(local_state(&s.local), before, "overwrite");
     for path in ["notes/a.md", "only/one.md"] {
-        domain::delete(&s.repo, None, delete_request(path)).unwrap_err();
+        domain::delete(&s.repo, &s.project, None, delete_request(path)).unwrap_err();
         assert_eq!(local_state(&s.local), before, "delete {path}");
     }
 }
@@ -843,15 +791,16 @@ fn ignored_path_is_left_as_it_was() {
         ("ignored-dir/new.md", None),
         ("ignored.md", Some(HELLO_SHA)),
     ] {
-        domain::write(&s.repo, None, write_request(path, base)).unwrap_err();
+        domain::write(&s.repo, &s.project, None, write_request(path, base)).unwrap_err();
         assert_eq!(local_state(&s.local), before, "{path}");
     }
-    domain::delete(&s.repo, None, delete_request("ignored.md")).unwrap_err();
+    domain::delete(&s.repo, &s.project, None, delete_request("ignored.md")).unwrap_err();
     assert_eq!(local_state(&s.local), before, "delete");
 }
 
 #[test]
 fn rejected_commit_in_an_unborn_repo_leaves_nothing() {
+    let (_app, project) = ungated();
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q"]);
     symlink("/bin/false", dir.path().join(".git/hooks/pre-commit")).unwrap();
@@ -860,7 +809,7 @@ fn rejected_commit_in_an_unborn_repo_leaves_nothing() {
         root: dir.path().to_path_buf(),
     })
     .unwrap();
-    let error = domain::write(&repo, None, write_request("a.md", None)).unwrap_err();
+    let error = domain::write(&repo, &project, None, write_request("a.md", None)).unwrap_err();
     assert_eq!(error.to_string(), "internal error");
     let status = ["status", "--porcelain", "--untracked-files=all"];
     assert_eq!(git(dir.path(), &status), "");
@@ -913,7 +862,8 @@ fn assert_only_plain_pushes(s: &Shared, log: &Path, pushes: usize) {
 #[test]
 fn origin_moving_before_every_push_reports_busy_without_forcing() {
     let (s, log) = racing("race.md");
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(error.to_string(), "origin is busy; try again");
     assert!(!s.local.join("notes/b.md").exists());
     assert_only_plain_pushes(&s, &log, 3);
@@ -925,7 +875,8 @@ fn conflicting_racing_edit_reports_diverged_without_forcing() {
     // an unpushed local commit is what the racing edit can conflict with
     commit_file(&s.local, "notes/a.md", "local change\n", "local edit");
     let head = git(&s.local, &["rev-parse", "HEAD"]);
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(
         error.to_string(),
         "context repo diverged from origin; resolve it by hand in the context repo"
@@ -963,7 +914,7 @@ fn basic_fixture_write_changes_one_path_and_adds_one_commit() {
     let s = shared();
     let before = snapshot(&s.local);
     let counts = (commit_count(&s.local), commit_count(&s.origin));
-    domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap();
+    domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap();
     let mut after = snapshot(&s.local);
     assert!(after.remove(&s.local.join("notes/b.md")).is_some());
     assert_eq!(after, before);
@@ -988,7 +939,8 @@ fn basic_fixture_rejected_push_preserves_origin_and_local_files() {
     reject_pushes(&s);
     let log = |s: &Shared| git(&s.origin, &["log", "--format=%H %an %s", "main"]);
     let (before, origin_log) = (preserved(&s), log(&s));
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(error.to_string(), "origin is busy; try again");
     assert_eq!(preserved(&s), before);
     assert_eq!(log(&s), origin_log);
@@ -999,7 +951,8 @@ fn basic_fixture_untracked_file_refuses_the_write_and_changes_nothing() {
     let s = shared();
     std::fs::write(s.local.join("untracked.md"), "mine").unwrap();
     let before = preserved(&s);
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(
         error.to_string(),
         "context repo has uncommitted changes; commit or remove them first"
@@ -1028,7 +981,8 @@ fn on_rev_list(shell: &str) -> Shared {
 fn failed_ahead_check_rolls_the_commit_back() {
     let s = on_rev_list("exit 1");
     let before = preserved(&s);
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(error.to_string(), "internal error");
     assert_eq!(preserved(&s), before);
 }
@@ -1037,7 +991,8 @@ fn failed_ahead_check_rolls_the_commit_back() {
 fn push_that_cannot_spawn_keeps_the_commit() {
     let s = on_rev_list("chmod a-x \"$0\"");
     let origin = git(&s.origin, &["rev-parse", "main"]);
-    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    let error =
+        domain::write(&s.repo, &s.project, None, write_request("notes/b.md", None)).unwrap_err();
     assert_eq!(error.to_string(), KEPT);
     let log = ["log", "--format=%s", "origin/main..HEAD"];
     assert_eq!(git(&s.local, &log), "m");

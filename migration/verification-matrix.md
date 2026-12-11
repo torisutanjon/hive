@@ -21,6 +21,7 @@ Source for versions, dates, licenses and MSRV (`rust-version`): `https://crates.
 | anyhow | 1.0.105 | MIT OR Apache-2.0 | 1.68 | Use 1.0.103 or later. | RUSTSEC-2026-0190 (below 1.0.103) |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | 1.88 | 0.11 changed API compared with 0.10 (digest traits); v1 versions are sha256 hex, so output must match the fixtures. | none noted |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | 1.63 | dev and runtime temp dirs. | none noted |
+| regex | 1.13.2 | MIT OR Apache-2.0 | 1.65 | Default features. Workflow `pattern` via `regex::bytes` with Unicode off; `size_limit` 1 MiB. | none noted |
 
 **Overall MSRV floor: about Rust 1.89** (rusqlite 0.44.0 needs 1.89.0; serde-saphyr 3.0.0 needs 1.89).
 
