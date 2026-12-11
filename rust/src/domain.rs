@@ -1,5 +1,4 @@
 //! owned by HIVE-038
-#![allow(dead_code)] // removed in G7
 
 use std::fs;
 use std::io::ErrorKind;
@@ -22,6 +21,8 @@ pub struct ReadRequest {
 #[derive(Debug)]
 pub struct ReadResult {
     pub content: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    // `read` prints content only; MCP (HIVE-039) returns it
     pub version: String,
 }
 

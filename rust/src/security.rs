@@ -1,5 +1,4 @@
 //! owned by HIVE-038
-#![allow(dead_code)] // removed in G7
 
 pub struct TrustReceipt {
     pub project_id: String,

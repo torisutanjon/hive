@@ -1,5 +1,4 @@
 //! owned by HIVE-038
-#![allow(dead_code)] // removed in G7
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};

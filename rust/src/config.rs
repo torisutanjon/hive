@@ -1,5 +1,4 @@
 //! owned by HIVE-025
-#![allow(dead_code)] // no caller until HIVE-038
 
 use std::fs::File;
 use std::io::Read;
