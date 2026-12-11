@@ -144,6 +144,7 @@ fn context_repo() -> Result<ContextRepo, String> {
 fn app_git(args: &[&str]) -> Result<Option<String>, String> {
     let output = Process::new("git")
         .args(args)
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|_| "cannot run git")?;
