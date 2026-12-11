@@ -1,12 +1,15 @@
 //! owned by HIVE-025
 #![allow(dead_code)] // no caller until HIVE-038
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 pub const SUPPORTED_SCHEMA: u32 = 2;
+const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +139,37 @@ pub fn parse(file: &Path, text: &str) -> Result<Manifest, ManifestError> {
         });
     }
     Ok(manifest)
+}
+
+pub fn load(path: &Path) -> Result<Manifest, ManifestError> {
+    let io = |source| ManifestError::Io {
+        file: path.to_path_buf(),
+        source,
+    };
+    let invalid = |message: &str| ManifestError::Invalid {
+        file: path.to_path_buf(),
+        field: None,
+        message: message.to_owned(),
+    };
+
+    let meta = std::fs::symlink_metadata(path).map_err(io)?;
+    if !meta.is_file() {
+        return Err(invalid("not a regular file"));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(invalid("larger than 64 KiB"));
+    }
+    // The file can grow after the check, so the read is capped too.
+    let mut text = String::new();
+    File::open(path)
+        .map_err(io)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(io)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(invalid("larger than 64 KiB"));
+    }
+    parse(path, &text)
 }
 
 /// Typed YAML parse whose error names the dotted field path.
@@ -533,5 +567,47 @@ workflow:
             }
         }
         assert!(with(remote, "ssh://git@host.example:22/owner/repo").is_ok());
+    }
+
+    fn load_error(path: &Path) -> String {
+        let text = load(path).expect_err("must fail").to_string();
+        assert!(text.contains(path.to_str().unwrap()), "{text}");
+        text
+    }
+
+    #[test]
+    fn load_reads_a_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.yaml");
+        std::fs::write(&path, VALID).unwrap();
+        assert_eq!(load(&path).unwrap(), load_text(VALID).unwrap());
+    }
+
+    #[test]
+    fn load_rejects_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        load_error(&dir.path().join("project.yaml"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.yaml");
+        let link = dir.path().join("project.yaml");
+        std::fs::write(&target, VALID).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = load_error(&link);
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn load_rejects_over_64_kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.yaml");
+        let padding = "#".repeat(64 * 1024);
+        std::fs::write(&path, format!("{VALID}{padding}\n")).unwrap();
+        let error = load_error(&path);
+        assert!(error.contains("larger than 64 KiB"), "{error}");
     }
 }
