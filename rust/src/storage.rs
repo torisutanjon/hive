@@ -307,30 +307,23 @@ impl ContextRepo {
         for _ in 0..3 {
             let tip = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
             let (result, made) = op()?;
-            if self.git.output(&["rev-list", "--count", &range])? == "0" {
-                return Ok(result);
-            }
-            let push = self
-                .git
-                .call(&["push", "--porcelain", "-q", "origin", &refspec])?;
-            if push.status.success() {
-                return Ok(result);
-            }
-            if let Some(made) = made {
-                // Reset only our own commit: HEAD is still it, and it sits directly on `tip`.
-                let head_now = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
-                let parent = self
+            let ahead = self.git.output(&["rev-list", "--count", &range]);
+            let push = ahead.and_then(|ahead| match ahead.as_str() {
+                "0" => Ok(None),
+                _ => self
                     .git
-                    .output(&["rev-parse", "--verify", &format!("{made}^")])?;
-                if head_now != made || parent != tip {
-                    return Err(StorageError::Kept.into());
-                }
-                // `--keep` refuses, rather than overwrites, an edit made since the commit.
-                let reset = self.git.call(&["reset", "-q", "--keep", &tip])?;
-                if !reset.status.success() {
-                    return Err(StorageError::Kept.into());
-                }
+                    .call(&["push", "--porcelain", "-q", "origin", &refspec])
+                    .map(Some),
+            });
+            let push = match push {
+                Ok(Some(push)) if !push.status.success() => Ok(push),
+                Err(error) => Err(error),
+                Ok(_) => return Ok(result),
+            };
+            if let Some(made) = made {
+                self.roll_back(&made, &tip)?;
             }
+            let push = push?;
             let rejected = String::from_utf8_lossy(&push.stdout).lines().any(|line| {
                 line.starts_with('!')
                     && (line.contains("[rejected]") || line.contains("[remote rejected]"))
@@ -343,6 +336,29 @@ impl ContextRepo {
             self.pull(head)?;
         }
         Err(StorageError::Busy.into())
+    }
+
+    /// Resets only our own commit: HEAD is still `made`, and it sits directly on `tip`.
+    /// `Kept` if it does not, or if git cannot say or do so.
+    fn roll_back(&self, made: &str, tip: &str) -> Result<(), StorageError> {
+        let reset = || -> Result<bool, StorageError> {
+            let head = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
+            let parent = self
+                .git
+                .output(&["rev-parse", "--verify", &format!("{made}^")])?;
+            // `--keep` refuses, rather than overwrites, an edit made since the commit.
+            Ok(head == made
+                && parent == tip
+                && self
+                    .git
+                    .call(&["reset", "-q", "--keep", tip])?
+                    .status
+                    .success())
+        };
+        match reset() {
+            Ok(true) => Ok(()),
+            _ => Err(StorageError::Kept),
+        }
     }
 
     /// Excludes other `hive` processes (and threads) from this repo.

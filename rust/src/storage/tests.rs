@@ -1006,3 +1006,41 @@ fn basic_fixture_untracked_file_refuses_the_write_and_changes_nothing() {
     );
     assert_eq!(preserved(&s), before);
 }
+
+/// The shared repo, behind a git that runs `shell` when asked for `rev-list`.
+fn on_rev_list(shell: &str) -> Shared {
+    let mut s = shared();
+    let script = s.tmp.path().join("git");
+    let text = format!(
+        "#!/bin/sh\nif [ \"${{7-}}\" = rev-list ]; then {shell}; fi\nexec '{}' \"$@\"\n",
+        real_git().display(),
+    );
+    write_script(&script, &text);
+    s.repo = ContextRepo::new(Git {
+        program: script.into(),
+        root: s.local.clone(),
+    })
+    .unwrap();
+    s
+}
+
+#[test]
+fn failed_ahead_check_rolls_the_commit_back() {
+    let s = on_rev_list("exit 1");
+    let before = preserved(&s);
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(error.to_string(), "internal error");
+    assert_eq!(preserved(&s), before);
+}
+
+#[test]
+fn push_that_cannot_spawn_keeps_the_commit() {
+    let s = on_rev_list("chmod a-x \"$0\"");
+    let origin = git(&s.origin, &["rev-parse", "main"]);
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(error.to_string(), KEPT);
+    let log = ["log", "--format=%s", "origin/main..HEAD"];
+    assert_eq!(git(&s.local, &log), "m");
+    assert_eq!(std::fs::read(s.local.join("notes/b.md")).unwrap(), b"new");
+    assert_eq!(git(&s.origin, &["rev-parse", "main"]), origin);
+}
