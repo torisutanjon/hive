@@ -1,9 +1,9 @@
 # ADR 0007: Release, support and retirement
 
-- Status: Proposed
+- Status: Accepted (approved 2026-12-11 at fec9389)
 - Date: 2026-12-10
 - Ticket: HIVE-024 (AC8, AC11)
-- The 90-day v1 security-fix window was **decided** by the maintainer on 2026-12-10 (HIVE-024 design Approval section). The ADR as a whole stays Proposed until the G8 approval record.
+- The 90-day v1 security-fix window was **decided** by the maintainer on 2026-12-10 (HIVE-024 design Approval section). The ADR as a whole was approved on 2026-12-11 at fec9389.
 
 ## Context
 
