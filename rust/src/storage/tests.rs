@@ -22,7 +22,7 @@ fn real_git() -> PathBuf {
 fn instrumented_git(dir: &Path, log: &Path, on_push: &str) -> PathBuf {
     let script = dir.join("git");
     let text = format!(
-        "#!/bin/sh\nprintf '%s\\0' \"${{GIT_LITERAL_PATHSPECS-}}\" \"$#\" \"$@\" >> '{}'\nif [ \"${{7-}}\" = push ]; then {{ :\n{on_push}\n}} >/dev/null 2>&1 || exit 99; fi\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\0' \"${{GIT_LITERAL_PATHSPECS-}}\" \"$#\" \"$@\" >> '{}'\nif [ \"${{7-}}\" = push ]; then ( :\n{on_push}\n) >/dev/null 2>&1 || exit 99; fi\nexec '{}' \"$@\"\n",
         log.display(),
         real_git().display(),
     );
@@ -422,7 +422,12 @@ fn shared() -> Shared {
     );
     git(tmp.path(), &["clone", "-q", "origin.git", "local"]);
     git(&local, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-    commit_file(&local, "notes/a.md", HELLO, "init");
+    std::fs::create_dir(local.join("notes")).unwrap();
+    std::fs::write(local.join("notes/a.md"), HELLO).unwrap();
+    std::fs::write(local.join("project.md"), "---\nticket_key: \"HIVE\"\n---\n").unwrap();
+    git(&local, &["add", "-A"]);
+    let seed = ["commit", "-qm", "seed", "--author", "Seed <seed@x>"];
+    git(&local, &seed);
     git(&local, &["push", "-q", "origin", "main"]);
     let repo = ContextRepo::new(Git {
         program: real_git().into(),
@@ -814,4 +819,145 @@ fn rejected_commit_in_an_unborn_repo_leaves_nothing() {
     assert_eq!(error.to_string(), "internal error");
     let status = ["status", "--porcelain", "--untracked-files=all"];
     assert_eq!(git(dir.path(), &status), "");
+}
+
+/// Another clone that commits to `file` and pushes just before each of our pushes.
+fn racing(file: &str) -> (Shared, PathBuf) {
+    on_push(|tmp| {
+        git(tmp, &["clone", "-q", "origin.git", "race"]);
+        format!(
+            "cd '{}' && echo \"$$\" >> '{file}' && '{git}' add -A && \
+             '{git}' -c user.name=Bob -c user.email=bob@example.com -c commit.gpgsign=false \
+             commit -qm race && '{git}' push -q origin main",
+            tmp.join("race").display(),
+            git = real_git().display(),
+        )
+    })
+}
+
+/// Origin holds the other clone's commit, and no push we ran could have overwritten it.
+fn assert_only_plain_pushes(s: &Shared, log: &Path, pushes: usize) {
+    assert_eq!(
+        git(&s.origin, &["rev-parse", "main"]),
+        git(&s.tmp.path().join("race"), &["rev-parse", "HEAD"])
+    );
+    let calls = calls(log);
+    for argument in calls.iter().flat_map(|(_, argv)| argv) {
+        assert!(!argument.starts_with(b"--force") && !argument.starts_with(b"--mirror"));
+    }
+    let pushed: Vec<_> = calls
+        .iter()
+        .map(|(_, argv)| &argv[6..]) // after the `-c` prefix
+        .filter(|argv| argv[0] == b"push")
+        .collect();
+    assert_eq!(pushed.len(), pushes);
+    let push = [
+        "push",
+        "--porcelain",
+        "-q",
+        "origin",
+        "HEAD:refs/heads/main",
+    ];
+    for argv in pushed {
+        assert_eq!(argv, push.map(|a| a.as_bytes().to_vec()));
+        assert!(argv.iter().all(|a| !a.starts_with(b"+")));
+    }
+}
+
+// GIT-BUSY-001
+#[test]
+fn origin_moving_before_every_push_reports_busy_without_forcing() {
+    let (s, log) = racing("race.md");
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(error.to_string(), "origin is busy; try again");
+    assert!(!s.local.join("notes/b.md").exists());
+    assert_only_plain_pushes(&s, &log, 3);
+}
+
+#[test]
+fn conflicting_racing_edit_reports_diverged_without_forcing() {
+    let (s, log) = racing("notes/a.md");
+    // an unpushed local commit is what the racing edit can conflict with
+    commit_file(&s.local, "notes/a.md", "local change\n", "local edit");
+    let head = git(&s.local, &["rev-parse", "HEAD"]);
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "context repo diverged from origin; resolve it by hand in the context repo"
+    );
+    assert_eq!(git(&s.local, &["rev-parse", "HEAD"]), head);
+    assert!(!s.local.join("notes/b.md").exists());
+    assert_only_plain_pushes(&s, &log, 1);
+}
+
+/// G6: `path -> sha256` of the worktree, and every ref of the clone and the bare origin.
+fn preserved(s: &Shared) -> (BTreeMap<PathBuf, Vec<u8>>, String, String) {
+    (
+        snapshot(&s.local),
+        git(&s.local, &["for-each-ref"]),
+        git(&s.origin, &["for-each-ref"]),
+    )
+}
+
+fn commit_count(dir: &Path) -> usize {
+    git(dir, &["rev-list", "--count", "main"]).parse().unwrap()
+}
+
+#[test]
+fn basic_fixture_read_changes_nothing() {
+    let s = shared();
+    let before = preserved(&s);
+    for path in ["notes/a.md", "project.md"] {
+        domain::read(&s.repo, ReadRequest { path: path.into() }).unwrap();
+    }
+    assert_eq!(preserved(&s), before);
+}
+
+#[test]
+fn basic_fixture_write_changes_one_path_and_adds_one_commit() {
+    let s = shared();
+    let before = snapshot(&s.local);
+    let counts = (commit_count(&s.local), commit_count(&s.origin));
+    domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap();
+    let mut after = snapshot(&s.local);
+    assert!(after.remove(&s.local.join("notes/b.md")).is_some());
+    assert_eq!(after, before);
+    assert_eq!(
+        (commit_count(&s.local), commit_count(&s.origin)),
+        (counts.0 + 1, counts.1 + 1)
+    );
+    let changed = ["diff", "--name-only", "HEAD~1", "HEAD"];
+    assert_eq!(git(&s.local, &changed), "notes/b.md");
+    assert_eq!(
+        git(&s.origin, &["rev-parse", "main"]),
+        git(&s.local, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn basic_fixture_rejected_push_preserves_origin_and_local_files() {
+    let s = shared();
+    // unrelated and unknown to git, but not enough to make the tree dirty
+    std::fs::write(s.local.join(".git/info/exclude"), "mine.txt\n").unwrap();
+    std::fs::write(s.local.join("mine.txt"), "mine").unwrap();
+    reject_pushes(&s);
+    let log = |s: &Shared| git(&s.origin, &["log", "--format=%H %an %s", "main"]);
+    let (before, origin_log) = (preserved(&s), log(&s));
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(error.to_string(), "origin is busy; try again");
+    assert_eq!(preserved(&s), before);
+    assert_eq!(log(&s), origin_log);
+}
+
+#[test]
+fn basic_fixture_untracked_file_refuses_the_write_and_changes_nothing() {
+    let s = shared();
+    std::fs::write(s.local.join("untracked.md"), "mine").unwrap();
+    let before = preserved(&s);
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "context repo has uncommitted changes; commit or remove them first"
+    );
+    assert_eq!(preserved(&s), before);
 }
