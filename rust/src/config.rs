@@ -1,11 +1,13 @@
 //! owned by HIVE-025
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+
+use crate::security;
 
 pub const SUPPORTED_SCHEMA: u32 = 2;
 const MAX_BYTES: u64 = 64 * 1024;
@@ -140,6 +142,33 @@ pub fn parse(file: &Path, text: &str) -> Result<Manifest, ManifestError> {
     Ok(manifest)
 }
 
+/// Opens `path` and refuses a handle that is not the file `checked` described.
+fn open_checked(path: &Path, checked: &Metadata) -> Result<File, ManifestError> {
+    let io = |source| ManifestError::Io {
+        file: path.to_path_buf(),
+        source,
+    };
+    let file = File::open(path).map_err(io)?;
+    let opened = file.metadata().map_err(io)?;
+    // ponytail: unix only; Windows has no stable file identity in std.
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (checked.dev(), checked.ino()) == (opened.dev(), opened.ino())
+    };
+    #[cfg(not(unix))]
+    let same = checked.is_file() && opened.is_file();
+    if same {
+        Ok(file)
+    } else {
+        Err(ManifestError::Invalid {
+            file: path.to_path_buf(),
+            field: None,
+            message: "changed while opening".to_owned(),
+        })
+    }
+}
+
 pub fn load(path: &Path) -> Result<Manifest, ManifestError> {
     let io = |source| ManifestError::Io {
         file: path.to_path_buf(),
@@ -151,7 +180,12 @@ pub fn load(path: &Path) -> Result<Manifest, ManifestError> {
         message: message.to_owned(),
     };
 
-    let meta = std::fs::symlink_metadata(path).map_err(io)?;
+    let meta = std::fs::symlink_metadata(path);
+    // Before `meta?`, so a dangling parent is reported as the symlink it is.
+    if path.parent().is_some_and(Path::is_symlink) {
+        return Err(invalid("parent directory is a symlink"));
+    }
+    let meta = meta.map_err(io)?;
     if !meta.is_file() {
         return Err(invalid("not a regular file"));
     }
@@ -160,8 +194,7 @@ pub fn load(path: &Path) -> Result<Manifest, ManifestError> {
     }
     // The file can grow after the check, so the read is capped too.
     let mut text = String::new();
-    File::open(path)
-        .map_err(io)?
+    open_checked(path, &meta)?
         .take(MAX_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(io)?;
@@ -274,7 +307,7 @@ fn is_policy_ref(path: &str) -> bool {
     !path.contains('\\')
         && path
             .split('/')
-            .all(|s| !matches!(s, "" | "." | "..") && s.to_lowercase() != ".git")
+            .all(|s| !matches!(s, "" | "." | "..") && !security::is_git_alias(s))
 }
 
 fn version(text: &str) -> Option<(u64, u64, u64)> {
@@ -558,6 +591,14 @@ workflow:
                     "'a\\b'",
                     ".git/config",
                     "a/.GIT/b",
+                    "a/.git./b",
+                    "'.GIT '",
+                    "'.git . .'",
+                    "git~1",
+                    "a/GIT~12",
+                    "a:b",
+                    "'.git::$INDEX_ALLOCATION'",
+                    "\"a\\0b\"",
                 ],
             ),
             (
@@ -621,6 +662,38 @@ workflow:
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let error = load_error(&link);
         assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("project.yaml"), VALID).unwrap();
+        let hive = dir.path().join(".hive");
+        std::os::unix::fs::symlink(&target, &hive).unwrap();
+        let error = load_error(&hive.join("project.yaml"));
+        assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swap_between_check_and_open_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.yaml");
+        let other = dir.path().join("other.yaml");
+        std::fs::write(&path, VALID).unwrap();
+        std::fs::write(&other, VALID).unwrap();
+        let checked = path.symlink_metadata().unwrap();
+        assert!(open_checked(&path, &checked).is_ok());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let error = open_checked(&path, &checked).expect_err("must fail");
+        assert!(
+            error.to_string().contains("changed while opening"),
+            "{error}"
+        );
     }
 
     #[test]

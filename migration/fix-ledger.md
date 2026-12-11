@@ -6,5 +6,6 @@ Pinned SHA: 174193ab7d8e76f40da1e9eab691d25eabb2b336. v1 fixes that land after t
 |------------|--------|--------|-------|
 | 34715b7 (HIVE-037 merge, PR #25) | HIVE-037 guard gaps (PowerShell/Monitor, onFailure, git branch allowlist) | outstanding | Developed in a separate worktree. Affects HOOK-CLAUDE-* and TIERS-BUILTIN-001 fixtures and threat-model items T-HOOK-01 to 03 and T-HOOK-05. Outstanding = not yet ported to 2.0. |
 | candidate, no ticket yet | v1 writer exclusion: schema-version check that makes v1 refuse a newer schema, or a lock file (ADR 0004, T-GIT-03) | outstanding | Needed only if the cutover cannot rely on a manual stop-all-v1 step. Decide in ADR 0004. |
+| candidate, no ticket yet | v1 `resolveForWrite` (src/context.ts) follows a dangling symlink into `.git` or outside the root | outstanding | Unfixed in v1. 2.0 rejects it (compatibility row GIT-SYMLINK-002). |
 
 Commits on `develop` after the pin at the time of writing: `a57ba91` (PR #24, the HIVE-024 audit, titled HIVE-037 by mistake) and `34715b7` (PR #25, HIVE-037, the row above).

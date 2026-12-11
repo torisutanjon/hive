@@ -211,6 +211,27 @@ fn invalid_or_unreadable_manifest_fails_closed() {
     blocks_changes(&f, "project.yaml");
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_manifest_or_hive_dir_fails_closed() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let hive = f.app.join(".hive");
+    // dangling `.hive`, then `.hive` pointing at a directory without a manifest
+    symlink(f.tmp.path().join("missing"), &hive).expect("symlink");
+    blocks_changes(&f, "symlink");
+    fs::remove_file(&hive).expect("rm");
+    let empty = f.tmp.path().join("empty");
+    fs::create_dir(&empty).expect("mkdir");
+    symlink(&empty, &hive).expect("symlink");
+    blocks_changes(&f, "symlink");
+    // dangling project.yaml
+    fs::remove_file(&hive).expect("rm");
+    fs::create_dir(&hive).expect("mkdir");
+    symlink(f.tmp.path().join("missing"), hive.join("project.yaml")).expect("symlink");
+    blocks_changes(&f, "not a regular file");
+}
+
 #[test]
 fn outside_a_git_repo_write_fails_closed() {
     let f = Fixture::new();

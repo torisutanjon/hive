@@ -170,10 +170,13 @@ fn author() -> Result<Author, String> {
 fn gate() -> Result<Option<TrustContext>, String> {
     let top = app_git(&["rev-parse", "--show-toplevel"])?
         .ok_or("not inside a git repository; cannot tell whether this project is gated")?;
-    let path = PathBuf::from(top).join(".hive/project.yaml");
-    if path
-        .symlink_metadata()
-        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    let dir = PathBuf::from(top).join(".hive");
+    let path = dir.join("project.yaml");
+    // A symlinked `.hive` is never "absent": `load` refuses it.
+    if !dir.is_symlink()
+        && path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
     {
         return Ok(None);
     }
