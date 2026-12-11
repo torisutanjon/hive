@@ -26,16 +26,20 @@ fn instrumented_git(dir: &Path, log: &Path, on_push: &str) -> PathBuf {
         log.display(),
         real_git().display(),
     );
+    write_script(&script, &text);
+    script
+}
+
+fn write_script(script: &Path, text: &str) {
     // A child writes it: a write fd held here leaks into other tests' forks (ETXTBSY).
     let mut writer = std::process::Command::new("sh")
         .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
-        .arg(&script)
+        .arg(script)
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     std::io::Write::write_all(&mut writer.stdin.take().unwrap(), text.as_bytes()).unwrap();
     assert!(writer.wait().unwrap().success());
-    script
 }
 
 /// One `(GIT_LITERAL_PATHSPECS, argv)` per logged call.
@@ -753,6 +757,47 @@ fn hand_edit_to_the_pushed_file_keeps_the_commit_and_is_never_forced() {
     let ahead = ["rev-list", "--count", "origin/main..HEAD"];
     assert_eq!(git(&s.local, &ahead), "1");
     assert_eq!(git(&s.origin, &["rev-parse", "main"]), origin);
+}
+
+const KEPT: &str = "push failed and the context repo changed meanwhile; \
+                    the edit and the local commit were kept; resolve it by hand in the context repo";
+
+const COMMIT_THEIRS: &str = "-c user.name=Bob -c user.email=bob@example.com \
+                             -c commit.gpgsign=false commit -q --allow-empty -m theirs";
+
+/// The write fails with `KEPT`, and both commits stay: ours and the one made on top of it.
+fn keeps_commits_made_on_top(s: &Shared) {
+    reject_pushes(s);
+    let origin = git(&s.origin, &["rev-parse", "main"]);
+    let error = domain::write(&s.repo, None, write_request("notes/b.md", None)).unwrap_err();
+    assert_eq!(error.to_string(), KEPT);
+    let log = ["log", "--format=%s", "origin/main..HEAD"];
+    assert_eq!(git(&s.local, &log), "theirs\nm");
+    assert_eq!(std::fs::read(s.local.join("notes/b.md")).unwrap(), b"new");
+    assert_eq!(git(&s.origin, &["rev-parse", "main"]), origin);
+}
+
+#[test]
+fn commit_made_during_a_rejected_push_is_not_reset() {
+    let (s, _log) = on_push(|tmp| {
+        format!(
+            "cd '{}' && '{}' {COMMIT_THEIRS}",
+            tmp.join("local").display(),
+            real_git().display(),
+        )
+    });
+    keeps_commits_made_on_top(&s);
+}
+
+#[test]
+fn commit_made_right_after_ours_is_not_reset() {
+    let s = shared();
+    let hook = format!(
+        "#!/bin/sh\n[ -e .git/once ] && exit 0\n: > .git/once\nexec '{}' {COMMIT_THEIRS}\n",
+        real_git().display(),
+    );
+    write_script(&s.local.join(".git/hooks/post-commit"), &hook);
+    keeps_commits_made_on_top(&s);
 }
 
 /// Worktree, index and refs.

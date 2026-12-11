@@ -170,11 +170,12 @@ pub fn write(
             repo.add(&rel)?;
             Ok::<_, DomainError>(repo.commit(&req.message, &author)?)
         })?;
-        Ok(WriteResult {
+        let result = WriteResult {
             path,
             version: Some(sha256(req.content.as_bytes())),
-            commit,
-        })
+            commit: commit.clone(),
+        };
+        Ok((result, commit))
     })
 }
 
@@ -195,10 +196,11 @@ pub fn delete(
             repo.remove(&rel)?;
             Ok::<_, DomainError>(repo.commit(&req.message, &author)?)
         })?;
-        Ok(WriteResult {
+        let result = WriteResult {
             path,
             version: None,
-            commit,
-        })
+            commit: commit.clone(),
+        };
+        Ok((result, commit))
     })
 }

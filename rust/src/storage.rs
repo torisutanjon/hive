@@ -279,9 +279,10 @@ impl ContextRepo {
     }
 
     /// Runs `op` on a clean, locked, up to date repo and pushes what it committed.
+    /// `op` also returns the commit it made, if any.
     pub fn sync<T, E: From<StorageError>>(
         &self,
-        mut op: impl FnMut() -> Result<T, E>,
+        mut op: impl FnMut() -> Result<(T, Option<String>), E>,
     ) -> Result<T, E> {
         let _lock = self.lock()?; // released on drop
         self.check_clean()?;
@@ -291,7 +292,7 @@ impl ContextRepo {
             .status
             .success()
         {
-            return op();
+            return op().map(|(result, _)| result);
         }
         let head = self.git.call(&["symbolic-ref", "-q", "HEAD"])?;
         if !head.status.success() {
@@ -306,7 +307,7 @@ impl ContextRepo {
         self.pull(head)?;
         for _ in 0..3 {
             let tip = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
-            let result = op()?;
+            let (result, made) = op()?;
             if self.git.output(&["rev-list", "--count", &range])? == "0" {
                 return Ok(result);
             }
@@ -316,10 +317,20 @@ impl ContextRepo {
             if push.status.success() {
                 return Ok(result);
             }
-            // `--keep` refuses, rather than overwrites, an edit made since the commit.
-            let reset = self.git.call(&["reset", "-q", "--keep", &tip])?;
-            if !reset.status.success() {
-                return Err(StorageError::Kept.into());
+            if let Some(made) = made {
+                // Reset only our own commit: HEAD is still it, and it sits directly on `tip`.
+                let head_now = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
+                let parent = self
+                    .git
+                    .output(&["rev-parse", "--verify", &format!("{made}^")])?;
+                if head_now != made || parent != tip {
+                    return Err(StorageError::Kept.into());
+                }
+                // `--keep` refuses, rather than overwrites, an edit made since the commit.
+                let reset = self.git.call(&["reset", "-q", "--keep", &tip])?;
+                if !reset.status.success() {
+                    return Err(StorageError::Kept.into());
+                }
             }
             let rejected = String::from_utf8_lossy(&push.stdout).lines().any(|line| {
                 line.starts_with('!')
