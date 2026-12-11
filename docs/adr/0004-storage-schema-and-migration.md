@@ -25,7 +25,7 @@ Phased: (a) 2.0 reads and writes schema 1 behind the compatibility layer; (b) op
 
 - Before migration: nothing changed.
 - After the migration commit is made but **not pushed**: a local `git reset --hard refs/hive/pre-migrate-<date>` in the context repo is valid, because no other clone has the commit.
-- After it is pushed (the default for a shared origin): the default rollback is a **pushed revert commit of the migration commit** (`hive migrate --rollback`). History is kept and nothing is force-pushed. A reset does not work here, because v1 writes with `git pull --rebase` (src/repo.ts:80-93, retry loop :94-123) and would pull the migration commit straight back.
+- After it is pushed (the default for a shared origin): the default rollback is a **pushed revert commit of the migration commit** (`hive migrate --rollback`). Automatic rollback is allowed only when no commit follows the migration commit on the shared branch. If any commit follows it, the command refuses and rollback is a manual, maintainer-approved procedure: stop all writers, then convert or consciously discard the later schema-2 changes. History is kept and nothing is force-pushed. A reset does not work here, because v1 writes with `git pull --rebase` (src/repo.ts:80-93, retry loop :94-123) and would pull the migration commit straight back.
 - A coordinated force-push of the pre-migration state is an exceptional procedure that needs explicit maintainer approval each time, with every user's clone reset by hand. It is not part of the default flow.
 - After rollback, start v1 (after the manual stop step above is reversed).
 
