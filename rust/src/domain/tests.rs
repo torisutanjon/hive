@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use super::{
     Author, DomainError, Project, RevertRequest, RevertResult, TicketRequest, TicketResult, delete,
-    history, js_trim, list, new_ticket, revert, search, shared, write,
+    history, js_trim, list, load_workflows, new_ticket, revert, search, shared, workflow, write,
 };
 use crate::security::TrustReceipt;
 use crate::storage::tests::shared as basic;
@@ -12,6 +13,7 @@ use crate::storage::tests::{
     snapshot, write_request,
 };
 use crate::storage::{ContextRepo, Git};
+use crate::workflow::render;
 
 const ID: &str = "8caa9d62-963a-4d9b-8f13-16b7f10c7b80";
 const MANIFEST: &str = "schema_version: 2\nproject_id: 8caa9d62-963a-4d9b-8f13-16b7f10c7b80\n\
@@ -491,5 +493,105 @@ fn lowercase_ticket_key_is_refused() {
     assert_eq!(
         message(new_ticket(&s.repo, &s.project, None, request)),
         "ticket key must be uppercase letters/digits"
+    );
+}
+
+fn add_workflow(s: &Shared, name: &str, text: &str) {
+    std::fs::create_dir_all(s.local.join("workflow")).unwrap();
+    std::fs::write(s.local.join(format!("workflow/{name}.md")), text).unwrap();
+}
+
+fn args(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let owned = |&(k, v): &(&str, &str)| (k.to_owned(), v.to_owned());
+    pairs.iter().map(owned).collect()
+}
+
+// MCP-WORKFLOW-001/002, WF-ARGS-001, WF-INVALID-001, WF-PATTERN-001, WF-RENDER-001, MCP-PROMPT-001
+#[test]
+fn workflows_match_v1_fixtures() {
+    let s = basic();
+    add_workflow(
+        &s,
+        "hello",
+        "---\ndescription: Say hello\n---\nHello from Hive.\n",
+    );
+    add_workflow(
+        &s,
+        "start-ticket",
+        "---\ndescription: Start work on a ticket\narguments:\n  - name: key\n    description: Ticket key\n    required: true\n---\nRead tickets/{{key}}.md first.\n",
+    );
+    let key = args(&[("key", "HIVE-9")]);
+    assert_eq!(
+        workflow(&s.repo, "start-ticket", &key).unwrap(),
+        "Read tickets/HIVE-9.md first.\n"
+    );
+    assert_eq!(
+        message(workflow(&s.repo, "nope", &args(&[]))),
+        "unknown workflow; available: hello, start-ticket"
+    );
+    assert_eq!(
+        message(workflow(&s.repo, "start-ticket", &args(&[]))),
+        "missing required argument: key"
+    );
+    let loaded = load_workflows(&s.repo).unwrap();
+    let prompt = loaded.valid.iter().find(|w| w.name == "start-ticket");
+    assert_eq!(
+        render(prompt.unwrap(), &key).unwrap(),
+        "Read tickets/HIVE-9.md first.\n"
+    );
+
+    add_workflow(&s, "bad", "no front matter\n");
+    assert_eq!(
+        message(workflow(&s.repo, "bad", &args(&[]))),
+        "workflow bad is invalid: missing frontmatter (--- ... ---)"
+    );
+
+    add_workflow(
+        &s,
+        "pat",
+        "---\ndescription: Pattern\narguments:\n  - name: key\n    required: true\n    pattern: '^HIVE-\\d+$'\n---\nBody {{key}}\n",
+    );
+    assert_eq!(
+        message(workflow(&s.repo, "pat", &args(&[("key", "bad")]))),
+        r"argument key does not match ^HIVE-\d+$"
+    );
+
+    add_workflow(
+        &s,
+        "render",
+        "---\ndescription: Render\narguments:\n  - name: a\n---\nA={{a}} B={{b}} C={{ a }}\n",
+    );
+    assert_eq!(
+        workflow(&s.repo, "render", &args(&[("a", "x")])).unwrap(),
+        "A=x B={{b}} C=x\n"
+    );
+}
+
+#[test]
+fn no_workflow_folder_is_no_workflows() {
+    let s = basic();
+    assert_eq!(
+        message(workflow(&s.repo, "x", &args(&[]))),
+        "unknown workflow; available: none"
+    );
+}
+
+// As in v1, a symlinked entry is not a file: it is not listed, read or reported.
+#[test]
+fn workflow_symlinked_outside_is_skipped_not_followed() {
+    let s = basic();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(
+        outside.path().join("o.md"),
+        "---\ndescription: d\n---\nsecret\n",
+    )
+    .unwrap();
+    std::fs::create_dir(s.local.join("workflow")).unwrap();
+    symlink(outside.path().join("o.md"), s.local.join("workflow/out.md")).unwrap();
+    let loaded = load_workflows(&s.repo).unwrap();
+    assert!(loaded.valid.is_empty() && loaded.invalid.is_empty());
+    assert_eq!(
+        message(workflow(&s.repo, "out", &args(&[]))),
+        "unknown workflow; available: none"
     );
 }

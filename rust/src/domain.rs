@@ -1,6 +1,7 @@
 //! owned by HIVE-038
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::config;
 use crate::security::{self, TrustContext, TrustError, TrustReceipt};
 use crate::storage::{self, ContextRepo, StorageError};
+use crate::workflow::{self, Workflows};
 
 #[derive(Debug, Serialize)]
 pub struct Author {
@@ -598,6 +600,58 @@ fn ticket_number(name: &str, key: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Every `workflow/*.md`, parsed or with the reason it is invalid.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn load_workflows(repo: &ContextRepo) -> Result<Workflows, DomainError> {
+    let mut loaded = Workflows::default();
+    let entries = match list(repo, "workflow") {
+        Err(DomainError::Context(message)) if message == "not found" => return Ok(loaded),
+        entries => entries?,
+    };
+    for entry in entries {
+        let Some(name) = entry.name.strip_suffix(".md") else {
+            continue;
+        };
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let path = format!("workflow/{}", entry.name);
+        match read(repo, ReadRequest { path }).and_then(|r| workflow::parse(name, &r.content)) {
+            Ok(parsed) => loaded.valid.push(parsed),
+            Err(DomainError::Context(error)) => loaded.invalid.push((name.into(), error)),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(loaded)
+}
+
+/// The named workflow rendered with `args`.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn workflow(
+    repo: &ContextRepo,
+    name: &str,
+    args: &BTreeMap<String, String>,
+) -> Result<String, DomainError> {
+    let loaded = load_workflows(repo)?;
+    if let Some(found) = loaded.valid.iter().find(|w| w.name == name) {
+        return workflow::render(found, args);
+    }
+    if let Some((_, error)) = loaded.invalid.iter().find(|(bad, _)| bad == name) {
+        return Err(DomainError::Context(format!(
+            "workflow {name} is invalid: {error}"
+        )));
+    }
+    let names: Vec<_> = loaded.valid.iter().map(|w| w.name.as_str()).collect();
+    let available = if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(", ")
+    };
+    Err(DomainError::Context(format!(
+        "unknown workflow; available: {available}"
+    )))
 }
 
 #[cfg(test)]
