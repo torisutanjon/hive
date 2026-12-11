@@ -33,7 +33,7 @@ pub struct Workflows {
 const NAME: &str = r"^[a-z0-9][a-z0-9-]*$";
 const ARG: &str = r"^[A-Za-z_][A-Za-z0-9_-]*$";
 const FRONT: &str = r"(?s)\A---\n(.*?)\n---(?:\n|\z)(.*)\z";
-const PLACEHOLDER: &str = r"\{\{\s*([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}";
+const PLACEHOLDER: &str = r"\{\{[\t\n\x0B\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]*([A-Za-z_][A-Za-z0-9_-]*)[\t\n\x0B\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]*\}\}";
 
 fn fixed(pattern: &str) -> Result<Regex, DomainError> {
     Regex::new(pattern).map_err(|_| DomainError::Internal)
@@ -239,5 +239,14 @@ mod tests {
             render_a("\u{663}"),
             Err(r"argument a does not match \d".into())
         );
+    }
+
+    #[test]
+    fn placeholder_whitespace_is_javascripts() {
+        let text = "---\ndescription: d\narguments:\n  - name: a\n---\n\
+                    {{\u{feff}a\u{a0}}}|{{\u{85}a}}";
+        let wf = parse("w", text).unwrap();
+        let args = BTreeMap::from([("a".to_owned(), "x".to_owned())]);
+        assert_eq!(render(&wf, &args).unwrap(), "x|{{\u{85}a}}");
     }
 }
