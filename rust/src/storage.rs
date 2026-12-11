@@ -212,6 +212,32 @@ impl ContextRepo {
         resolve_safe(&self.root, rel)
     }
 
+    /// Lexical guard only (the path may be gone). '/'-joined, "" for the root.
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn check_path(&self, rel: &Path) -> Result<String, StorageError> {
+        let abs = lexical(&self.root, rel)?;
+        let rel = abs
+            .strip_prefix(&self.root)
+            .map_err(|_| StorageError::Outside)?;
+        Ok(rel.to_string_lossy().into_owned())
+    }
+
+    /// The last `limit` commits touching `rel` ("" = any): fields end `\x1f`, records `\x1e`.
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn log(&self, limit: u32, rel: &str) -> Result<String, StorageError> {
+        let count = format!("-n{limit}");
+        let mut args = vec!["log", &count, "--format=%H%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e"];
+        if !rel.is_empty() {
+            args.extend(["--", rel]);
+        }
+        self.git.output(&args)
+    }
+
+    pub fn shared(&self) -> Result<bool, StorageError> {
+        let origin = self.git.call(&["config", "--get", "remote.origin.url"])?;
+        Ok(origin.status.success())
+    }
+
     pub fn add(&self, rel: &Path) -> Result<(), StorageError> {
         self.on_path(&["add"], rel)
     }
@@ -302,12 +328,7 @@ impl ContextRepo {
     ) -> Result<T, E> {
         let _lock = self.lock()?; // released on drop
         self.check_clean()?;
-        if !self
-            .git
-            .call(&["config", "--get", "remote.origin.url"])?
-            .status
-            .success()
-        {
+        if !self.shared()? {
             return op().map(|(result, _)| result);
         }
         let head = self.git.call(&["symbolic-ref", "-q", "HEAD"])?;

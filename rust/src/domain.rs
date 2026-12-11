@@ -1,15 +1,18 @@
 //! owned by HIVE-038
 
+use std::cmp::Ordering;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::config;
 use crate::security::{self, TrustContext, TrustError, TrustReceipt};
 use crate::storage::{self, ContextRepo, StorageError};
 
+#[derive(Debug, Serialize)]
 pub struct Author {
     pub name: String,
     pub email: String,
@@ -19,7 +22,7 @@ pub struct ReadRequest {
     pub path: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct ReadResult {
     pub content: String,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -41,7 +44,7 @@ pub struct DeleteRequest {
     pub author: Author,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct WriteResult {
     pub path: String,
     pub version: Option<String>,
@@ -110,8 +113,20 @@ fn authorize(project: &Project, receipt: Option<&TrustReceipt>) -> Result<(), Do
     Ok(())
 }
 
-fn context(message: &str) -> DomainError {
+pub(crate) fn context(message: &str) -> DomainError {
     DomainError::Context(message.into())
+}
+
+/// JS `String#trim`.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub(crate) fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+}
+
+/// JS string order: by UTF-16 code unit.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub(crate) fn js_order(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -171,6 +186,186 @@ pub fn read(repo: &ContextRepo, req: ReadRequest) -> Result<ReadResult, DomainEr
         version: sha256(&bytes),
         content: String::from_utf8_lossy(&bytes).into_owned(),
     })
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct Entry {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: EntryKind,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    File,
+    Dir,
+}
+
+/// One folder, without `.git` and anything that is neither a file nor a folder.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn list(repo: &ContextRepo, dir: &str) -> Result<Vec<Entry>, DomainError> {
+    let abs = repo.resolve_safe(Path::new(dir))?;
+    let items = fs::read_dir(abs).map_err(|e| match e.kind() {
+        ErrorKind::NotADirectory => context("not a directory"),
+        _ => DomainError::Internal,
+    })?;
+    let mut entries = Vec::new();
+    for item in items {
+        let item = item.map_err(|_| DomainError::Internal)?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let file_type = item.file_type().map_err(|_| DomainError::Internal)?;
+        let kind = if file_type.is_dir() {
+            EntryKind::Dir
+        } else if file_type.is_file() {
+            EntryKind::File
+        } else {
+            continue;
+        };
+        entries.push(Entry { name, kind });
+    }
+    entries.sort_by(|a, b| js_order(&a.name, &b.name));
+    Ok(entries)
+}
+
+/// Whether the context repo has an origin.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn shared(repo: &ContextRepo) -> Result<bool, DomainError> {
+    Ok(repo.shared()?)
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub const SEARCH_LIMIT: usize = 50;
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct Match {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// Case-insensitive plain-text search over the markdown files.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn search(repo: &ContextRepo, query: &str) -> Result<Vec<Match>, DomainError> {
+    if js_trim(query).is_empty() {
+        return Err(context("query must not be empty"));
+    }
+    let mut paths = md_paths(&repo.resolve_safe(Path::new(""))?)?;
+    paths.sort_by(|a, b| js_order(a, b));
+    let query = query.to_lowercase();
+    let mut matches = Vec::new();
+    for path in paths {
+        let abs = match repo
+            .resolve_safe(Path::new(&path))
+            .map_err(DomainError::from)
+        {
+            Ok(abs) => abs,
+            Err(DomainError::Context(_)) => continue, // e.g. a link out of the repo
+            Err(error) => return Err(error),
+        };
+        let bytes = match fs::read(abs) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::IsADirectory => continue,
+            Err(_) => return Err(DomainError::Internal),
+        };
+        for (i, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
+            if !line.to_lowercase().contains(&query) {
+                continue;
+            }
+            matches.push(Match {
+                path: path.clone(),
+                line: i + 1,
+                text: js_trim(line).into(),
+            });
+            if matches.len() == SEARCH_LIMIT {
+                return Ok(matches);
+            }
+        }
+    }
+    Ok(matches)
+}
+
+/// '/'-joined relative paths of every entry whose name ends ".md". Descends only into real
+/// folders, never `.git` (any case); skips non-UTF-8 names.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+fn md_paths(root: &Path) -> Result<Vec<String>, DomainError> {
+    let mut paths = Vec::new();
+    let mut dirs = vec![String::new()];
+    while let Some(dir) = dirs.pop() {
+        for item in fs::read_dir(root.join(&dir)).map_err(|_| DomainError::Internal)? {
+            let item = item.map_err(|_| DomainError::Internal)?;
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let path = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            if item
+                .file_type()
+                .map_err(|_| DomainError::Internal)?
+                .is_dir()
+            {
+                dirs.push(path.clone());
+            }
+            if path.ends_with(".md") {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct HistoryEntry {
+    pub commit: String,
+    pub author: Author,
+    pub date: String,
+    pub message: String,
+}
+
+/// Newest first; of the whole repo if there is no `path`, which may be a deleted one.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn history(
+    repo: &ContextRepo,
+    path: Option<&str>,
+    limit: Option<u32>,
+) -> Result<Vec<HistoryEntry>, DomainError> {
+    let rel = match path.filter(|p| !p.is_empty()) {
+        Some(path) => repo.check_path(Path::new(path))?,
+        None => String::new(),
+    };
+    let log = repo.log(limit.unwrap_or(50).clamp(1, 200), &rel)?;
+    let entries = log
+        .split('\x1e')
+        .map(js_trim)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let mut fields = record.split('\x1f');
+            let mut field = || fields.next().unwrap_or_default().to_owned();
+            HistoryEntry {
+                commit: field(),
+                author: Author {
+                    name: field(),
+                    email: field(),
+                },
+                date: field(),
+                message: field(),
+            }
+        })
+        .collect();
+    Ok(entries)
 }
 
 pub fn write(
