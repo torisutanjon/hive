@@ -1,14 +1,12 @@
 use std::io::{ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 
 use clap::{Parser, Subcommand};
 
-use crate::config;
 use crate::domain::{
-    self, Author, DeleteRequest, DomainError, ReadRequest, WriteRequest, WriteResult,
+    self, Author, DeleteRequest, DomainError, Project, ReadRequest, WriteRequest, WriteResult,
 };
-use crate::security::TrustContext;
 use crate::storage::{ContextRepo, Git};
 
 #[derive(Parser)]
@@ -69,7 +67,7 @@ fn execute(command: Command) -> Result<(), String> {
             message,
             base,
         } => {
-            let gate = gate()?;
+            let project = Project::locate(Path::new(".")).map_err(text)?;
             let mut content = String::new();
             std::io::stdin()
                 .read_to_string(&mut content)
@@ -84,18 +82,16 @@ fn execute(command: Command) -> Result<(), String> {
                 base,
                 author: author()?,
             };
-            let trust = gate.as_ref().map(|expected| (expected, None));
-            report(domain::write(&repo, trust, request).map_err(text)?)
+            report(domain::write(&repo, &project, None, request).map_err(text)?)
         }
         Command::Delete { path, message } => {
-            let gate = gate()?;
+            let project = Project::locate(Path::new(".")).map_err(text)?;
             let request = DeleteRequest {
                 path,
                 message,
                 author: author()?,
             };
-            let trust = gate.as_ref().map(|expected| (expected, None));
-            report(domain::delete(&repo, trust, request).map_err(text)?)
+            report(domain::delete(&repo, &project, None, request).map_err(text)?)
         }
     };
     let mut stdout = std::io::stdout();
@@ -164,27 +160,4 @@ fn author() -> Result<Author, String> {
         name: app_git(&["config", "--get", "user.name"])?.unwrap_or_default(),
         email: app_git(&["config", "--get", "user.email"])?.unwrap_or_default(),
     })
-}
-
-/// What a receipt must match, or `None` if the app repo has no manifest (schema 1).
-/// Fails closed: anything but a plainly absent manifest must load.
-fn gate() -> Result<Option<TrustContext>, String> {
-    let top = app_git(&["rev-parse", "--show-toplevel"])?
-        .ok_or("not inside a git repository; cannot tell whether this project is gated")?;
-    let dir = PathBuf::from(top).join(".hive");
-    let path = dir.join("project.yaml");
-    // A symlinked `.hive` is never "absent": `load` refuses it.
-    if !dir.is_symlink()
-        && path
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-    {
-        return Ok(None);
-    }
-    let manifest = config::load(&path).map_err(|e| e.to_string())?;
-    Ok(Some(TrustContext {
-        project_id: manifest.project_id,
-        // No receipts until HIVE-030; a missing one is refused before this is compared.
-        bundle_hash: String::new(),
-    }))
 }

@@ -173,6 +173,23 @@ impl Git {
     }
 }
 
+/// The git toplevel containing `dir`, or `None` outside a repository.
+pub fn app_toplevel(dir: &Path) -> Result<Option<PathBuf>, StorageError> {
+    let git = Git {
+        program: "git".into(),
+        root: dir.into(),
+    };
+    let output = git.call(&["rev-parse", "--show-toplevel"])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let mut text = String::from_utf8(output.stdout).map_err(|_| StorageError::Git)?;
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Ok(Some(text.into()))
+}
+
 pub struct ContextRepo {
     git: Git,
     /// Canonical.
@@ -193,6 +210,32 @@ impl ContextRepo {
     /// The real path of an existing file or directory, guarded.
     pub fn resolve_safe(&self, rel: &Path) -> Result<PathBuf, StorageError> {
         resolve_safe(&self.root, rel)
+    }
+
+    /// Lexical guard only (the path may be gone). '/'-joined, "" for the root.
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn check_path(&self, rel: &Path) -> Result<String, StorageError> {
+        let abs = lexical(&self.root, rel)?;
+        let rel = abs
+            .strip_prefix(&self.root)
+            .map_err(|_| StorageError::Outside)?;
+        Ok(rel.to_string_lossy().into_owned())
+    }
+
+    /// The last `limit` commits touching `rel` ("" = any): fields end `\x1f`, records `\x1e`.
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn log(&self, limit: u32, rel: &str) -> Result<String, StorageError> {
+        let count = format!("-n{limit}");
+        let mut args = vec!["log", &count, "--format=%H%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e"];
+        if !rel.is_empty() {
+            args.extend(["--", rel]);
+        }
+        self.git.output(&args)
+    }
+
+    pub fn shared(&self) -> Result<bool, StorageError> {
+        let origin = self.git.call(&["config", "--get", "remote.origin.url"])?;
+        Ok(origin.status.success())
     }
 
     pub fn add(&self, rel: &Path) -> Result<(), StorageError> {
@@ -277,6 +320,83 @@ impl ContextRepo {
             .map(Some)
     }
 
+    /// The full id of the commit `hex` names, if it names one.
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn commit_id(&self, hex: &str) -> Result<Option<String>, StorageError> {
+        let spec = format!("{hex}^{{commit}}");
+        let output = self
+            .git
+            .call(&["rev-parse", "--verify", "--quiet", &spec])?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let sha = String::from_utf8(output.stdout).map_err(|_| StorageError::Git)?;
+        let sha = sha.trim_end_matches('\n');
+        Ok((!sha.is_empty()).then(|| sha.into()))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn subject(&self, sha: &str) -> Result<String, StorageError> {
+        self.git.output(&["log", "-1", "--format=%s", sha])
+    }
+
+    /// `revert --no-commit`; on failure runs `undo_revert` and returns false.
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn revert_staged(&self, sha: &str) -> Result<bool, StorageError> {
+        let revert = self.git.call(&["revert", "--no-commit", sha])?;
+        if revert.status.success() {
+            return Ok(true);
+        }
+        self.undo_revert()?;
+        Ok(false)
+    }
+
+    /// Back to the clean tree; `Restore` if it is not clean afterwards.
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn undo_revert(&self) -> Result<(), StorageError> {
+        // Fails when git recorded nothing to abort; the status check decides.
+        let _ = self.git.call(&["revert", "--abort"]);
+        self.check_clean().map_err(|_| StorageError::Restore)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn quit_revert(&self) {
+        let _ = self.git.call(&["revert", "--quit"]);
+    }
+
+    /// Names in `tickets/` now (missing = none, non-UTF-8 skipped) and of every file
+    /// ever added there.
+    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+    pub fn ticket_names(&self) -> Result<Vec<String>, StorageError> {
+        let mut names = Vec::new();
+        match fs::read_dir(self.root.join("tickets")) {
+            Ok(items) => {
+                for item in items {
+                    let name = item.map_err(StorageError::Io)?.file_name();
+                    names.extend(name.into_string());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+        let log = [
+            "log",
+            "--format=",
+            "--name-only",
+            "--diff-filter=A",
+            "--",
+            "tickets/",
+        ];
+        let added = self.git.output(&log)?;
+        names.extend(
+            added
+                .lines()
+                .filter_map(|line| line.rsplit('/').next())
+                .map(String::from),
+        );
+        Ok(names)
+    }
+
     /// Runs `op` on a clean, locked, up to date repo and pushes what it committed.
     /// `op` also returns the commit it made, if any.
     pub fn sync<T, E: From<StorageError>>(
@@ -285,12 +405,7 @@ impl ContextRepo {
     ) -> Result<T, E> {
         let _lock = self.lock()?; // released on drop
         self.check_clean()?;
-        if !self
-            .git
-            .call(&["config", "--get", "remote.origin.url"])?
-            .status
-            .success()
-        {
+        if !self.shared()? {
             return op().map(|(result, _)| result);
         }
         let head = self.git.call(&["symbolic-ref", "-q", "HEAD"])?;
@@ -405,4 +520,4 @@ impl ContextRepo {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

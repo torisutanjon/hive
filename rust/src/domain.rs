@@ -1,14 +1,20 @@
 //! owned by HIVE-038
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::config;
 use crate::security::{self, TrustContext, TrustError, TrustReceipt};
-use crate::storage::{ContextRepo, StorageError};
+use crate::storage::{self, ContextRepo, StorageError};
+use crate::workflow::{self, Workflows};
 
+#[derive(Debug, Serialize)]
 pub struct Author {
     pub name: String,
     pub email: String,
@@ -18,7 +24,7 @@ pub struct ReadRequest {
     pub path: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct ReadResult {
     pub content: String,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -40,7 +46,36 @@ pub struct DeleteRequest {
     pub author: Author,
 }
 
-#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub struct RevertRequest {
+    pub commit: String,
+    pub author: Author,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct RevertResult {
+    pub reverted: String,
+    pub commit: Option<String>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub struct TicketRequest {
+    pub key: String,
+    pub title: String,
+    pub author: Author,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct TicketResult {
+    pub key: String,
+    pub path: String,
+    pub version: String,
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct WriteResult {
     pub path: String,
     pub version: Option<String>,
@@ -67,17 +102,62 @@ impl From<StorageError> for DomainError {
     }
 }
 
-/// `trust` is `None` exactly when the project is ungated (schema 1).
-type Trust<'a> = Option<(&'a TrustContext, Option<&'a TrustReceipt>)>;
-
-fn authorize(trust: Trust) -> Result<(), TrustError> {
-    trust.map_or(Ok(()), |(expected, receipt)| {
-        security::check(receipt, expected)
-    })
+/// The app repo whose `.hive/project.yaml` gates every mutation. Built once per process.
+pub struct Project {
+    app_root: PathBuf,
 }
 
-fn context(message: &str) -> DomainError {
+impl Project {
+    pub fn locate(dir: &Path) -> Result<Self, DomainError> {
+        let app_root = storage::app_toplevel(dir)?.ok_or_else(|| {
+            context("not inside a git repository; cannot tell whether this project is gated")
+        })?;
+        Ok(Self { app_root })
+    }
+}
+
+/// What a receipt must match; `None` = no manifest (schema 1). Read on every call.
+fn gate(project: &Project) -> Result<Option<TrustContext>, DomainError> {
+    let dir = project.app_root.join(".hive");
+    let path = dir.join("project.yaml");
+    // A symlinked `.hive` is never "absent": `load` refuses it.
+    if !dir.is_symlink()
+        && path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let manifest = config::load(&path)
+        .map_err(|e| DomainError::Context(e.strip_root(&project.app_root).to_string()))?;
+    Ok(Some(TrustContext {
+        project_id: manifest.project_id,
+        // No receipts until HIVE-030; a missing one is refused before this is compared.
+        bundle_hash: String::new(),
+    }))
+}
+
+fn authorize(project: &Project, receipt: Option<&TrustReceipt>) -> Result<(), DomainError> {
+    if let Some(expected) = gate(project)? {
+        security::check(receipt, &expected)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn context(message: &str) -> DomainError {
     DomainError::Context(message.into())
+}
+
+/// JS `String#trim`.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub(crate) fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+}
+
+/// JS string order: by UTF-16 code unit.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub(crate) fn js_order(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -112,6 +192,11 @@ fn check_commit(message: &str, author: &Author) -> Result<String, DomainError> {
     if message.contains('\0') {
         return Err(context("message must not contain a NUL byte"));
     }
+    author_line(author)
+}
+
+/// The `--author` value, refused if git would read it as another identity.
+fn author_line(author: &Author) -> Result<String, DomainError> {
     if [&author.name, &author.email]
         .iter()
         .any(|s| s.trim().is_empty() || s.contains(['<', '>', '\n', '\r', '\0']))
@@ -139,53 +224,254 @@ pub fn read(repo: &ContextRepo, req: ReadRequest) -> Result<ReadResult, DomainEr
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct Entry {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: EntryKind,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    File,
+    Dir,
+}
+
+/// One folder, without `.git` and anything that is neither a file nor a folder.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn list(repo: &ContextRepo, dir: &str) -> Result<Vec<Entry>, DomainError> {
+    let abs = repo.resolve_safe(Path::new(dir))?;
+    let items = fs::read_dir(abs).map_err(|e| match e.kind() {
+        ErrorKind::NotADirectory => context("not a directory"),
+        _ => DomainError::Internal,
+    })?;
+    let mut entries = Vec::new();
+    for item in items {
+        let item = item.map_err(|_| DomainError::Internal)?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let file_type = item.file_type().map_err(|_| DomainError::Internal)?;
+        let kind = if file_type.is_dir() {
+            EntryKind::Dir
+        } else if file_type.is_file() {
+            EntryKind::File
+        } else {
+            continue;
+        };
+        entries.push(Entry { name, kind });
+    }
+    entries.sort_by(|a, b| js_order(&a.name, &b.name));
+    Ok(entries)
+}
+
+/// Whether the context repo has an origin.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn shared(repo: &ContextRepo) -> Result<bool, DomainError> {
+    Ok(repo.shared()?)
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub const SEARCH_LIMIT: usize = 50;
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct Match {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// Case-insensitive plain-text search over the markdown files.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn search(repo: &ContextRepo, query: &str) -> Result<Vec<Match>, DomainError> {
+    if js_trim(query).is_empty() {
+        return Err(context("query must not be empty"));
+    }
+    let mut paths = md_paths(&repo.resolve_safe(Path::new(""))?)?;
+    paths.sort_by(|a, b| js_order(a, b));
+    let query = query.to_lowercase();
+    let mut matches = Vec::new();
+    for path in paths {
+        let abs = match repo
+            .resolve_safe(Path::new(&path))
+            .map_err(DomainError::from)
+        {
+            Ok(abs) => abs,
+            Err(DomainError::Context(_)) => continue, // e.g. a link out of the repo
+            Err(error) => return Err(error),
+        };
+        let bytes = match fs::read(abs) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::IsADirectory => continue,
+            Err(_) => return Err(DomainError::Internal),
+        };
+        for (i, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
+            if !line.to_lowercase().contains(&query) {
+                continue;
+            }
+            matches.push(Match {
+                path: path.clone(),
+                line: i + 1,
+                text: js_trim(line).into(),
+            });
+            if matches.len() == SEARCH_LIMIT {
+                return Ok(matches);
+            }
+        }
+    }
+    Ok(matches)
+}
+
+/// '/'-joined relative paths of every entry whose name ends ".md". Descends only into real
+/// folders, never `.git` (any case); skips non-UTF-8 names.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+fn md_paths(root: &Path) -> Result<Vec<String>, DomainError> {
+    let mut paths = Vec::new();
+    let mut dirs = vec![String::new()];
+    while let Some(dir) = dirs.pop() {
+        for item in fs::read_dir(root.join(&dir)).map_err(|_| DomainError::Internal)? {
+            let item = item.map_err(|_| DomainError::Internal)?;
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let path = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            if item
+                .file_type()
+                .map_err(|_| DomainError::Internal)?
+                .is_dir()
+            {
+                dirs.push(path.clone());
+            }
+            if path.ends_with(".md") {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+#[derive(Debug, Serialize)]
+pub struct HistoryEntry {
+    pub commit: String,
+    pub author: Author,
+    pub date: String,
+    pub message: String,
+}
+
+/// Newest first; of the whole repo if there is no `path`, which may be a deleted one.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn history(
+    repo: &ContextRepo,
+    path: Option<&str>,
+    limit: Option<u32>,
+) -> Result<Vec<HistoryEntry>, DomainError> {
+    let rel = match path.filter(|p| !p.is_empty()) {
+        Some(path) => repo.check_path(Path::new(path))?,
+        None => String::new(),
+    };
+    let log = repo.log(limit.unwrap_or(50).clamp(1, 200), &rel)?;
+    let entries = log
+        .split('\x1e')
+        .map(js_trim)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let mut fields = record.split('\x1f');
+            let mut field = || fields.next().unwrap_or_default().to_owned();
+            HistoryEntry {
+                commit: field(),
+                author: Author {
+                    name: field(),
+                    email: field(),
+                },
+                date: field(),
+                message: field(),
+            }
+        })
+        .collect();
+    Ok(entries)
+}
+
 pub fn write(
     repo: &ContextRepo,
-    trust: Trust,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
     req: WriteRequest,
 ) -> Result<WriteResult, DomainError> {
-    authorize(trust)?;
+    authorize(project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
     repo.sync(|| {
-        let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
-        let path = utf8(&rel)?;
-        match (req.base.as_deref(), current_version(&abs)?) {
-            (None, Some(_)) => {
-                return Err(context(
-                    "file exists; pass base (its current version) to overwrite",
-                ));
-            }
-            (Some(_), None) => return Err(context("not found")),
-            (Some(base), Some(current)) if base != current => {
-                return Err(DomainError::Context(format!(
-                    "file changed since base; current version {current}"
-                )));
-            }
-            _ => {}
-        }
-        let commit = repo.restoring(&abs, &rel, || {
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
-            }
-            fs::write(&abs, &req.content).map_err(|_| DomainError::Internal)?;
-            repo.add(&rel)?;
-            Ok::<_, DomainError>(repo.commit(&req.message, &author)?)
-        })?;
-        let result = WriteResult {
-            path,
-            version: Some(sha256(req.content.as_bytes())),
-            commit: commit.clone(),
-        };
-        Ok((result, commit))
+        write_locked(
+            repo,
+            &req.path,
+            &req.content,
+            req.base.as_deref(),
+            &req.message,
+            &author,
+        )
     })
+}
+
+/// The body of write's sync closure, shared with new_ticket.
+fn write_locked(
+    repo: &ContextRepo,
+    path: &str,
+    content: &str,
+    base: Option<&str>,
+    message: &str,
+    author: &str,
+) -> Result<(WriteResult, Option<String>), DomainError> {
+    let (abs, rel) = repo.resolve_for_write(Path::new(path))?;
+    let path = utf8(&rel)?;
+    match (base, current_version(&abs)?) {
+        (None, Some(_)) => {
+            return Err(context(
+                "file exists; pass base (its current version) to overwrite",
+            ));
+        }
+        (Some(_), None) => return Err(context("not found")),
+        (Some(base), Some(current)) if base != current => {
+            return Err(DomainError::Context(format!(
+                "file changed since base; current version {current}"
+            )));
+        }
+        _ => {}
+    }
+    let commit = repo.restoring(&abs, &rel, || {
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
+        }
+        fs::write(&abs, content).map_err(|_| DomainError::Internal)?;
+        repo.add(&rel)?;
+        Ok::<_, DomainError>(repo.commit(message, author)?)
+    })?;
+    let result = WriteResult {
+        path,
+        version: Some(sha256(content.as_bytes())),
+        commit: commit.clone(),
+    };
+    Ok((result, commit))
 }
 
 pub fn delete(
     repo: &ContextRepo,
-    trust: Trust,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
     req: DeleteRequest,
 ) -> Result<WriteResult, DomainError> {
-    authorize(trust)?;
+    authorize(project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
     repo.sync(|| {
         let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
@@ -205,3 +491,168 @@ pub fn delete(
         Ok((result, commit))
     })
 }
+
+/// Adds a commit that undoes `req.commit`; `commit` is `None` if there was nothing to undo.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn revert(
+    repo: &ContextRepo,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
+    req: RevertRequest,
+) -> Result<RevertResult, DomainError> {
+    authorize(project, receipt)?;
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if !(7..=40).contains(&req.commit.len()) || !req.commit.bytes().all(hex) {
+        return Err(context("commit must be a hex commit id"));
+    }
+    let author = author_line(&req.author)?;
+    repo.sync(|| {
+        let Some(sha) = repo.commit_id(&req.commit)? else {
+            return Err(context("unknown commit"));
+        };
+        let subject = repo.subject(&sha)?;
+        if !repo.revert_staged(&sha)? {
+            return Err(DomainError::Context(format!(
+                "revert of {} conflicts with later changes; edit the file instead",
+                &sha[..7]
+            )));
+        }
+        let message = format!(
+            "Revert \"{}\"\n\nThis reverts commit {sha}.",
+            js_trim(&subject)
+        );
+        // From here on the tree holds the staged revert: no `?` may skip the undo.
+        let made = match repo.commit(&message, &author) {
+            Ok(made) => made,
+            Err(error) => {
+                repo.undo_revert()?;
+                return Err(error.into());
+            }
+        };
+        if made.is_none() {
+            repo.quit_revert();
+        }
+        let result = RevertResult {
+            reverted: sha,
+            commit: made.clone(),
+        };
+        Ok((result, made))
+    })
+}
+
+/// Creates `tickets/KEY-NNN.md`, numbered above every ticket there has ever been.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn new_ticket(
+    repo: &ContextRepo,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
+    req: TicketRequest,
+) -> Result<TicketResult, DomainError> {
+    authorize(project, receipt)?;
+    let key = req.key.as_str();
+    if !key.starts_with(|c: char| c.is_ascii_uppercase())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err(context("ticket key must be uppercase letters/digits"));
+    }
+    let title = js_trim(&req.title);
+    if title.is_empty() || req.title.contains(['\r', '\n']) || title.encode_utf16().count() > 200 {
+        return Err(context(
+            "title must be one non-empty line of at most 200 characters",
+        ));
+    }
+    let author = author_line(&req.author)?;
+    let quoted = serde_json::to_string(title).map_err(|_| DomainError::Internal)?;
+    repo.sync(|| {
+        let next = repo
+            .ticket_names()?
+            .iter()
+            .filter_map(|name| ticket_number(name, key))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let k = format!("{key}-{next:03}");
+        let path = format!("tickets/{k}.md");
+        let content = format!(
+            "---\ntitle: {quoted}\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# {k}: {title}\n"
+        );
+        let message = format!("{k}: new ticket");
+        let (written, made) = write_locked(repo, &path, &content, None, &message, &author)?;
+        let result = TicketResult {
+            key: k,
+            path: written.path,
+            version: sha256(content.as_bytes()),
+            commit: written.commit,
+        };
+        Ok((result, made))
+    })
+}
+
+/// The number in `{key}-NNN.md` (three digits or more).
+fn ticket_number(name: &str, key: &str) -> Option<u64> {
+    let digits = name
+        .strip_prefix(key)?
+        .strip_prefix('-')?
+        .strip_suffix(".md")?;
+    if digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Every `workflow/*.md`, parsed or with the reason it is invalid.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn load_workflows(repo: &ContextRepo) -> Result<Workflows, DomainError> {
+    let mut loaded = Workflows::default();
+    let entries = match list(repo, "workflow") {
+        Err(DomainError::Context(message)) if message == "not found" => return Ok(loaded),
+        entries => entries?,
+    };
+    for entry in entries {
+        let Some(name) = entry.name.strip_suffix(".md") else {
+            continue;
+        };
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let path = format!("workflow/{}", entry.name);
+        match read(repo, ReadRequest { path }).and_then(|r| workflow::parse(name, &r.content)) {
+            Ok(parsed) => loaded.valid.push(parsed),
+            Err(DomainError::Context(error)) => loaded.invalid.push((name.into(), error)),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(loaded)
+}
+
+/// The named workflow rendered with `args`.
+#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
+pub fn workflow(
+    repo: &ContextRepo,
+    name: &str,
+    args: &BTreeMap<String, String>,
+) -> Result<String, DomainError> {
+    let loaded = load_workflows(repo)?;
+    if let Some(found) = loaded.valid.iter().find(|w| w.name == name) {
+        return workflow::render(found, args);
+    }
+    if let Some((_, error)) = loaded.invalid.iter().find(|(bad, _)| bad == name) {
+        return Err(DomainError::Context(format!(
+            "workflow {name} is invalid: {error}"
+        )));
+    }
+    let names: Vec<_> = loaded.valid.iter().map(|w| w.name.as_str()).collect();
+    let available = if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(", ")
+    };
+    Err(DomainError::Context(format!(
+        "unknown workflow; available: {available}"
+    )))
+}
+
+#[cfg(test)]
+mod tests;
