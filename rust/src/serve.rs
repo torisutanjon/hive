@@ -143,8 +143,9 @@ async fn listen(
             .with_json_response(true),
     );
     loop {
-        // ponytail: a failing accept (out of fds) spins; back off if it ever happens
+        // ponytail: failed accepts (out of fds) retry after a 100 ms back-off; connections are still not capped
         let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             continue;
         };
         let (mcp, developers, state) = (mcp.clone(), developers.clone(), state.clone());
