@@ -9,6 +9,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { loadConfig } from '../src/config.ts';
 import { createHiveServer } from '../src/server.ts';
+import { startRust, type RustServer } from './rust-server.ts';
 
 // Language-neutral JSON contract cases (see migration/fixtures/README.md) replayed against v1 over real HTTP and real child processes.
 
@@ -32,6 +33,7 @@ type Case = {
     files?: Record<string, string | null | { contains?: string[]; not_contains?: string[] }>;
     git?: { commits_added?: number; origin_commits_added?: number; author?: string; committer?: string; message?: string; log?: string[] };
   };
+  expect_v2?: Case['expect'];
   normalize: string[];
 };
 type Outcome = { result?: Json; error?: { code: string; message: string }; exit?: number; stdout?: string; stderr?: string };
@@ -42,6 +44,9 @@ const DEV = { ada: { name: 'Ada', email: 'ada@example.com' }, bob: { name: 'Bob'
 const SSH_URL = 'git@github.com:acme/ctx.git';
 const SEED_ID = ['-c', 'user.name=Seed', '-c', 'user.email=seed@x', '-c', 'commit.gpgsign=false'];
 const BASE_FILES: Record<string, string> = { 'project.md': '---\nticket_key: "HIVE"\n---\n', 'notes/a.md': 'Hello World\n' };
+// Set to a `hive` binary to replay the MCP, git and server-start cases against the Rust server.
+const RUST_BIN = process.env.HIVE_RUST_BIN;
+const RUST_CLI = new Set(['CFG-ENV-001', 'CFG-TOKENS-001', 'CFG-TICKETKEY-001', 'RUN-ORIGIN-001']);
 
 const walk = (dir: string): string[] =>
   (existsSync(dir) ? readdirSync(dir) : []).flatMap((n) => {
@@ -52,7 +57,9 @@ const cases = (): Case[] =>
   walk(join(ROOT, 'migration/fixtures'))
     .filter((p) => p.endsWith('.json'))
     .sort()
-    .map((p) => JSON.parse(readFileSync(p, 'utf8')) as Case);
+    .map((p) => ({ p, c: JSON.parse(readFileSync(p, 'utf8')) as Case }))
+    .filter(({ p, c }) => !RUST_BIN || p.includes('/mcp/') || p.includes('/git/') || RUST_CLI.has(c.id))
+    .map(({ c }) => c);
 
 const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -85,6 +92,7 @@ class World {
   readonly ctx = join(this.tmp, 'ctx');
   private server: Server | undefined;
   private port = 0;
+  private rust: RustServer | undefined;
   private clients = new Map<string, Client>();
   private vars = new Map<string, string>();
   private headBefore = 0;
@@ -171,6 +179,10 @@ class World {
   }
 
   private async serverUrl(): Promise<string> {
+    if (RUST_BIN) {
+      this.rust ??= await startRust(RUST_BIN, this.project, this.childEnv({ HIVE_CONTEXT_DIR: this.ctx, HIVE_TOKENS: JSON.stringify({ [TOKENS.ada]: DEV.ada, [TOKENS.bob]: DEV.bob }) }));
+      return this.rust.url;
+    }
     if (!this.server) {
       const config = loadConfig({
         HIVE_CONTEXT_DIR: this.ctx,
@@ -222,7 +234,8 @@ class World {
   }
 
   private exec(s: Step): Outcome {
-    const argv = (s.argv as string[]).map((a) => this.sub(a));
+    const raw = s.argv as string[];
+    const argv = RUST_BIN && raw.join(' ') === 'node $REPO/src/index.ts' ? [RUST_BIN, 'serve'] : raw.map((a) => this.sub(a));
     const env = this.childEnv((s.env as Record<string, string> | undefined) ?? {});
     const cwd = this.sub((s.cwd as string | undefined) ?? '$PROJECT');
     const stdin = this.sub((s.stdin as string | undefined) ?? '');
@@ -235,6 +248,11 @@ class World {
   private async mcp(s: Step): Promise<Outcome> {
     const c = await this.client((s.as as string | undefined) ?? 'ada');
     if (s.kind === 'mcp_list_tools') return { result: (await c.listTools()).tools.map((t) => t.name).sort() };
+    if (s.kind === 'mcp_list_tools_full') {
+      const tools = (await c.listTools()).tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+      return { result: tools.sort((a, b) => a.name.localeCompare(b.name)) as Json };
+    }
+    if (s.kind === 'mcp_list_prompts') return { result: (await c.listPrompts()).prompts.sort((a, b) => a.name.localeCompare(b.name)) as Json };
     if (s.kind === 'mcp_server_info') return { result: { ...(c.getServerVersion() as { name: string; version: string }) } as Json };
     if (s.kind === 'mcp_prompt') {
       const r = await c.getPrompt({ name: s.name as string, arguments: this.subJson((s.args as Record<string, string> | undefined) ?? {}) });
@@ -252,6 +270,8 @@ class World {
 
   async run(): Promise<Outcome> {
     let last: Outcome = {};
+    // Rust serve checks the context at startup, so it must be up before a step edits the tree.
+    if (RUST_BIN && this.c.steps.some((s) => s.kind === 'http' || s.kind.startsWith('mcp_'))) await this.serverUrl();
     for (const s of this.c.steps) {
       if (s.kind === 'exec') last = this.exec(s);
       else if (s.kind === 'http') last = await this.http(s);
@@ -285,7 +305,7 @@ class World {
   }
 
   verify(out: Outcome): void {
-    const e = this.c.expect;
+    const e = (RUST_BIN && this.c.expect_v2) || this.c.expect;
     const where = this.c.id;
     if (e.error) {
       expect(out.error, `${where}: expected a tool error`).toBeDefined();
@@ -322,6 +342,7 @@ class World {
 
   async close(): Promise<void> {
     for (const c of this.clients.values()) await c.close();
+    await this.rust?.close();
     await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
     rmSync(this.tmp, { recursive: true, force: true });
   }
@@ -329,7 +350,7 @@ class World {
 
 const PIN = /^Pinned SHA: ([0-9a-f]{40})\s*$/m.exec(readFileSync(join(ROOT, 'migration/baseline.md'), 'utf8'))?.[1];
 
-describe('contract fixtures replay against v1', () => {
+describe(`contract fixtures replay against ${RUST_BIN ? 'the Rust server' : 'v1'}`, () => {
   test('there are fixtures', () => {
     expect(cases().length).toBeGreaterThan(0);
   });

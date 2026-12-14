@@ -42,6 +42,19 @@
       "notes/b.md": null
     }
   },
+  "expect_v2": {
+    "error": {
+      "code": "tool_error",
+      "message": "context repo has uncommitted changes; commit or remove them first"
+    },
+    "files": {
+      "notes/a.md": "local change\n",
+      "notes/b.md": null
+    },
+    "git": {
+      "commits_added": 0
+    }
+  },
   "normalize": [
     "timestamps",
     "sha",

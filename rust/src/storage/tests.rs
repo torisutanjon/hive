@@ -410,6 +410,33 @@ impl Shared {
     }
 }
 
+#[test]
+fn origin_reachable() {
+    let (_tools, _dir, _log, alone) = gated_repo();
+    assert!(alone.origin_reachable().unwrap());
+    let s = shared();
+    assert!(s.repo.origin_reachable().unwrap());
+    git(&s.local, &["remote", "set-url", "origin", "../missing.git"]);
+    assert!(!s.repo.origin_reachable().unwrap());
+}
+
+#[test]
+fn commit_id_refuses_non_hex_without_git() {
+    let tools = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let log = tools.path().join("log");
+    let repo = ContextRepo::new(Git {
+        program: instrumented_git(tools.path(), &log, "").into(),
+        root: repo.path().to_path_buf(),
+    })
+    .unwrap();
+    let long = "a".repeat(41);
+    for hex in ["--all", "HEAD", "abc123", "ABCDEF1", &long] {
+        assert_eq!(repo.commit_id(hex).unwrap(), None, "{hex}");
+    }
+    assert!(!log.exists());
+}
+
 // GIT-SYNC-001
 #[test]
 fn write_pulls_then_commits_as_the_author_and_pushes() {
@@ -643,6 +670,54 @@ fn repo_without_origin_commits_locally_even_when_unborn() {
     assert_eq!(
         written.commit.unwrap(),
         git(dir.path(), &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn refresh_pulls_the_new_origin_commit_into_a_clean_tree() {
+    let s = shared();
+    s.remote_edit("notes/b.md", "B\n");
+    s.repo.refresh().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(s.local.join("notes/b.md")).unwrap(),
+        "B\n"
+    );
+    assert_eq!(
+        git(&s.local, &["rev-parse", "HEAD"]),
+        git(&s.origin, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn refresh_leaves_a_dirty_tree_untouched() {
+    let s = shared();
+    s.remote_edit("notes/b.md", "B\n");
+    std::fs::write(s.local.join("notes/a.md"), "by hand\n").unwrap();
+    let before = s.state();
+    let error = s.repo.refresh().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "context repo has uncommitted changes; commit or remove them first"
+    );
+    assert_eq!(s.state(), before);
+}
+
+#[test]
+fn refresh_without_origin_runs_no_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let log = tools.path().join("log");
+    git(dir.path(), &["init", "-q"]);
+    let repo = ContextRepo::new(Git {
+        program: instrumented_git(tools.path(), &log, "").into(),
+        root: dir.path().to_path_buf(),
+    })
+    .unwrap();
+    repo.refresh().unwrap();
+    assert!(
+        !calls(&log)
+            .iter()
+            .any(|(_, argv)| argv.iter().any(|a| a == b"pull"))
     );
 }
 

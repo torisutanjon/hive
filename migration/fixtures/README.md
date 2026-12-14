@@ -54,6 +54,8 @@ Run in order; `expect.result`, `expect.error`, `expect.exit` and `expect.std*` d
 |------|--------|---------|
 | `mcp_call` | `tool`, `args`, `as` (`ada` default, or `bob`), `save` (`{name: "path.in.result"}`) | `result` = the tool text parsed as JSON (raw string if not JSON); or `error: {code:"tool_error", message}` when `isError` |
 | `mcp_list_tools` | | `result` = sorted tool names |
+| `mcp_list_tools_full` | | `result` = `{name, description, inputSchema}` per tool, sorted by name |
+| `mcp_list_prompts` | | `result` = listed prompts, sorted by name |
 | `mcp_server_info` | | `result` = `{name, version}` |
 | `mcp_prompt` | `name`, `args` | `result` = list of message texts |
 | `http` | `method`, `path`, `headers`, `as` (`ada`, `bob`, `none`, or a literal token) | `result` = `{status, headers:{allow?, www-authenticate?}, body}` |
@@ -81,4 +83,5 @@ Run in order; `expect.result`, `expect.error`, `expect.exit` and `expect.std*` d
 - Build the world exactly as `setup` says (plain `git` and files; no TypeScript needed).
 - `mcp_*` steps: start `hive` for `$CONTEXT` on a free loopback port with the two fake tokens, connect an MCP client over streamable HTTP (or stdio if 2.0 adds it) with `Authorization: Bearer <token>`, and call the same tool names with the same JSON arguments. `http` steps are plain HTTP requests.
 - `exec` steps: replace `node $REPO/src/cli.ts` with the 2.0 binary only where the row policy is `preserve`; rows marked `migrate` keep the case as the **legacy** record and gain a 2.0 expectation in the Phase 1 runner.
-- Compare with the same `expect` rules and normalization.
+- Compare with the same `expect` rules and normalization. A case may add `expect_v2` (same shape as `expect`): it replaces `expect` in Rust mode.
+- Rust mode: `HIVE_RUST_BIN=<path to hive> yarn vitest run test/contracts.test.ts` replays the `mcp/` and `git/` cases and `CFG-ENV-001`, `CFG-TOKENS-001`, `CFG-TICKETKEY-001`, `RUN-ORIGIN-001` against `hive serve`; `exec` steps running `node $REPO/src/index.ts` run `hive serve` instead.

@@ -19,6 +19,12 @@
       "version": "0.0.0"
     }
   },
+  "expect_v2": {
+    "result": {
+      "name": "hive",
+      "version": "2.0.0"
+    }
+  },
   "normalize": [
     "timestamps",
     "sha",

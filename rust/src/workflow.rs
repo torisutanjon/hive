@@ -32,7 +32,7 @@ pub struct Workflows {
 
 const NAME: &str = r"^[a-z0-9][a-z0-9-]*$";
 const ARG: &str = r"^[A-Za-z_][A-Za-z0-9_-]*$";
-const FRONT: &str = r"(?s)\A---\n(.*?)\n---(?:\n|\z)(.*)\z";
+pub(crate) const FRONT: &str = r"(?s)\A---\n(.*?)\n---(?:\n|\z)(.*)\z";
 const PLACEHOLDER: &str = r"\{\{[\t\n\x0B\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]*([A-Za-z_][A-Za-z0-9_-]*)[\t\n\x0B\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]*\}\}";
 
 fn fixed(pattern: &str) -> Result<Regex, DomainError> {

@@ -1,0 +1,177 @@
+[
+  {
+    "name": "hive_delete",
+    "description": "Delete a file from the shared context as one git commit by you. Returns {path, version: null, commit}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "hive_history",
+    "description": "Commits that touched a path in the shared context (or the whole repo if path is omitted), newest first: [{commit, author:{name,email}, date, message}].",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "hive_list",
+    "description": "List one folder of the shared context (default: root). Returns [{name, type}].",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "dir": {
+          "type": "string"
+        }
+      },
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "hive_new_ticket",
+    "description": "Create the next ticket (KEY-###) in the shared context as one commit by you. Numbers are assigned under the write lock, never reused. Returns {key, path, version, commit}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "hive_read",
+    "description": "Read a file from the shared context. Returns {content, version}; pass version as base when writing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "hive_revert",
+    "description": "Undo a commit by adding a revert commit authored by you. Fails without changing anything if later changes conflict. Returns {reverted, commit} (commit null if there was nothing to undo).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "commit": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "hive_search",
+    "description": "Case-insensitive plain-text search over the shared context markdown. Returns up to 50 [{path, line, text}].",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "hive_whoami",
+    "description": "Who Hive thinks you are, and whether the context repo is shared (has an origin).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "hive_workflow",
+    "description": "Render a shared workflow step (same text as the MCP prompt of that name). For clients without prompt support.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  },
+  {
+    "name": "hive_write",
+    "description": "Create or overwrite a file in the shared context as one git commit by you. Creating: omit base (fails if the file exists). Overwriting: pass base = the version from hive_read (fails if the file changed since). Returns {path, version, commit}.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    }
+  }
+]
