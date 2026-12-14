@@ -238,6 +238,16 @@ impl ContextRepo {
         Ok(origin.status.success())
     }
 
+    /// true without origin; else `ls-remote --heads origin` succeeded.
+    pub fn origin_reachable(&self) -> Result<bool, StorageError> {
+        Ok(!self.shared()?
+            || self
+                .git
+                .call(&["ls-remote", "--heads", "origin"])?
+                .status
+                .success())
+    }
+
     pub fn add(&self, rel: &Path) -> Result<(), StorageError> {
         self.on_path(&["add"], rel)
     }

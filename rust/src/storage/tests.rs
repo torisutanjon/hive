@@ -410,6 +410,16 @@ impl Shared {
     }
 }
 
+#[test]
+fn origin_reachable() {
+    let (_tools, _dir, _log, alone) = gated_repo();
+    assert!(alone.origin_reachable().unwrap());
+    let s = shared();
+    assert!(s.repo.origin_reachable().unwrap());
+    git(&s.local, &["remote", "set-url", "origin", "../missing.git"]);
+    assert!(!s.repo.origin_reachable().unwrap());
+}
+
 // GIT-SYNC-001
 #[test]
 fn write_pulls_then_commits_as_the_author_and_pushes() {
