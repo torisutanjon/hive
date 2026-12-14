@@ -719,4 +719,35 @@ mod tests {
         let reply = post("evil.example", "", initialize);
         assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
     }
+
+    /// rmcp's default `max_request_body_bytes`.
+    #[test]
+    fn body_over_4_mib_gets_a_plain_text_413() {
+        let (_dir, _app, handler, developers, listener) = server();
+        let address = listener.local_addr().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let listener = TcpListener::from_std(listener).unwrap();
+        let developers = Arc::new(developers);
+        runtime.spawn(listen(listener, handler, developers, HEADER_TIMEOUT));
+
+        let body = vec![b'a'; 4 * 1024 * 1024 + 1];
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\n\
+             Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(&body).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(!headers.contains("application/json"), "{reply}");
+        assert!(serde_json::from_str::<Value>(body).is_err(), "{reply}");
+    }
 }

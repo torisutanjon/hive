@@ -6,6 +6,7 @@ interface Step {
   uses?: string;
   run?: string;
   with?: Record<string, unknown>;
+  env?: Record<string, string>;
 }
 interface Workflow {
   on: { push: { branches: string[] }; pull_request: { branches: string[] } };
@@ -33,8 +34,8 @@ describe("ci workflow", () => {
     expect(wf.permissions).toEqual({ contents: "read" });
   });
 
-  test("has exactly the yarn and rust jobs", () => {
-    expect(Object.keys(wf.jobs)).toEqual(["yarn", "rust"]);
+  test("has exactly the yarn, rust and contracts-rust jobs", () => {
+    expect(Object.keys(wf.jobs)).toEqual(["yarn", "rust", "contracts-rust"]);
   });
 
   test("GitHub actions pin a major, third-party actions a full SHA", () => {
@@ -85,5 +86,22 @@ describe("ci workflow", () => {
       "cargo deny check",
       "cargo audit",
     ]);
+  });
+
+  test("contracts-rust job runs both suites against the release binary", () => {
+    const job = wf.jobs["contracts-rust"];
+    const checkout = job?.steps.find((x) =>
+      x.uses?.startsWith("actions/checkout@v"),
+    );
+    expect(checkout?.with?.["persist-credentials"]).toBe(false);
+    expect(job?.steps.filter((x) => x.run).map((x) => x.run)).toEqual([
+      "rustup toolchain install 1.89 --profile minimal",
+      "yarn install --frozen-lockfile",
+      "cargo build --release --locked",
+      "yarn vitest run test/contracts.test.ts test/coexist.test.ts",
+    ]);
+    expect(job?.steps.at(-1)?.env?.HIVE_RUST_BIN).toMatch(
+      /rust\/target\/release\/hive$/,
+    );
   });
 });

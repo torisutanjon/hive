@@ -14,7 +14,7 @@ Source for versions, dates, licenses and MSRV (`rust-version`): `https://crates.
 | clap | 4.6.10 (2026-11-24) | MIT OR Apache-2.0 | 1.85 | `derive` feature for the CLI. | none noted |
 | serde | 1.0.230 (2026-12-08) | MIT OR Apache-2.0 | 1.71 | `derive` feature. | none noted |
 | serde_json | 1.0.157 (2026-12-07) | MIT OR Apache-2.0 | 1.71 | Pin 1.0.157 or later. | RUSTSEC-2026-0649, -0650 (fixed 1.0.157); -0659 (fixed 1.0.156) |
-| tokio | 1.54.1 (2026-10-21) | MIT | 1.85 | `rt-multi-thread`, `macros`, `net`, `process` as needed. Avoid 1.54.0 (yanked). | RUSTSEC-2026-0384 (1.54.0 yanked; fixed 1.54.1); RUSTSEC-2026-0386 (fixed 1.53.3 or later) |
+| tokio | 1.54.2 (`rust/Cargo.lock`; requirement 1.54.1) | MIT | 1.85 | `rt-multi-thread`, `macros`, `net`, `time`. Avoid 1.54.0 (yanked). | RUSTSEC-2026-0384 (1.54.0 yanked; fixed 1.54.1); RUSTSEC-2026-0386 (fixed 1.53.3 or later) |
 | rusqlite | 0.44.0 (2026-12-10) | MIT | 1.89.0 | `bundled` compiles SQLite through `cc` and needs a C compiler; without it, system `libsqlite3` is linked. `libsqlite3-sys` 0.41 clears RUSTSEC-2026-0459 (CVE-2026-119375). | RUSTSEC-2026-0459 (clear at 0.44.0) |
 | tracing | 0.1.44 (2025-12-18) | MIT | 1.65 | Use with `tracing-subscriber` 0.3.20 or later. | RUSTSEC-2025-0055 (`tracing-subscriber` below 0.3.20) |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | 1.77 | | none noted |

@@ -28,3 +28,7 @@ Agents, scripts and `AGENTS.md` blocks call the v1 tool names (`hive_whoami`, `h
 
 - The compatibility layer must be tested per row; fixtures give that for 94 of 107 rows, the other 13 carry a stated reason.
 - v1 users migrate on their schedule; v1 support ends per ADR 0007.
+
+## Note, 2026-12-14 (HIVE-041)
+
+GIT-DIVERGED-001 stays the v1 record. 2.0 refuses an uncommitted tree before pulling (`expect_v2`). GIT-DIVERGED-002 covers a committed local change. Approved 2026-12-11.
