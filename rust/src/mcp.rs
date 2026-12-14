@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use hyper::http::request::Parts;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, Implementation, JsonObject, ListPromptsResult,
+    ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage,
+    ProtocolVersion, Role, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -20,6 +21,7 @@ use crate::domain::{
     WriteRequest,
 };
 use crate::storage::ContextRepo;
+use crate::workflow::{self, Workflow};
 
 #[derive(Clone)]
 pub struct Developer {
@@ -27,11 +29,11 @@ pub struct Developer {
     pub email: String,
 }
 
-#[allow(dead_code)] // HIVE-041 handler
 pub struct State {
     pub repo: ContextRepo,
     pub project: Project,
     pub ticket_key: String,
+    #[allow(dead_code)] // HIVE-041 Goal 6
     pub last_pull: Mutex<Option<Instant>>,
 }
 
@@ -89,6 +91,76 @@ impl ServerHandler for Handler {
             Err(_) => failed(DomainError::Internal.to_string()),
         })
     }
+
+    async fn list_prompts(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        let state = self.state.clone();
+        let loaded = tokio::task::spawn_blocking(move || domain::load_workflows(&state.repo)).await;
+        match loaded {
+            Ok(Ok(all)) => Ok(ListPromptsResult::with_all_items(
+                all.valid.iter().map(prompt).collect(),
+            )),
+            _ => Err(ErrorData::internal_error("internal error", None)),
+        }
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let mut args = BTreeMap::new();
+        for (key, value) in request.arguments.unwrap_or_default() {
+            let Value::String(text) = value else {
+                return Err(ErrorData::invalid_params("invalid arguments", None));
+            };
+            args.insert(key, text);
+        }
+        let state = self.state.clone();
+        let name = request.name;
+        let lookup = name.clone();
+        let done = tokio::task::spawn_blocking(move || -> Result<Option<String>, DomainError> {
+            let loaded = domain::load_workflows(&state.repo)?;
+            match loaded.valid.iter().find(|wf| wf.name == lookup) {
+                None => Ok(None),
+                Some(wf) => workflow::render(wf, &args).map(Some),
+            }
+        })
+        .await;
+        match done {
+            Ok(Ok(Some(text))) => {
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).into())
+            }
+            Ok(Ok(None)) => Err(ErrorData::invalid_params(
+                format!("Prompt {name} not found"),
+                None,
+            )),
+            Ok(Err(DomainError::Context(message))) => Err(ErrorData::invalid_params(message, None)),
+            _ => Err(ErrorData::internal_error("internal error", None)),
+        }
+    }
+}
+
+/// v1 `registerPrompt`: an argument without a description is described by its name.
+fn prompt(wf: &Workflow) -> Prompt {
+    let arguments = wf
+        .arguments
+        .iter()
+        .map(|arg| {
+            let mut out = PromptArgument::new(arg.name.clone());
+            out.description = Some(arg.description.clone().unwrap_or_else(|| arg.name.clone()));
+            out.required = Some(arg.required);
+            out
+        })
+        .collect();
+    Prompt::new(
+        wf.name.clone(),
+        Some(wf.description.clone()),
+        Some(arguments),
+    )
 }
 
 fn failed(text: String) -> CallToolResponse {
@@ -332,6 +404,34 @@ mod tests {
             record(&object(json!({"args": {"a": "b"}})), "args"),
             Ok(Some(BTreeMap::from([("a".into(), "b".into())])))
         );
+    }
+
+    #[test]
+    fn prompt_defaults_arg_description_to_name() {
+        use crate::workflow::{Workflow, WorkflowArg};
+        let start = Workflow {
+            name: "start-ticket".into(),
+            description: "Start work on a ticket".into(),
+            arguments: vec![WorkflowArg {
+                name: "key".into(),
+                description: None,
+                required: true,
+                pattern: None,
+            }],
+            body: String::new(),
+        };
+        let got = prompt(&start);
+        let args = got.arguments.unwrap();
+        assert_eq!(args[0].name, "key");
+        assert_eq!(args[0].description.as_deref(), Some("key"));
+        assert_eq!(args[0].required, Some(true));
+        let hello = Workflow {
+            name: "hello".into(),
+            description: "Say hello".into(),
+            arguments: vec![],
+            body: String::new(),
+        };
+        assert_eq!(prompt(&hello).arguments, Some(vec![]));
     }
 
     #[test]

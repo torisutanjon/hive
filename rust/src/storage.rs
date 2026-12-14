@@ -213,7 +213,6 @@ impl ContextRepo {
     }
 
     /// Lexical guard only (the path may be gone). '/'-joined, "" for the root.
-    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn check_path(&self, rel: &Path) -> Result<String, StorageError> {
         let abs = lexical(&self.root, rel)?;
         let rel = abs
@@ -223,7 +222,6 @@ impl ContextRepo {
     }
 
     /// The last `limit` commits touching `rel` ("" = any): fields end `\x1f`, records `\x1e`.
-    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn log(&self, limit: u32, rel: &str) -> Result<String, StorageError> {
         let count = format!("-n{limit}");
         let mut args = vec!["log", &count, "--format=%H%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e"];
@@ -331,7 +329,6 @@ impl ContextRepo {
     }
 
     /// The full id of the commit `hex` names, if it names one.
-    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn commit_id(&self, hex: &str) -> Result<Option<String>, StorageError> {
         if !(7..=40).contains(&hex.len())
             || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -351,14 +348,12 @@ impl ContextRepo {
     }
 
     /// `sha` must come from `commit_id`.
-    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn subject(&self, sha: &str) -> Result<String, StorageError> {
         self.git.output(&["log", "-1", "--format=%s", sha])
     }
 
     /// `revert --no-commit`; on failure runs `undo_revert` and returns false.
     /// `sha` must come from `commit_id`.
-    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn revert_staged(&self, sha: &str) -> Result<bool, StorageError> {
         let revert = self.git.call(&["revert", "--no-commit", sha])?;
         if revert.status.success() {
@@ -369,21 +364,18 @@ impl ContextRepo {
     }
 
     /// Back to the clean tree; `Restore` if it is not clean afterwards.
-    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn undo_revert(&self) -> Result<(), StorageError> {
         // Fails when git recorded nothing to abort; the status check decides.
         let _ = self.git.call(&["revert", "--abort"]);
         self.check_clean().map_err(|_| StorageError::Restore)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn quit_revert(&self) {
         let _ = self.git.call(&["revert", "--quit"]);
     }
 
     /// Names in `tickets/` now (missing = none, non-UTF-8 skipped) and of every file
     /// ever added there.
-    #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn ticket_names(&self) -> Result<Vec<String>, StorageError> {
         let mut names = Vec::new();
         match fs::read_dir(self.root.join("tickets")) {
