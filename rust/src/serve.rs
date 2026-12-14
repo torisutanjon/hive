@@ -94,7 +94,15 @@ pub fn run() -> ExitCode {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return fail("internal error");
     };
-    runtime.block_on(listen(config.port, handler, Arc::new(config.developers)))
+    runtime.block_on(async {
+        let port = config.port;
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
+            return fail(&format!("cannot listen on 127.0.0.1:{port}"));
+        };
+        println!("hive listening on http://127.0.0.1:{port}");
+        let developers = Arc::new(config.developers);
+        listen(listener, handler, developers, HEADER_TIMEOUT).await
+    })
 }
 
 static BEARER: &str = r"(?i)^Bearer\s+(\S+)$";
@@ -120,11 +128,12 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
 type Mcp = StreamableHttpService<Handler, LocalSessionManager>;
 type Reply = Response<BoxBody<Bytes, Infallible>>;
 
-async fn listen(port: u16, handler: Handler, developers: Arc<Developers>) -> ExitCode {
-    let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
-        return fail(&format!("cannot listen on 127.0.0.1:{port}"));
-    };
-    println!("hive listening on http://127.0.0.1:{port}");
+async fn listen(
+    listener: TcpListener,
+    handler: Handler,
+    developers: Arc<Developers>,
+    header_timeout: Duration,
+) -> ExitCode {
     let state = handler.state.clone();
     let mcp = StreamableHttpService::new(
         move || Ok(handler.clone()),
@@ -145,7 +154,7 @@ async fn listen(port: u16, handler: Handler, developers: Arc<Developers>) -> Exi
             // A broken connection is the client's problem.
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_TIMEOUT)
+                .header_read_timeout(header_timeout)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
@@ -575,13 +584,14 @@ mod tests {
         assert!(at(30));
     }
 
-    /// What `listen` needs over an empty context, plus a free port.
+    /// What `listen` needs over an empty context. The listener stays bound: a port probed and
+    /// released can still be held by a child another test is spawning.
     fn server() -> (
         tempfile::TempDir,
         tempfile::TempDir,
         Handler,
         Developers,
-        u16,
+        std::net::TcpListener,
     ) {
         let dir = context(GOOD);
         let app = tempfile::tempdir().unwrap();
@@ -614,64 +624,51 @@ mod tests {
                 email: "ada@example.com".into(),
             },
         )]);
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        (dir, app, handler, developers, port)
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        (dir, app, handler, developers, listener)
     }
 
-    /// Node's default `headersTimeout` is 60 s. The clock is paused, so this does not wait.
+    /// Production passes Node's 60 s; a short one shows it is applied. No paused clock: it
+    /// jumps past this test's guard before the close has crossed the real socket.
     #[test]
     fn unfinished_headers_are_dropped_after_nodes_timeout() {
-        let (_dir, _app, handler, developers, port) = server();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
+        assert_eq!(HEADER_TIMEOUT, Duration::from_secs(60));
+        let (_dir, _app, handler, developers, listener) = server();
+        let address = listener.local_addr().unwrap();
+        let timeout = Duration::from_millis(200);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let listener = TcpListener::from_std(listener).unwrap();
+        runtime.spawn(listen(listener, handler, Arc::new(developers), timeout));
+
+        let start = Instant::now();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        // Under hyper's own 30 s default, so an ignored `header_timeout` fails here.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        runtime.block_on(async {
-            tokio::spawn(listen(port, handler, Arc::new(developers)));
-            let mut stream = loop {
-                match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                    Ok(stream) => break stream,
-                    Err(_) => tokio::task::yield_now().await,
-                }
-            };
-            stream.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
-            stream.set_nonblocking(true).unwrap();
-            let stream = tokio::net::TcpStream::from_std(stream).unwrap();
-            let start = tokio::time::Instant::now();
-            // Let the server accept and arm its timer first: a paused clock otherwise jumps
-            // straight to the timeout below.
-            for _ in 0..100 {
-                tokio::task::yield_now().await;
-            }
-            let closed = async {
-                loop {
-                    stream.readable().await.unwrap();
-                    match stream.try_read(&mut [0; 512]) {
-                        Ok(0) => break,
-                        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break,
-                        _ => {}
-                    }
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(120), closed)
-                .await
-                .expect("the connection was never closed");
-            let waited = start.elapsed().as_secs();
-            assert!((59..=61).contains(&waited), "{waited}");
-        });
+        stream.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
+        if let Err(error) = stream.read_to_end(&mut Vec::new()) {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset,
+                "the connection was never closed"
+            );
+        }
+        assert!(start.elapsed() >= timeout, "{:?}", start.elapsed());
     }
 
     /// Over a real socket: the protocol cap and rmcp's `Host` allow list.
     #[test]
     fn protocol_is_capped() {
-        let (_dir, _app, handler, developers, port) = server();
+        let (_dir, _app, handler, developers, listener) = server();
+        let port = listener.local_addr().unwrap().port();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.spawn(listen(port, handler, Arc::new(developers)));
+        let _guard = runtime.enter();
+        let listener = TcpListener::from_std(listener).unwrap();
+        let developers = Arc::new(developers);
+        runtime.spawn(listen(listener, handler, developers, HEADER_TIMEOUT));
 
         let post = |host: &str, headers: &str, body: &str| {
             let mut stream = (0..200)
