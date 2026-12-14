@@ -420,6 +420,23 @@ fn origin_reachable() {
     assert!(!s.repo.origin_reachable().unwrap());
 }
 
+#[test]
+fn commit_id_refuses_non_hex_without_git() {
+    let tools = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let log = tools.path().join("log");
+    let repo = ContextRepo::new(Git {
+        program: instrumented_git(tools.path(), &log, "").into(),
+        root: repo.path().to_path_buf(),
+    })
+    .unwrap();
+    let long = "a".repeat(41);
+    for hex in ["--all", "HEAD", "abc123", "ABCDEF1", &long] {
+        assert_eq!(repo.commit_id(hex).unwrap(), None, "{hex}");
+    }
+    assert!(!log.exists());
+}
+
 // GIT-SYNC-001
 #[test]
 fn write_pulls_then_commits_as_the_author_and_pushes() {

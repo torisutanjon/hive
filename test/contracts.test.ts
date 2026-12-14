@@ -270,6 +270,8 @@ class World {
 
   async run(): Promise<Outcome> {
     let last: Outcome = {};
+    // Rust serve checks the context at startup, so it must be up before a step edits the tree.
+    if (RUST_BIN && this.c.steps.some((s) => s.kind === 'http' || s.kind.startsWith('mcp_'))) await this.serverUrl();
     for (const s of this.c.steps) {
       if (s.kind === 'exec') last = this.exec(s);
       else if (s.kind === 'http') last = await this.http(s);

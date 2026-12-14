@@ -333,6 +333,11 @@ impl ContextRepo {
     /// The full id of the commit `hex` names, if it names one.
     #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn commit_id(&self, hex: &str) -> Result<Option<String>, StorageError> {
+        if !(7..=40).contains(&hex.len())
+            || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Ok(None);
+        }
         let spec = format!("{hex}^{{commit}}");
         let output = self
             .git
@@ -345,12 +350,14 @@ impl ContextRepo {
         Ok((!sha.is_empty()).then(|| sha.into()))
     }
 
+    /// `sha` must come from `commit_id`.
     #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn subject(&self, sha: &str) -> Result<String, StorageError> {
         self.git.output(&["log", "-1", "--format=%s", sha])
     }
 
     /// `revert --no-commit`; on failure runs `undo_revert` and returns false.
+    /// `sha` must come from `commit_id`.
     #[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
     pub fn revert_staged(&self, sha: &str) -> Result<bool, StorageError> {
         let revert = self.git.call(&["revert", "--no-commit", sha])?;
