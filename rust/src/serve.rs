@@ -6,7 +6,8 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Bytes, Incoming};
@@ -14,7 +15,7 @@ use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use regex::Regex;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -30,6 +31,11 @@ use crate::domain::{DomainError, Project};
 use crate::mcp::{self, Developer, Handler, State};
 use crate::storage::{ContextRepo, Git};
 use crate::workflow;
+
+const PULL_TTL: Duration = Duration::from_secs(30);
+
+/// Node's default `headersTimeout`, which v1 runs with.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
 const KEY_FORMAT: &str = "uppercase letters/digits starting with a letter, e.g. HIVE";
 
@@ -138,6 +144,8 @@ async fn listen(port: u16, handler: Handler, developers: Arc<Developers>) -> Exi
                 service_fn(move |req| front(req, mcp.clone(), developers.clone(), state.clone()));
             // A broken connection is the client's problem.
             let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
@@ -149,7 +157,7 @@ async fn front(
     mut req: Request<Incoming>,
     mcp: Mcp,
     developers: Arc<Developers>,
-    _state: Arc<State>,
+    state: Arc<State>,
 ) -> Result<Reply, Infallible> {
     if req.headers().contains_key(header::ORIGIN) {
         return Ok(reply(
@@ -180,8 +188,30 @@ async fn front(
             r#"{"error":"method not allowed"}"#,
         ));
     }
+    // A failed refresh serves what is on disk.
+    let _ = tokio::task::spawn_blocking(move || refresh(&state)).await;
     req.extensions_mut().insert(developer);
     Ok(mcp.handle(req).await)
+}
+
+fn due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= PULL_TTL)
+}
+
+/// Pulls at most once per TTL. Concurrent requests wait for the pull in progress.
+fn refresh(state: &State) {
+    let mut last = state
+        .last_pull
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    if !due(*last, now) {
+        return;
+    }
+    *last = Some(now); // also on failure, as v1
+    if let Err(error) = state.repo.refresh() {
+        eprintln!("hive: pull failed: {error}");
+    }
 }
 
 fn reply(
@@ -535,9 +565,24 @@ mod tests {
         }
     }
 
-    /// Over a real socket: the protocol cap and rmcp's `Host` allow list.
     #[test]
-    fn protocol_is_capped() {
+    fn pull_is_due_after_ttl() {
+        let last = Instant::now();
+        let at = |secs| due(Some(last), last + Duration::from_secs(secs));
+        assert!(due(None, last));
+        assert!(!at(0));
+        assert!(!at(29));
+        assert!(at(30));
+    }
+
+    /// What `listen` needs over an empty context, plus a free port.
+    fn server() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Handler,
+        Developers,
+        u16,
+    ) {
         let dir = context(GOOD);
         let app = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
@@ -574,6 +619,57 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
+        (dir, app, handler, developers, port)
+    }
+
+    /// Node's default `headersTimeout` is 60 s. The clock is paused, so this does not wait.
+    #[test]
+    fn unfinished_headers_are_dropped_after_nodes_timeout() {
+        let (_dir, _app, handler, developers, port) = server();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::spawn(listen(port, handler, Arc::new(developers)));
+            let mut stream = loop {
+                match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            };
+            stream.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+            let start = tokio::time::Instant::now();
+            // Let the server accept and arm its timer first: a paused clock otherwise jumps
+            // straight to the timeout below.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            let closed = async {
+                loop {
+                    stream.readable().await.unwrap();
+                    match stream.try_read(&mut [0; 512]) {
+                        Ok(0) => break,
+                        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break,
+                        _ => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(120), closed)
+                .await
+                .expect("the connection was never closed");
+            let waited = start.elapsed().as_secs();
+            assert!((59..=61).contains(&waited), "{waited}");
+        });
+    }
+
+    /// Over a real socket: the protocol cap and rmcp's `Host` allow list.
+    #[test]
+    fn protocol_is_capped() {
+        let (_dir, _app, handler, developers, port) = server();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.spawn(listen(port, handler, Arc::new(developers)));
 

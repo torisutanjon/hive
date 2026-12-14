@@ -33,7 +33,6 @@ pub struct State {
     pub repo: ContextRepo,
     pub project: Project,
     pub ticket_key: String,
-    #[allow(dead_code)] // HIVE-041 Goal 6
     pub last_pull: Mutex<Option<Instant>>,
 }
 

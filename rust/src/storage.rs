@@ -406,6 +406,16 @@ impl ContextRepo {
         Ok(names)
     }
 
+    /// Pulls origin into a clean tree under the lock; no origin = no-op. Never commits.
+    pub fn refresh(&self) -> Result<(), StorageError> {
+        let _lock = self.lock()?;
+        if !self.shared()? {
+            return Ok(());
+        }
+        self.check_clean()?;
+        self.pull(&self.branch_ref()?)
+    }
+
     /// Runs `op` on a clean, locked, up to date repo and pushes what it committed.
     /// `op` also returns the commit it made, if any.
     pub fn sync<T, E: From<StorageError>>(
@@ -417,13 +427,8 @@ impl ContextRepo {
         if !self.shared()? {
             return op().map(|(result, _)| result);
         }
-        let head = self.git.call(&["symbolic-ref", "-q", "HEAD"])?;
-        if !head.status.success() {
-            return Err(StorageError::Detached.into());
-        }
-        // Full ref names: a branch may be called `+x`, which is a forced refspec when bare.
-        let head = String::from_utf8(head.stdout).map_err(|_| StorageError::Git)?;
-        let head = head.trim_end_matches('\n');
+        let head = self.branch_ref()?;
+        let head = head.as_str();
         let branch = head.strip_prefix("refs/heads/").ok_or(StorageError::Git)?;
         let refspec = format!("HEAD:{head}");
         let range = format!("refs/remotes/origin/{branch}..HEAD");
@@ -460,6 +465,17 @@ impl ContextRepo {
             self.pull(head)?;
         }
         Err(StorageError::Busy.into())
+    }
+
+    /// The full ref HEAD is on.
+    fn branch_ref(&self) -> Result<String, StorageError> {
+        let head = self.git.call(&["symbolic-ref", "-q", "HEAD"])?;
+        if !head.status.success() {
+            return Err(StorageError::Detached);
+        }
+        // Full ref names: a branch may be called `+x`, which is a forced refspec when bare.
+        let head = String::from_utf8(head.stdout).map_err(|_| StorageError::Git)?;
+        Ok(head.trim_end_matches('\n').into())
     }
 
     /// Resets only our own commit: HEAD is still `made`, and it sits directly on `tip`.

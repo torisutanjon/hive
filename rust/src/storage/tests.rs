@@ -673,6 +673,54 @@ fn repo_without_origin_commits_locally_even_when_unborn() {
     );
 }
 
+#[test]
+fn refresh_pulls_the_new_origin_commit_into_a_clean_tree() {
+    let s = shared();
+    s.remote_edit("notes/b.md", "B\n");
+    s.repo.refresh().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(s.local.join("notes/b.md")).unwrap(),
+        "B\n"
+    );
+    assert_eq!(
+        git(&s.local, &["rev-parse", "HEAD"]),
+        git(&s.origin, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn refresh_leaves_a_dirty_tree_untouched() {
+    let s = shared();
+    s.remote_edit("notes/b.md", "B\n");
+    std::fs::write(s.local.join("notes/a.md"), "by hand\n").unwrap();
+    let before = s.state();
+    let error = s.repo.refresh().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "context repo has uncommitted changes; commit or remove them first"
+    );
+    assert_eq!(s.state(), before);
+}
+
+#[test]
+fn refresh_without_origin_runs_no_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let log = tools.path().join("log");
+    git(dir.path(), &["init", "-q"]);
+    let repo = ContextRepo::new(Git {
+        program: instrumented_git(tools.path(), &log, "").into(),
+        root: dir.path().to_path_buf(),
+    })
+    .unwrap();
+    repo.refresh().unwrap();
+    assert!(
+        !calls(&log)
+            .iter()
+            .any(|(_, argv)| argv.iter().any(|a| a == b"pull"))
+    );
+}
+
 /// The shared repo, behind a git that runs `on_push` (given the tmp dir) before every push.
 fn on_push(on_push: impl FnOnce(&Path) -> String) -> (Shared, PathBuf) {
     let mut s = shared();
