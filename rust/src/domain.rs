@@ -27,8 +27,6 @@ pub struct ReadRequest {
 #[derive(Debug, Serialize)]
 pub struct ReadResult {
     pub content: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    // `read` prints content only; MCP (HIVE-039) returns it
     pub version: String,
 }
 
@@ -46,27 +44,23 @@ pub struct DeleteRequest {
     pub author: Author,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub struct RevertRequest {
     pub commit: String,
     pub author: Author,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 #[derive(Debug, Serialize)]
 pub struct RevertResult {
     pub reverted: String,
     pub commit: Option<String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub struct TicketRequest {
     pub key: String,
     pub title: String,
     pub author: Author,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 #[derive(Debug, Serialize)]
 pub struct TicketResult {
     pub key: String,
@@ -149,13 +143,11 @@ pub(crate) fn context(message: &str) -> DomainError {
 }
 
 /// JS `String#trim`.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub(crate) fn js_trim(s: &str) -> &str {
     s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
 /// JS string order: by UTF-16 code unit.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub(crate) fn js_order(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
@@ -224,7 +216,6 @@ pub fn read(repo: &ContextRepo, req: ReadRequest) -> Result<ReadResult, DomainEr
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 #[derive(Debug, Serialize)]
 pub struct Entry {
     pub name: String,
@@ -232,7 +223,6 @@ pub struct Entry {
     pub kind: EntryKind,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
@@ -241,7 +231,6 @@ pub enum EntryKind {
 }
 
 /// One folder, without `.git` and anything that is neither a file nor a folder.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub fn list(repo: &ContextRepo, dir: &str) -> Result<Vec<Entry>, DomainError> {
     let abs = repo.resolve_safe(Path::new(dir))?;
     let items = fs::read_dir(abs).map_err(|e| match e.kind() {
@@ -270,15 +259,12 @@ pub fn list(repo: &ContextRepo, dir: &str) -> Result<Vec<Entry>, DomainError> {
 }
 
 /// Whether the context repo has an origin.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub fn shared(repo: &ContextRepo) -> Result<bool, DomainError> {
     Ok(repo.shared()?)
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub const SEARCH_LIMIT: usize = 50;
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 #[derive(Debug, Serialize)]
 pub struct Match {
     pub path: String,
@@ -287,7 +273,6 @@ pub struct Match {
 }
 
 /// Case-insensitive plain-text search over the markdown files.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub fn search(repo: &ContextRepo, query: &str) -> Result<Vec<Match>, DomainError> {
     if js_trim(query).is_empty() {
         return Err(context("query must not be empty"));
@@ -329,7 +314,6 @@ pub fn search(repo: &ContextRepo, query: &str) -> Result<Vec<Match>, DomainError
 
 /// '/'-joined relative paths of every entry whose name ends ".md". Descends only into real
 /// folders, never `.git` (any case); skips non-UTF-8 names.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 fn md_paths(root: &Path) -> Result<Vec<String>, DomainError> {
     let mut paths = Vec::new();
     let mut dirs = vec![String::new()];
@@ -362,7 +346,6 @@ fn md_paths(root: &Path) -> Result<Vec<String>, DomainError> {
     Ok(paths)
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 #[derive(Debug, Serialize)]
 pub struct HistoryEntry {
     pub commit: String,
@@ -372,7 +355,6 @@ pub struct HistoryEntry {
 }
 
 /// Newest first; of the whole repo if there is no `path`, which may be a deleted one.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub fn history(
     repo: &ContextRepo,
     path: Option<&str>,
@@ -493,7 +475,6 @@ pub fn delete(
 }
 
 /// Adds a commit that undoes `req.commit`; `commit` is `None` if there was nothing to undo.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub fn revert(
     repo: &ContextRepo,
     project: &Project,
@@ -541,7 +522,6 @@ pub fn revert(
 }
 
 /// Creates `tickets/KEY-NNN.md`, numbered above every ticket there has ever been.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub fn new_ticket(
     repo: &ContextRepo,
     project: &Project,
@@ -603,7 +583,6 @@ fn ticket_number(name: &str, key: &str) -> Option<u64> {
 }
 
 /// Every `workflow/*.md`, parsed or with the reason it is invalid.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub fn load_workflows(repo: &ContextRepo) -> Result<Workflows, DomainError> {
     let mut loaded = Workflows::default();
     let entries = match list(repo, "workflow") {
@@ -628,7 +607,6 @@ pub fn load_workflows(repo: &ContextRepo) -> Result<Workflows, DomainError> {
 }
 
 /// The named workflow rendered with `args`.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub fn workflow(
     repo: &ContextRepo,
     name: &str,

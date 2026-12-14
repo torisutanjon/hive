@@ -1,0 +1,44 @@
+{
+  "id": "MCP-PROMPT-002",
+  "area": "mcp",
+  "contract": "each valid workflow is listed as a prompt with its description and arguments",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "workflow/hello.md": "---\ndescription: Say hello\n---\nHello from Hive.\n",
+      "workflow/start-ticket.md": "---\ndescription: Start work on a ticket\narguments:\n  - name: key\n    description: Ticket key\n    required: true\n---\nRead tickets/{{key}}.md first.\n"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_list_prompts"
+    }
+  ],
+  "expect": {
+    "result": [
+      {
+        "name": "hello",
+        "description": "Say hello",
+        "arguments": []
+      },
+      {
+        "name": "start-ticket",
+        "description": "Start work on a ticket",
+        "arguments": [
+          {
+            "name": "key",
+            "description": "Ticket key",
+            "required": true
+          }
+        ]
+      }
+    ]
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}

@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
@@ -7,6 +8,7 @@ use clap::{Parser, Subcommand};
 use crate::domain::{
     self, Author, DeleteRequest, DomainError, Project, ReadRequest, WriteRequest, WriteResult,
 };
+use crate::serve;
 use crate::storage::{ContextRepo, Git};
 
 #[derive(Parser)]
@@ -38,13 +40,20 @@ enum Command {
         #[arg(long)]
         message: String,
     },
+    /// Serve the context repo over MCP
+    #[command(hide = true)]
+    Serve,
 }
 
 pub fn run() -> ExitCode {
     let Some(command) = Cli::parse().command else {
         return ExitCode::SUCCESS;
     };
-    match execute(command) {
+    let result = match command {
+        Command::Serve => return serve::run(),
+        command => execute(command),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -93,6 +102,7 @@ fn execute(command: Command) -> Result<(), String> {
             };
             report(domain::delete(&repo, &project, None, request).map_err(text)?)
         }
+        Command::Serve => return Ok(()), // `run` handles it
     };
     let mut stdout = std::io::stdout();
     stdout
@@ -115,23 +125,26 @@ fn report(result: WriteResult) -> String {
     output
 }
 
-/// `HIVE_CONTEXT_DIR`, checked as v1 does (src/config.ts).
-fn context_repo() -> Result<ContextRepo, String> {
-    let dir = std::env::var_os("HIVE_CONTEXT_DIR")
+/// `HIVE_CONTEXT_DIR` checks, as v1 does (src/config.ts). Returns the canonical path.
+pub(crate) fn context_dir(raw: Option<OsString>) -> Result<PathBuf, &'static str> {
+    let dir = raw
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .ok_or("HIVE_CONTEXT_DIR: required")?;
     if !dir.is_dir() {
-        return Err("HIVE_CONTEXT_DIR: not an existing directory".into());
+        return Err("HIVE_CONTEXT_DIR: not an existing directory");
     }
     if !dir.join(".git").exists() {
-        return Err("HIVE_CONTEXT_DIR: not a git repository (no .git)".into());
+        return Err("HIVE_CONTEXT_DIR: not a git repository (no .git)");
     }
+    dir.canonicalize()
+        .map_err(|_| "HIVE_CONTEXT_DIR: cannot access directory")
+}
+
+fn context_repo() -> Result<ContextRepo, String> {
     let git = Git {
         program: "git".into(),
-        root: dir
-            .canonicalize()
-            .map_err(|_| "HIVE_CONTEXT_DIR: cannot access directory")?,
+        root: context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))?,
     };
     ContextRepo::new(git).map_err(|e| text(e.into()))
 }

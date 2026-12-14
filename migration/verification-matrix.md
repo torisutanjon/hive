@@ -14,7 +14,7 @@ Source for versions, dates, licenses and MSRV (`rust-version`): `https://crates.
 | clap | 4.6.10 (2026-11-24) | MIT OR Apache-2.0 | 1.85 | `derive` feature for the CLI. | none noted |
 | serde | 1.0.230 (2026-12-08) | MIT OR Apache-2.0 | 1.71 | `derive` feature. | none noted |
 | serde_json | 1.0.157 (2026-12-07) | MIT OR Apache-2.0 | 1.71 | Pin 1.0.157 or later. | RUSTSEC-2026-0649, -0650 (fixed 1.0.157); -0659 (fixed 1.0.156) |
-| tokio | 1.54.1 (2026-10-21) | MIT | 1.85 | `rt-multi-thread`, `macros`, `net`, `process` as needed. Avoid 1.54.0 (yanked). | RUSTSEC-2026-0384 (1.54.0 yanked; fixed 1.54.1); RUSTSEC-2026-0386 (fixed 1.53.3 or later) |
+| tokio | 1.54.2 (`rust/Cargo.lock`; requirement 1.54.1) | MIT | 1.85 | `rt-multi-thread`, `macros`, `net`, `time`. Avoid 1.54.0 (yanked). | RUSTSEC-2026-0384 (1.54.0 yanked; fixed 1.54.1); RUSTSEC-2026-0386 (fixed 1.53.3 or later) |
 | rusqlite | 0.44.0 (2026-12-10) | MIT | 1.89.0 | `bundled` compiles SQLite through `cc` and needs a C compiler; without it, system `libsqlite3` is linked. `libsqlite3-sys` 0.41 clears RUSTSEC-2026-0459 (CVE-2026-119375). | RUSTSEC-2026-0459 (clear at 0.44.0) |
 | tracing | 0.1.44 (2025-12-18) | MIT | 1.65 | Use with `tracing-subscriber` 0.3.20 or later. | RUSTSEC-2025-0055 (`tracing-subscriber` below 0.3.20) |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | 1.77 | | none noted |
@@ -22,6 +22,9 @@ Source for versions, dates, licenses and MSRV (`rust-version`): `https://crates.
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | 1.88 | 0.11 changed API compared with 0.10 (digest traits); v1 versions are sha256 hex, so output must match the fixtures. | none noted |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | 1.63 | dev and runtime temp dirs. | none noted |
 | regex | 1.13.2 | MIT OR Apache-2.0 | 1.65 | Default features. Workflow `pattern` via `regex::bytes` with Unicode off; `size_limit` 1 MiB. | none noted |
+| hyper | 1.13.1 (2026-12-07) | MIT | 1.63 | `server`, `http1`. HTTP front for `hive serve`. Retrieved 2026-12-14. | Past hyper advisories (2016 to 2022) are all fixed by 0.14.12; none open at 1.13.1 (`cargo audit`, 2026-12-14) |
+| hyper-util | 0.1.22 (2026-12-09) | MIT | 1.85 | `tokio` feature only, for `TokioIo`. Retrieved 2026-12-14. | none noted (`cargo audit`, 2026-12-14) |
+| http-body-util | 0.1.5 (2026-08-12) | MIT | 1.61 | Body types for the HTTP front. Retrieved 2026-12-14. | none noted (`cargo audit`, 2026-12-14) |
 
 **Overall MSRV floor: about Rust 1.89** (rusqlite 0.44.0 needs 1.89.0; serde-saphyr 3.0.0 needs 1.89).
 
