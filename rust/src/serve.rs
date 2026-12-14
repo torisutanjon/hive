@@ -1,35 +1,41 @@
-//! owned by HIVE-041: `hive serve`, v1's config and startup port.
+//! owned by HIVE-041: `hive serve`, v1's config, startup and HTTP front.
 
+use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{self, HeaderName, HeaderValue};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use regex::Regex;
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
 
 use crate::cli;
 use crate::config;
 use crate::domain::{DomainError, Project};
+use crate::mcp::{self, Developer, Handler, State};
 use crate::storage::{ContextRepo, Git};
 use crate::workflow;
 
 const KEY_FORMAT: &str = "uppercase letters/digits starting with a letter, e.g. HIVE";
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
-pub struct Developer {
-    pub name: String,
-    pub email: String,
-}
-
 /// sha256 of the token; the raw token is dropped.
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub struct Developers(Vec<([u8; 32], Developer)>);
 
-#[cfg_attr(not(test), allow(dead_code))] // HIVE-041 handler
 pub struct Config {
     pub context_dir: PathBuf,
     pub developers: Developers,
@@ -63,10 +69,137 @@ pub fn run() -> ExitCode {
         }
         Err(error) => return fail(&DomainError::from(error).to_string()),
     }
-    if let Err(error) = Project::locate(Path::new(".")) {
-        return fail(&error.to_string());
+    let project = match Project::locate(Path::new(".")) {
+        Ok(project) => project,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let Ok(tools) = mcp::tools() else {
+        return fail("internal error");
+    };
+    let handler = Handler {
+        state: Arc::new(State {
+            repo,
+            project,
+            ticket_key: config.ticket_key,
+            last_pull: Mutex::new(None),
+        }),
+        tools: Arc::new(tools),
+    };
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return fail("internal error");
+    };
+    runtime.block_on(listen(config.port, handler, Arc::new(config.developers)))
+}
+
+static BEARER: &str = r"(?i)^Bearer\s+(\S+)$";
+
+/// Every entry is compared, so timing does not say which token matched.
+fn authenticate(header: Option<&HeaderValue>, developers: &Developers) -> Option<Developer> {
+    let header = header?.to_str().ok()?;
+    let token = Regex::new(BEARER).ok()?.captures(header)?.get(1)?;
+    let hash: [u8; 32] = Sha256::digest(token.as_str()).into();
+    let mut found = None;
+    for (known, developer) in &developers.0 {
+        if same(known, &hash) && found.is_none() {
+            found = Some(developer.clone());
+        }
     }
-    fail("serve: not listening yet") // HIVE-041 Goal 3
+    found
+}
+
+fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+type Mcp = StreamableHttpService<Handler, LocalSessionManager>;
+type Reply = Response<BoxBody<Bytes, Infallible>>;
+
+async fn listen(port: u16, handler: Handler, developers: Arc<Developers>) -> ExitCode {
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
+        return fail(&format!("cannot listen on 127.0.0.1:{port}"));
+    };
+    println!("hive listening on http://127.0.0.1:{port}");
+    let state = handler.state.clone();
+    let mcp = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    );
+    loop {
+        // ponytail: a failing accept (out of fds) spins; back off if it ever happens
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let (mcp, developers, state) = (mcp.clone(), developers.clone(), state.clone());
+        tokio::spawn(async move {
+            let service =
+                service_fn(move |req| front(req, mcp.clone(), developers.clone(), state.clone()));
+            // A broken connection is the client's problem.
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+/// v1's check order: Origin, auth, route, method.
+async fn front(
+    mut req: Request<Incoming>,
+    mcp: Mcp,
+    developers: Arc<Developers>,
+    _state: Arc<State>,
+) -> Result<Reply, Infallible> {
+    if req.headers().contains_key(header::ORIGIN) {
+        return Ok(reply(
+            StatusCode::FORBIDDEN,
+            None,
+            r#"{"error":"forbidden"}"#,
+        ));
+    }
+    let Some(developer) = authenticate(req.headers().get(header::AUTHORIZATION), &developers)
+    else {
+        return Ok(reply(
+            StatusCode::UNAUTHORIZED,
+            Some((header::WWW_AUTHENTICATE, "Bearer")),
+            r#"{"error":"unauthorized"}"#,
+        ));
+    };
+    if req.uri().path() != "/mcp" {
+        return Ok(reply(
+            StatusCode::NOT_FOUND,
+            None,
+            r#"{"error":"not found"}"#,
+        ));
+    }
+    if req.method() != Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            Some((header::ALLOW, "POST")),
+            r#"{"error":"method not allowed"}"#,
+        ));
+    }
+    req.extensions_mut().insert(developer);
+    Ok(mcp.handle(req).await)
+}
+
+fn reply(
+    status: StatusCode,
+    header: Option<(HeaderName, &'static str)>,
+    body: &'static str,
+) -> Reply {
+    let mut response = Response::new(Full::new(Bytes::from(body)).boxed());
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Some((name, value)) = header {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
 }
 
 fn fail(message: &str) -> ExitCode {
@@ -210,6 +343,7 @@ fn ticket_key(dir: &Path, problems: &mut Vec<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{Read, Write};
     use std::os::unix::fs::symlink;
 
     use sha2::{Digest, Sha256};
@@ -348,5 +482,148 @@ mod tests {
             entries(r#"{"z":1,"a":2,"z":3}"#).unwrap(),
             [("z".into(), Value::from(3)), ("a".into(), Value::from(2))]
         );
+    }
+
+    #[test]
+    fn authenticate_rules() {
+        let developer = |name: &str| Developer {
+            name: name.into(),
+            email: format!("{name}@example.com"),
+        };
+        let other = "b".repeat(32);
+        let developers = Developers(vec![
+            (Sha256::digest(TOKEN).into(), developer("ada")),
+            (Sha256::digest(&other).into(), developer("bob")),
+        ]);
+        let name = |header: &[u8]| {
+            let header = HeaderValue::from_bytes(header).unwrap();
+            authenticate(Some(&header), &developers).map(|d| d.name)
+        };
+        for header in [
+            format!("Bearer {TOKEN}"),
+            format!("bearer {TOKEN}"),
+            format!("BEARER    {TOKEN}"),
+        ] {
+            assert_eq!(name(header.as_bytes()).as_deref(), Some("ada"), "{header}");
+        }
+        assert_eq!(
+            name(format!("Bearer {other}").as_bytes()).as_deref(),
+            Some("bob")
+        );
+        for header in [
+            "Bearer a b".into(),
+            format!("Bearer {TOKEN} x"),
+            format!("Basic {TOKEN}"),
+            format!("Bearer{TOKEN}"),
+            String::new(),
+            format!("Bearer {}", "c".repeat(32)),
+            "Bearer \u{e9}".into(),
+        ] {
+            assert!(name(header.as_bytes()).is_none(), "{header}");
+        }
+        assert!(authenticate(None, &developers).is_none());
+    }
+
+    #[test]
+    fn same_compares_all_bytes() {
+        let a = [7; 32];
+        assert!(same(&a, &a));
+        for i in [0, 31] {
+            let mut b = a;
+            b[i] ^= 1;
+            assert!(!same(&a, &b), "{i}");
+        }
+    }
+
+    /// Over a real socket: the protocol cap and rmcp's `Host` allow list.
+    #[test]
+    fn protocol_is_capped() {
+        let dir = context(GOOD);
+        let app = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(app.path())
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        let state = State {
+            repo: ContextRepo::new(Git {
+                program: "git".into(),
+                root: dir.path().into(),
+            })
+            .unwrap(),
+            project: Project::locate(app.path()).unwrap(),
+            ticket_key: "HIVE".into(),
+            last_pull: Mutex::new(None),
+        };
+        let handler = Handler {
+            state: Arc::new(state),
+            tools: Arc::new(mcp::tools().unwrap()),
+        };
+        let developers = Developers(vec![(
+            Sha256::digest(TOKEN).into(),
+            Developer {
+                name: "Ada".into(),
+                email: "ada@example.com".into(),
+            },
+        )]);
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.spawn(listen(port, handler, Arc::new(developers)));
+
+        let post = |host: &str, headers: &str, body: &str| {
+            let mut stream = (0..200)
+                .find_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::net::TcpStream::connect(("127.0.0.1", port)).ok()
+                })
+                .unwrap();
+            write!(
+                stream,
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\n\
+                 Content-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\n{headers}\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let local = format!("127.0.0.1:{port}");
+
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        let reply = post(&local, "", initialize);
+        assert!(
+            reply.contains(r#""protocolVersion":"2025-11-25""#),
+            "{reply}"
+        );
+
+        let per_request = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"t","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let reply = post(
+            &local,
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n",
+            per_request,
+        );
+        assert!(!reply.contains("hive_read"), "{reply}");
+        assert!(reply.contains("-32022"), "{reply}");
+
+        // The header alone, without the per-request `_meta`.
+        let reply = post(
+            &local,
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        );
+        assert!(!reply.contains("hive_read"), "{reply}");
+
+        let reply = post("evil.example", "", initialize);
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
     }
 }
