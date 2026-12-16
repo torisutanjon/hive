@@ -340,6 +340,24 @@ fn validate_self_loop() {
 }
 
 #[test]
+fn validate_self_loop_through_symlink() {
+    let (dir, repo) = fixture("self-loop");
+    std::os::unix::fs::symlink("a.md", dir.path().join("specs/b.md")).unwrap();
+    let path = dir.path().join("specs/a.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let changed = text.replace("requires: [specs/a.md]", "requires: [specs/b.md]");
+    assert_ne!(text, changed);
+    std::fs::write(&path, changed).unwrap();
+    let got = validate(&repo).unwrap_err();
+    assert!(
+        got.contains(&Diagnostic::SelfLoop {
+            path: "specs/a.md".into()
+        }),
+        "{got:?}"
+    );
+}
+
+#[test]
 fn validate_cycle() {
     let (_d, repo) = fixture("cycle");
     assert_eq!(

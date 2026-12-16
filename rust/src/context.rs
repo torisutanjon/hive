@@ -429,16 +429,19 @@ pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> {
             }
         }
     }
-    let is_file = |rel: &str| {
-        repo.resolve_safe(Path::new(rel))
-            .is_ok_and(|abs| abs.is_file())
+    // Repo-relative real path of a file, so a symlinked spelling keys like its target.
+    let real = |rel: &str| {
+        let root = repo.resolve_safe(Path::new("")).ok()?;
+        let abs = repo.resolve_safe(Path::new(rel)).ok()?;
+        let key = abs.strip_prefix(root).ok()?.to_string_lossy().into_owned();
+        abs.is_file().then_some(key)
     };
     // Contracts come after every record, so one that is also a record is not read twice.
     for contract in contracts {
-        let Ok(key) = repo.check_path(Path::new(&contract)) else {
+        let Some(key) = real(&contract) else {
             continue;
         };
-        if nodes.contains_key(&key) || !is_file(&contract) {
+        if nodes.contains_key(&key) {
             continue;
         }
         let found = read_bytes(repo, &key)
@@ -450,20 +453,30 @@ pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> {
         }
         nodes.insert(key, Vec::new());
     }
+    // Case-folded real path → nodes. A case-insensitive disk must not hide a cycle;
+    // on a case-sensitive one, names differing only in case may over-report.
+    let fold = |rel: &str| real(rel).map(|key| key.to_ascii_lowercase());
+    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for node in nodes.keys() {
+        if let Some(key) = fold(node) {
+            aliases.entry(key).or_default().push(node.clone());
+        }
+    }
     for (from, field, to, required) in edges {
-        match repo.check_path(Path::new(&to)) {
-            Ok(key) if is_file(&to) => {
-                if required && key == from {
-                    diags.push(Diagnostic::SelfLoop { path: from });
-                } else if required {
-                    nodes.entry(from).or_default().push(key);
-                }
-            }
-            _ => diags.push(Diagnostic::Unresolved {
+        let Some(key) = fold(&to) else {
+            diags.push(Diagnostic::Unresolved {
                 from,
                 field: field.into(),
                 to,
-            }),
+            });
+            continue;
+        };
+        for target in aliases.get(&key).filter(|_| required).into_iter().flatten() {
+            if *target == from {
+                diags.push(Diagnostic::SelfLoop { path: from.clone() });
+            } else {
+                nodes.entry(from.clone()).or_default().push(target.clone());
+            }
         }
     }
     diags.extend(cycles(&nodes));
