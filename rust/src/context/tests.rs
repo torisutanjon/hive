@@ -214,3 +214,29 @@ fn bounds_yaml_alias_bomb() {
     assert!(catalog(&repo, "context", None, None).is_err());
     assert!(start.elapsed() < std::time::Duration::from_secs(1));
 }
+
+#[test]
+fn stages_standard_in_order() {
+    let (dir, repo) = bundle("seed");
+    let list = stages(&repo, "standard").unwrap();
+    let ids: Vec<&str> = list.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["01-intake", "02-plan", "03-test", "04-implement", "05-verify", "06-review", "07-handoff"]);
+    for s in &list {
+        assert!(dir.path().join(&s.contract).is_file());
+    }
+}
+
+#[test]
+fn stages_missing_contract_named() {
+    let (dir, repo) = bundle("seed");
+    std::fs::remove_file(dir.path().join("workflows/standard/03-test/STAGE.md")).unwrap();
+    let err = stages(&repo, "standard").unwrap_err();
+    assert!(err.to_string().contains("workflows/standard/03-test/STAGE.md"));
+}
+
+#[test]
+fn stages_bad_name_refused() {
+    let (_dir, repo) = bundle("seed");
+    assert!(stages(&repo, "../x").is_err());
+    assert!(stages(&repo, "").is_err());
+}
