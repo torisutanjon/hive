@@ -49,3 +49,122 @@ fn entry_reaches_every_shelf() {
     }
     println!("AGENTS.md ≈{} tokens (target ~1,000, approximate)", approx_tokens(agents.as_bytes()));
 }
+
+fn record(id: &str, title: &str) -> String {
+    format!("---\nid: {id}\ntitle: {title}\nsummary: Summary.\nstatus: active\n---\nBody.\n")
+}
+
+/// Replaces tickets/ with 51 records `t-000`…`t-050` (id = file stem).
+fn fifty_one(root: &Path) {
+    let tickets = root.join("tickets");
+    std::fs::remove_dir_all(&tickets).unwrap();
+    std::fs::create_dir(&tickets).unwrap();
+    for i in 0..51 {
+        let id = format!("t-{i:03}");
+        std::fs::write(tickets.join(format!("{id}.md")), record(&id, "Ticket")).unwrap();
+    }
+}
+
+fn ids(page: &str) -> Vec<String> {
+    page.lines()
+        .filter_map(|l| l.strip_prefix("- ")?.split_once(" — "))
+        .map(|(id, _)| id.to_owned())
+        .collect()
+}
+
+#[test]
+fn catalog_complete_and_deterministic() {
+    let (_dir, repo) = fixture("valid");
+    for shelf in SHELVES {
+        let first = catalog(&repo, shelf, None, None).unwrap();
+        assert!(!first.entries.is_empty(), "{shelf}: no entries");
+        for e in &first.entries {
+            let fields = [&e.id, &e.title, &e.summary, &e.status, &e.r#ref];
+            assert!(fields.iter().all(|f| !f.is_empty()), "{shelf}: {e:?}");
+        }
+        let second = catalog(&repo, shelf, None, None).unwrap();
+        assert_eq!(render_index(shelf, &first), render_index(shelf, &second));
+    }
+}
+
+#[test]
+fn catalog_pages_51_once_in_order() {
+    let (dir, repo) = fixture("valid");
+    fifty_one(dir.path());
+    let mut rel = "tickets/INDEX.md".to_owned();
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    let last = loop {
+        let page = read(&repo, &rel).unwrap().content;
+        seen.extend(ids(&page));
+        pages += 1;
+        assert!(pages <= 2, "too many pages");
+        match page.lines().find_map(|l| l.strip_prefix("Next page: ")) {
+            Some(next) => rel = next.to_owned(),
+            None => break page,
+        }
+    };
+    let want: Vec<String> = (0..51).map(|i| format!("t-{i:03}")).collect();
+    assert_eq!(seen, want);
+    assert_eq!(pages, 2);
+    assert!(last.ends_with("End of catalog.\n"));
+}
+
+#[test]
+fn catalog_cursor_survives_changes() {
+    let (dir, repo) = fixture("valid");
+    fifty_one(dir.path());
+    let p1 = catalog(&repo, "tickets", None, None).unwrap();
+    std::fs::write(dir.path().join("tickets/t-000a.md"), record("t-000a", "Ticket")).unwrap();
+    let p2 = catalog(&repo, "tickets", p1.next.as_deref(), None).unwrap();
+    let got: Vec<&str> = p2.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(got, ["t-050"]);
+}
+
+#[test]
+fn catalog_rejects_duplicate_id() {
+    let (dir, repo) = fixture("valid");
+    std::fs::write(dir.path().join("tickets/T-2.md"), record("T-1", "Again")).unwrap();
+    let err = catalog(&repo, "tickets", None, None).unwrap_err();
+    assert!(err.to_string().ends_with("duplicate id"), "{err}");
+}
+
+#[test]
+fn catalog_rejects_bad_cursor_and_shelf() {
+    let (_dir, repo) = fixture("valid");
+    let cursor = catalog(&repo, "tickets", Some("zz"), None).unwrap_err();
+    assert_eq!(cursor.to_string(), "invalid cursor");
+    let shelf = catalog(&repo, "nope", None, None).unwrap_err();
+    assert_eq!(shelf.to_string(), "unknown shelf");
+    assert!(read(&repo, "tickets/INDEX.md?cursor=zz").is_err());
+    assert!(read(&repo, "tickets/INDEX.md?x=1").is_err());
+}
+
+#[test]
+fn catalog_skips_non_records() {
+    let (_dir, repo) = fixture("valid");
+    let page = catalog(&repo, "skills", None, None).unwrap();
+    let got: Vec<&str> = page.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(got, ["triage"]);
+}
+
+#[test]
+fn render_collapses_fields() {
+    let (dir, repo) = fixture("valid");
+    // YAML double-quoted, so the `\n` escapes become real newlines in the title.
+    let title = r#""a\n- fake — x\nNext page: x""#;
+    std::fs::write(dir.path().join("policy/PROJECT.md"), record("policy-project", title)).unwrap();
+    let text = render_index("policy", &catalog(&repo, "policy", None, None).unwrap());
+    assert_eq!(text.lines().filter(|l| l.starts_with("- ")).count(), 1, "{text}");
+    assert!(!text.lines().any(|l| l.starts_with("Next page:")), "{text}");
+}
+
+#[test]
+fn catalog_absent_shelf_is_empty() {
+    let (dir, repo) = fixture("valid");
+    std::fs::remove_dir_all(dir.path().join("tickets")).unwrap();
+    let page = catalog(&repo, "tickets", None, None).unwrap();
+    assert!(page.entries.is_empty());
+    assert_eq!(page.next, None);
+    assert!(render_index("tickets", &page).ends_with("End of catalog.\n"));
+}
