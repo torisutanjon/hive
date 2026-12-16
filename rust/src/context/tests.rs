@@ -3,6 +3,12 @@ use std::path::Path;
 use super::*;
 use crate::storage::tests::{git, real_git, INSIDE_GIT, OUTSIDE};
 use crate::storage::{ContextRepo, Git};
+use sha2::{Digest, Sha256};
+
+/// Independent SHA-256 (sha2 directly, not `domain::sha256`), lowercase hex.
+fn sha(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
 
 fn manifest_dir() -> &'static Path { Path::new(env!("CARGO_MANIFEST_DIR")) }
 
@@ -303,4 +309,55 @@ fn validate_shadowed_index() {
         validate(&repo),
         Err(vec![Diagnostic::ShadowedIndex { path: "policy/INDEX.md".into() }])
     );
+}
+
+#[test]
+fn digest_stable_across_copies() {
+    let (_a, first) = fixture("valid");
+    let (_b, second) = fixture("valid");
+    let d1 = bundle_digest(&bundle_snapshot(&first).unwrap());
+    let d2 = bundle_digest(&bundle_snapshot(&second).unwrap());
+    assert_eq!(d1, d2);
+}
+
+#[test]
+fn digest_sees_policy_byte() {
+    let (dir, repo) = fixture("valid");
+    let before = bundle_digest(&bundle_snapshot(&repo).unwrap());
+    let path = dir.path().join("policy/PROJECT.md");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let after = bundle_digest(&bundle_snapshot(&repo).unwrap());
+    assert_ne!(before, after);
+}
+
+#[test]
+fn digest_ignores_tickets() {
+    let (dir, repo) = fixture("valid");
+    let before = bundle_digest(&bundle_snapshot(&repo).unwrap());
+    let path = dir.path().join("tickets/T-1.md");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("edited\n");
+    std::fs::write(&path, text).unwrap();
+    let after = bundle_digest(&bundle_snapshot(&repo).unwrap());
+    assert_eq!(before, after);
+}
+
+#[test]
+fn digest_refuses_symlink() {
+    let (dir, repo) = fixture("valid");
+    std::os::unix::fs::symlink(dir.path().join("policy/PROJECT.md"), dir.path().join("skills/evil.md")).unwrap();
+    let err = bundle_snapshot(&repo).unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+}
+
+#[test]
+fn digest_known_answer() {
+    assert_eq!(bundle_digest(&[]), sha(b""));
+    assert_eq!(sha(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    let mut buf = b"a\0".to_vec();
+    buf.extend_from_slice(sha(b"x").as_bytes());
+    buf.push(b'\n');
+    assert_eq!(bundle_digest(&[("a".into(), b"x".to_vec())]), sha(&buf));
 }
