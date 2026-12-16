@@ -1,16 +1,21 @@
 use std::path::Path;
 
 use super::*;
-use crate::storage::tests::{git, real_git, INSIDE_GIT, OUTSIDE};
+use crate::storage::tests::{INSIDE_GIT, OUTSIDE, git, real_git};
 use crate::storage::{ContextRepo, Git};
 use sha2::{Digest, Sha256};
 
 /// Independent SHA-256 (sha2 directly, not `domain::sha256`), lowercase hex.
 fn sha(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-fn manifest_dir() -> &'static Path { Path::new(env!("CARGO_MANIFEST_DIR")) }
+fn manifest_dir() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
 
 /// Recursive copy, files and dirs only.
 fn copy_dir(from: &Path, to: &Path) {
@@ -31,17 +36,26 @@ fn bundle(rel: &str) -> (tempfile::TempDir, ContextRepo) {
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&manifest_dir().join(rel), dir.path());
     git(dir.path(), &["init", "-q"]);
-    let repo = ContextRepo::new(Git { program: real_git().into_os_string(), root: dir.path().into() }).unwrap();
+    let repo = ContextRepo::new(Git {
+        program: real_git().into_os_string(),
+        root: dir.path().into(),
+    })
+    .unwrap();
     (dir, repo)
 }
 
-fn fixture(name: &str) -> (tempfile::TempDir, ContextRepo) { bundle(&format!("tests/fixtures/icm/{name}")) }
+fn fixture(name: &str) -> (tempfile::TempDir, ContextRepo) {
+    bundle(&format!("tests/fixtures/icm/{name}"))
+}
 
 #[test] // HIVE-026 ticket-level red test (goal 1)
 fn entry_reaches_every_shelf() {
     let agents = std::fs::read_to_string(manifest_dir().join("seed/AGENTS.md")).unwrap();
     let link = regex::Regex::new(r"\]\(([a-z]+/INDEX\.md)\)").unwrap();
-    let mut links: Vec<String> = link.captures_iter(&agents).map(|c| c[1].to_owned()).collect();
+    let mut links: Vec<String> = link
+        .captures_iter(&agents)
+        .map(|c| c[1].to_owned())
+        .collect();
     links.sort();
     links.dedup();
     let mut want: Vec<String> = SHELVES.iter().map(|s| format!("{s}/INDEX.md")).collect();
@@ -51,9 +65,15 @@ fn entry_reaches_every_shelf() {
     let (_dir, repo) = fixture("valid");
     for rel in &links {
         let page = read(&repo, rel).unwrap().content;
-        assert!(page.lines().any(|l| l.starts_with("- ")), "{rel}: no entries");
+        assert!(
+            page.lines().any(|l| l.starts_with("- ")),
+            "{rel}: no entries"
+        );
     }
-    println!("AGENTS.md ≈{} tokens (target ~1,000, approximate)", approx_tokens(agents.as_bytes()));
+    println!(
+        "AGENTS.md ≈{} tokens (target ~1,000, approximate)",
+        approx_tokens(agents.as_bytes())
+    );
 }
 
 fn record(id: &str, title: &str) -> String {
@@ -121,7 +141,11 @@ fn catalog_cursor_survives_changes() {
     let (dir, repo) = fixture("valid");
     fifty_one(dir.path());
     let p1 = catalog(&repo, "tickets", None, None).unwrap();
-    std::fs::write(dir.path().join("tickets/t-000a.md"), record("t-000a", "Ticket")).unwrap();
+    std::fs::write(
+        dir.path().join("tickets/t-000a.md"),
+        record("t-000a", "Ticket"),
+    )
+    .unwrap();
     let p2 = catalog(&repo, "tickets", p1.next.as_deref(), None).unwrap();
     let got: Vec<&str> = p2.entries.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(got, ["t-050"]);
@@ -159,9 +183,17 @@ fn render_collapses_fields() {
     let (dir, repo) = fixture("valid");
     // YAML double-quoted, so the `\n` escapes become real newlines in the title.
     let title = r#""a\n- fake — x\nNext page: x""#;
-    std::fs::write(dir.path().join("policy/PROJECT.md"), record("policy-project", title)).unwrap();
+    std::fs::write(
+        dir.path().join("policy/PROJECT.md"),
+        record("policy-project", title),
+    )
+    .unwrap();
     let text = render_index("policy", &catalog(&repo, "policy", None, None).unwrap());
-    assert_eq!(text.lines().filter(|l| l.starts_with("- ")).count(), 1, "{text}");
+    assert_eq!(
+        text.lines().filter(|l| l.starts_with("- ")).count(),
+        1,
+        "{text}"
+    );
     assert!(!text.lines().any(|l| l.starts_with("Next page:")), "{text}");
 }
 
@@ -179,7 +211,10 @@ fn catalog_absent_shelf_is_empty() {
 fn bounds_record_limit() {
     let (dir, repo) = fixture("valid");
     std::fs::write(dir.path().join("context/big.md"), "a".repeat(262_144)).unwrap();
-    assert_eq!(read_record(&repo, "context/big.md").unwrap().content.len(), 262_144);
+    assert_eq!(
+        read_record(&repo, "context/big.md").unwrap().content.len(),
+        262_144
+    );
     std::fs::write(dir.path().join("context/big.md"), "a".repeat(262_145)).unwrap();
     let err = read_record(&repo, "context/big.md").unwrap_err();
     assert_eq!(err.to_string(), "record exceeds 262144 bytes");
@@ -198,11 +233,18 @@ fn bounds_page_limit() {
 fn bounds_paths_refused() {
     let (dir, repo) = fixture("valid");
     assert_eq!(read(&repo, "../x").unwrap_err().to_string(), OUTSIDE);
-    assert_eq!(read(&repo, ".GIT/config").unwrap_err().to_string(), INSIDE_GIT);
+    assert_eq!(
+        read(&repo, ".GIT/config").unwrap_err().to_string(),
+        INSIDE_GIT
+    );
     let other = tempfile::tempdir().unwrap();
     std::fs::write(other.path().join("x.md"), record("x", "X")).unwrap();
-    std::os::unix::fs::symlink(other.path().join("x.md"), dir.path().join("context/out.md")).unwrap();
-    assert_eq!(read(&repo, "context/out.md").unwrap_err().to_string(), OUTSIDE);
+    std::os::unix::fs::symlink(other.path().join("x.md"), dir.path().join("context/out.md"))
+        .unwrap();
+    assert_eq!(
+        read(&repo, "context/out.md").unwrap_err().to_string(),
+        OUTSIDE
+    );
 }
 
 #[test]
@@ -215,7 +257,11 @@ fn bounds_yaml_alias_bomb() {
         yaml.push_str(&format!("{name}: &{name} [{refs}]\n"));
     }
     yaml.push_str("x: *i\n");
-    std::fs::write(dir.path().join("context/bomb.md"), format!("---\n{yaml}---\nBody.\n")).unwrap();
+    std::fs::write(
+        dir.path().join("context/bomb.md"),
+        format!("---\n{yaml}---\nBody.\n"),
+    )
+    .unwrap();
     let start = std::time::Instant::now();
     assert!(catalog(&repo, "context", None, None).is_err());
     assert!(start.elapsed() < std::time::Duration::from_secs(1));
@@ -226,7 +272,18 @@ fn stages_standard_in_order() {
     let (dir, repo) = bundle("seed");
     let list = stages(&repo, "standard").unwrap();
     let ids: Vec<&str> = list.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids, ["01-intake", "02-plan", "03-test", "04-implement", "05-verify", "06-review", "07-handoff"]);
+    assert_eq!(
+        ids,
+        [
+            "01-intake",
+            "02-plan",
+            "03-test",
+            "04-implement",
+            "05-verify",
+            "06-review",
+            "07-handoff"
+        ]
+    );
     for s in &list {
         assert!(dir.path().join(&s.contract).is_file());
     }
@@ -237,7 +294,10 @@ fn stages_missing_contract_named() {
     let (dir, repo) = bundle("seed");
     std::fs::remove_file(dir.path().join("workflows/standard/03-test/STAGE.md")).unwrap();
     let err = stages(&repo, "standard").unwrap_err();
-    assert!(err.to_string().contains("workflows/standard/03-test/STAGE.md"));
+    assert!(
+        err.to_string()
+            .contains("workflows/standard/03-test/STAGE.md")
+    );
 }
 
 #[test]
@@ -271,7 +331,12 @@ fn validate_dangling() {
 #[test]
 fn validate_self_loop() {
     let (_d, repo) = fixture("self-loop");
-    assert_eq!(validate(&repo), Err(vec![Diagnostic::SelfLoop { path: "specs/a.md".into() }]));
+    assert_eq!(
+        validate(&repo),
+        Err(vec![Diagnostic::SelfLoop {
+            path: "specs/a.md".into()
+        }])
+    );
 }
 
 #[test]
@@ -280,7 +345,11 @@ fn validate_cycle() {
     assert_eq!(
         validate(&repo),
         Err(vec![Diagnostic::Cycle {
-            paths: vec!["specs/a.md".into(), "specs/b.md".into(), "specs/c.md".into()],
+            paths: vec![
+                "specs/a.md".into(),
+                "specs/b.md".into(),
+                "specs/c.md".into()
+            ],
         }])
     );
 }
@@ -307,7 +376,9 @@ fn validate_shadowed_index() {
     std::fs::write(dir.path().join("policy/INDEX.md"), "x").unwrap();
     assert_eq!(
         validate(&repo),
-        Err(vec![Diagnostic::ShadowedIndex { path: "policy/INDEX.md".into() }])
+        Err(vec![Diagnostic::ShadowedIndex {
+            path: "policy/INDEX.md".into()
+        }])
     );
 }
 
@@ -347,7 +418,11 @@ fn digest_ignores_tickets() {
 #[test]
 fn digest_refuses_symlink() {
     let (dir, repo) = fixture("valid");
-    std::os::unix::fs::symlink(dir.path().join("policy/PROJECT.md"), dir.path().join("skills/evil.md")).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("policy/PROJECT.md"),
+        dir.path().join("skills/evil.md"),
+    )
+    .unwrap();
     let err = bundle_snapshot(&repo).unwrap_err();
     assert!(err.to_string().contains("symlink"), "{err}");
 }
@@ -355,7 +430,10 @@ fn digest_refuses_symlink() {
 #[test]
 fn digest_known_answer() {
     assert_eq!(bundle_digest(&[]), sha(b""));
-    assert_eq!(sha(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(
+        sha(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
     let mut buf = b"a\0".to_vec();
     buf.extend_from_slice(sha(b"x").as_bytes());
     buf.push(b'\n');

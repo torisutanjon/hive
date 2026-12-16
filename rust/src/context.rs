@@ -1,6 +1,5 @@
 //! ICM context bundle (schema 2): catalogs, bounded reads, the standard workflow, validation, digest.
 #![cfg_attr(not(test), allow(dead_code))] // wired by HIVE-042
-#![allow(unused_variables)] // skeleton only; removed in Task 7.1
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -18,21 +17,56 @@ use crate::workflow::FRONT;
 
 pub const RECORD_LIMIT: u64 = 256 * 1024;
 pub const PAGE_MAX: usize = 50;
-pub const SHELVES: [&str; 8] = ["policy", "workflows", "commands", "skills", "context", "specs", "decisions", "tickets"];
+pub const SHELVES: [&str; 8] = [
+    "policy",
+    "workflows",
+    "commands",
+    "skills",
+    "context",
+    "specs",
+    "decisions",
+    "tickets",
+];
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct CatalogEntry { pub id: String, pub title: String, pub summary: String, pub status: String, pub r#ref: String }
+pub struct CatalogEntry {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub status: String,
+    pub r#ref: String,
+}
 #[derive(Debug, PartialEq)]
-pub struct Page { pub entries: Vec<CatalogEntry>, pub next: Option<String> }
+pub struct Page {
+    pub entries: Vec<CatalogEntry>,
+    pub next: Option<String>,
+}
 #[derive(Debug, PartialEq)]
-pub struct Stage { pub id: String, pub contract: String, pub next: Vec<String> }
+pub struct Stage {
+    pub id: String,
+    pub contract: String,
+    pub next: Vec<String>,
+}
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Diagnostic {
-    Unresolved { from: String, field: String, to: String },
-    SelfLoop { path: String },
-    Cycle { paths: Vec<String> },
-    ShadowedIndex { path: String },
-    Invalid { path: String, message: String },
+    Unresolved {
+        from: String,
+        field: String,
+        to: String,
+    },
+    SelfLoop {
+        path: String,
+    },
+    Cycle {
+        paths: Vec<String>,
+    },
+    ShadowedIndex {
+        path: String,
+    },
+    Invalid {
+        path: String,
+        message: String,
+    },
 }
 
 const TEXT_MAX: usize = 200;
@@ -60,21 +94,30 @@ fn read_bytes(repo: &ContextRepo, rel: &str) -> Result<Vec<u8>, DomainError> {
         return Err(context("not a file"));
     }
     let mut buf = Vec::new();
-    File::open(&abs).map_err(io)?.take(RECORD_LIMIT + 1).read_to_end(&mut buf).map_err(io)?;
+    File::open(&abs)
+        .map_err(io)?
+        .take(RECORD_LIMIT + 1)
+        .read_to_end(&mut buf)
+        .map_err(io)?;
     if buf.len() as u64 > RECORD_LIMIT {
-        return Err(DomainError::Context(format!("record exceeds {RECORD_LIMIT} bytes")));
+        return Err(DomainError::Context(format!(
+            "record exceeds {RECORD_LIMIT} bytes"
+        )));
     }
     Ok(buf)
 }
 
 /// `.yaml` → the whole text; otherwise the FRONT capture (CRLF→LF first), None without frontmatter.
 fn metadata_yaml(rel: &str, bytes: &[u8]) -> Result<Option<String>, DomainError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| DomainError::Context(format!("{rel}: not UTF-8")))?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| DomainError::Context(format!("{rel}: not UTF-8")))?;
     if rel.ends_with(".yaml") {
         return Ok(Some(text.to_owned()));
     }
     let front = Regex::new(FRONT).map_err(|_| DomainError::Internal)?;
-    Ok(front.captures(&text.replace("\r\n", "\n")).map(|c| c[1].to_owned()))
+    Ok(front
+        .captures(&text.replace("\r\n", "\n"))
+        .map(|c| c[1].to_owned()))
 }
 
 fn parse<T: DeserializeOwned>(rel: &str, yaml: &str) -> Result<T, DomainError> {
@@ -85,12 +128,19 @@ fn parse<T: DeserializeOwned>(rel: &str, yaml: &str) -> Result<T, DomainError> {
 
 fn meta(repo: &ContextRepo, rel: &str) -> Result<Meta, DomainError> {
     let invalid = |message: &str| DomainError::Context(format!("{rel}: {message}"));
-    let yaml = metadata_yaml(rel, &read_bytes(repo, rel)?)?.ok_or_else(|| invalid("missing frontmatter"))?;
+    let yaml = metadata_yaml(rel, &read_bytes(repo, rel)?)?
+        .ok_or_else(|| invalid("missing frontmatter"))?;
     let m: Meta = parse(rel, &yaml)?;
-    if m.id.is_empty() || m.id.len() > 128 || m.id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if m.id.is_empty()
+        || m.id.len() > 128
+        || m.id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(invalid("invalid id"));
     }
-    if [&m.title, &m.summary, &m.status].iter().any(|f| f.trim().is_empty()) {
+    if [&m.title, &m.summary, &m.status]
+        .iter()
+        .any(|f| f.trim().is_empty())
+    {
         return Err(invalid("missing title, summary or status"));
     }
     Ok(m)
@@ -106,14 +156,21 @@ fn records(repo: &ContextRepo, shelf: &str) -> Result<Vec<String>, DomainError> 
         Err(StorageError::NotFound) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     }
-    let is_file = |rel: &String| repo.resolve_safe(Path::new(rel)).is_ok_and(|abs| abs.is_file());
+    let is_file = |rel: &String| {
+        repo.resolve_safe(Path::new(rel))
+            .is_ok_and(|abs| abs.is_file())
+    };
     let mut out = Vec::new();
     for domain::Entry { name, kind } in domain::list(repo, shelf)? {
         let file = kind == domain::EntryKind::File;
         let rel = match shelf {
             "commands" => (file && name.ends_with(".yaml")).then(|| format!("{shelf}/{name}")),
-            "skills" => (!file).then(|| format!("{shelf}/{name}/SKILL.md")).filter(is_file),
-            "workflows" => (!file).then(|| format!("{shelf}/{name}/workflow.yaml")).filter(is_file),
+            "skills" => (!file)
+                .then(|| format!("{shelf}/{name}/SKILL.md"))
+                .filter(is_file),
+            "workflows" => (!file)
+                .then(|| format!("{shelf}/{name}/workflow.yaml"))
+                .filter(is_file),
             _ => (file && name.ends_with(".md") && !name.eq_ignore_ascii_case("INDEX.md"))
                 .then(|| format!("{shelf}/{name}")),
         };
@@ -133,16 +190,25 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    if s.len() > 256 || s.len() % 2 != 0 {
+    if s.len() > 256 || !s.len().is_multiple_of(2) {
         return None;
     }
-    s.as_bytes().chunks(2).map(|p| Some(digit(p[0])? << 4 | digit(p[1])?)).collect()
+    s.as_bytes()
+        .chunks(2)
+        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
+        .collect()
 }
 
 /// Keeps a frontmatter value from faking an entry or a `Next page:` line.
 fn one_line(s: &str, max: usize) -> String {
     s.chars()
-        .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(max)
         .collect()
 }
@@ -154,7 +220,12 @@ pub fn read_record(repo: &ContextRepo, rel: &str) -> Result<ReadResult, DomainEr
         content: String::from_utf8_lossy(&bytes).into_owned(),
     })
 }
-pub fn catalog(repo: &ContextRepo, shelf: &str, cursor: Option<&str>, limit: Option<usize>) -> Result<Page, DomainError> {
+pub fn catalog(
+    repo: &ContextRepo,
+    shelf: &str,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Page, DomainError> {
     let after = match cursor {
         Some(c) => unhex(c).ok_or_else(|| context("invalid cursor"))?,
         None => Vec::new(),
@@ -162,11 +233,20 @@ pub fn catalog(repo: &ContextRepo, shelf: &str, cursor: Option<&str>, limit: Opt
     let mut entries = Vec::new();
     for rel in records(repo, shelf)? {
         let m = meta(repo, &rel)?;
-        entries.push(CatalogEntry { id: m.id, title: m.title, summary: m.summary, status: m.status, r#ref: rel });
+        entries.push(CatalogEntry {
+            id: m.id,
+            title: m.title,
+            summary: m.summary,
+            status: m.status,
+            r#ref: rel,
+        });
     }
     entries.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
     if let Some([a, b]) = entries.windows(2).find(|w| w[0].id == w[1].id) {
-        return Err(DomainError::Context(format!("{} and {}: duplicate id", a.r#ref, b.r#ref)));
+        return Err(DomainError::Context(format!(
+            "{} and {}: duplicate id",
+            a.r#ref, b.r#ref
+        )));
     }
     entries.retain(|e| e.id.as_bytes() > after.as_slice());
     let n = limit.unwrap_or(PAGE_MAX).clamp(1, PAGE_MAX);
@@ -198,15 +278,24 @@ pub fn read(repo: &ContextRepo, rel: &str) -> Result<ReadResult, DomainError> {
         Some((path, query)) => (path, Some(query)),
         None => (rel, None),
     };
-    let Some(shelf) = path.strip_suffix("/INDEX.md").filter(|s| SHELVES.contains(s)) else {
+    let Some(shelf) = path
+        .strip_suffix("/INDEX.md")
+        .filter(|s| SHELVES.contains(s))
+    else {
         return read_record(repo, rel);
     };
     let cursor = match query {
         None => None,
-        Some(q) => Some(q.strip_prefix("cursor=").ok_or_else(|| context("invalid cursor"))?),
+        Some(q) => Some(
+            q.strip_prefix("cursor=")
+                .ok_or_else(|| context("invalid cursor"))?,
+        ),
     };
     let content = render_index(shelf, &catalog(repo, shelf, cursor, None)?);
-    Ok(ReadResult { version: domain::sha256(content.as_bytes()), content })
+    Ok(ReadResult {
+        version: domain::sha256(content.as_bytes()),
+        content,
+    })
 }
 #[derive(Deserialize)]
 struct WorkflowFile {
@@ -220,7 +309,11 @@ struct StageDef {
     next: Vec<String>,
 }
 pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainError> {
-    if workflow.is_empty() || !workflow.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+    if workflow.is_empty()
+        || !workflow
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
         return Err(context("invalid workflow name"));
     }
     let rel = format!("workflows/{workflow}/workflow.yaml");
@@ -232,12 +325,25 @@ pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainEr
     let mut out: Vec<Stage> = Vec::new();
     for def in wf.stages {
         if out.iter().any(|s| s.id == def.id) {
-            return Err(DomainError::Context(format!("{rel}: duplicate stage {}", def.id)));
+            return Err(DomainError::Context(format!(
+                "{rel}: duplicate stage {}",
+                def.id
+            )));
         }
-        if !repo.resolve_safe(Path::new(&def.contract)).is_ok_and(|abs| abs.is_file()) {
-            return Err(DomainError::Context(format!("{rel}: stage {} contract {} not found", def.id, def.contract)));
+        if !repo
+            .resolve_safe(Path::new(&def.contract))
+            .is_ok_and(|abs| abs.is_file())
+        {
+            return Err(DomainError::Context(format!(
+                "{rel}: stage {} contract {} not found",
+                def.id, def.contract
+            )));
         }
-        out.push(Stage { id: def.id, contract: def.contract, next: def.next });
+        out.push(Stage {
+            id: def.id,
+            contract: def.contract,
+            next: def.next,
+        });
     }
     Ok(out)
 }
@@ -253,10 +359,15 @@ type Edge = (String, &'static str, String, bool);
 fn declared(from: &str, requires: Vec<String>, links: Vec<String>) -> impl Iterator<Item = Edge> {
     let requires = requires.into_iter().map(|to| ("requires", to, true));
     let links = links.into_iter().map(|to| ("links", to, false));
-    requires.chain(links).map(move |(field, to, required)| (from.to_owned(), field, to, required))
+    requires
+        .chain(links)
+        .map(move |(field, to, required)| (from.to_owned(), field, to, required))
 }
 pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> {
-    let invalid = |path: &str, message: String| Diagnostic::Invalid { path: path.to_owned(), message };
+    let invalid = |path: &str, message: String| Diagnostic::Invalid {
+        path: path.to_owned(),
+        message,
+    };
     let mut diags = Vec::new();
     // node → normalized required targets
     let mut nodes: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -266,7 +377,9 @@ pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> {
         // An absent or unreadable shelf is left to `records`.
         for entry in domain::list(repo, shelf).unwrap_or_default() {
             if entry.name.eq_ignore_ascii_case("INDEX.md") {
-                diags.push(Diagnostic::ShadowedIndex { path: format!("{shelf}/{}", entry.name) });
+                diags.push(Diagnostic::ShadowedIndex {
+                    path: format!("{shelf}/{}", entry.name),
+                });
             }
         }
         let rels = records(repo, shelf).unwrap_or_else(|e| {
@@ -302,16 +415,29 @@ pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> {
             for stage in &wf.stages {
                 edges.push((rel.clone(), "contract", stage.contract.clone(), true));
                 contracts.push(stage.contract.clone());
-                for to in stage.next.iter().filter(|to| !stage_ids.contains(to.as_str())) {
-                    diags.push(Diagnostic::Unresolved { from: rel.clone(), field: "next".into(), to: to.clone() });
+                for to in stage
+                    .next
+                    .iter()
+                    .filter(|to| !stage_ids.contains(to.as_str()))
+                {
+                    diags.push(Diagnostic::Unresolved {
+                        from: rel.clone(),
+                        field: "next".into(),
+                        to: to.clone(),
+                    });
                 }
             }
         }
     }
-    let is_file = |rel: &str| repo.resolve_safe(Path::new(rel)).is_ok_and(|abs| abs.is_file());
+    let is_file = |rel: &str| {
+        repo.resolve_safe(Path::new(rel))
+            .is_ok_and(|abs| abs.is_file())
+    };
     // Contracts come after every record, so one that is also a record is not read twice.
     for contract in contracts {
-        let Ok(key) = repo.check_path(Path::new(&contract)) else { continue };
+        let Ok(key) = repo.check_path(Path::new(&contract)) else {
+            continue;
+        };
         if nodes.contains_key(&key) || !is_file(&contract) {
             continue;
         }
@@ -333,7 +459,11 @@ pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> {
                     nodes.entry(from).or_default().push(key);
                 }
             }
-            _ => diags.push(Diagnostic::Unresolved { from, field: field.into(), to }),
+            _ => diags.push(Diagnostic::Unresolved {
+                from,
+                field: field.into(),
+                to,
+            }),
         }
     }
     diags.extend(cycles(&nodes));
@@ -353,7 +483,10 @@ fn cycles(nodes: &BTreeMap<String, Vec<String>>) -> Vec<Diagnostic> {
         let mut stack: Vec<(String, usize)> = vec![(start.clone(), 0)];
         let mut path: Vec<String> = vec![start.clone()];
         while let Some((node, next)) = stack.last_mut() {
-            let Some(key) = nodes.get(node.as_str()).and_then(|targets| targets.get(*next)) else {
+            let Some(key) = nodes
+                .get(node.as_str())
+                .and_then(|targets| targets.get(*next))
+            else {
                 gray.insert(node.clone(), false);
                 stack.pop();
                 path.pop();
@@ -371,7 +504,9 @@ fn cycles(nodes: &BTreeMap<String, Vec<String>>) -> Vec<Diagnostic> {
                 }
                 Some(true) => {
                     if let Some(at) = path.iter().position(|p| p == key) {
-                        found.push(Diagnostic::Cycle { paths: path[at..].to_vec() });
+                        found.push(Diagnostic::Cycle {
+                            paths: path[at..].to_vec(),
+                        });
                     }
                 }
                 Some(false) => {}
@@ -380,7 +515,17 @@ fn cycles(nodes: &BTreeMap<String, Vec<String>>) -> Vec<Diagnostic> {
     }
     found
 }
-const STABLE: [&str; 9] = ["AGENTS.md", "project.md", "schema.json", "policy", "workflows", "commands", "hooks", "skills", "context"];
+const STABLE: [&str; 9] = [
+    "AGENTS.md",
+    "project.md",
+    "schema.json",
+    "policy",
+    "workflows",
+    "commands",
+    "hooks",
+    "skills",
+    "context",
+];
 pub fn bundle_snapshot(repo: &ContextRepo) -> Result<Vec<(String, Vec<u8>)>, DomainError> {
     let root = repo.resolve_safe(Path::new(""))?;
     let mut pending: Vec<String> = STABLE.iter().map(|s| (*s).to_owned()).collect();
@@ -400,14 +545,20 @@ pub fn bundle_snapshot(repo: &ContextRepo) -> Result<Vec<(String, Vec<u8>)>, Dom
         } else if kind.is_dir() {
             for entry in std::fs::read_dir(&abs).map_err(|_| DomainError::Internal)? {
                 let name = entry.map_err(|_| DomainError::Internal)?.file_name();
-                let name = name.to_str().ok_or_else(|| context("non-UTF-8 path in bundle"))?;
+                let name = name
+                    .to_str()
+                    .ok_or_else(|| context("non-UTF-8 path in bundle"))?;
                 if name.eq_ignore_ascii_case(".git") {
-                    return Err(DomainError::Context(format!("{rel}/{name}: .git in bundle")));
+                    return Err(DomainError::Context(format!(
+                        "{rel}/{name}: .git in bundle"
+                    )));
                 }
                 pending.push(format!("{rel}/{name}"));
             }
         } else {
-            return Err(DomainError::Context(format!("{rel}: not a file or directory")));
+            return Err(DomainError::Context(format!(
+                "{rel}: not a file or directory"
+            )));
         }
     }
     out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
