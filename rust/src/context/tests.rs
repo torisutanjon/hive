@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::*;
-use crate::storage::tests::{git, real_git};
+use crate::storage::tests::{git, real_git, INSIDE_GIT, OUTSIDE};
 use crate::storage::{ContextRepo, Git};
 
 fn manifest_dir() -> &'static Path { Path::new(env!("CARGO_MANIFEST_DIR")) }
@@ -167,4 +167,50 @@ fn catalog_absent_shelf_is_empty() {
     assert!(page.entries.is_empty());
     assert_eq!(page.next, None);
     assert!(render_index("tickets", &page).ends_with("End of catalog.\n"));
+}
+
+#[test]
+fn bounds_record_limit() {
+    let (dir, repo) = fixture("valid");
+    std::fs::write(dir.path().join("context/big.md"), "a".repeat(262_144)).unwrap();
+    assert_eq!(read_record(&repo, "context/big.md").unwrap().content.len(), 262_144);
+    std::fs::write(dir.path().join("context/big.md"), "a".repeat(262_145)).unwrap();
+    let err = read_record(&repo, "context/big.md").unwrap_err();
+    assert_eq!(err.to_string(), "record exceeds 262144 bytes");
+}
+
+#[test]
+fn bounds_page_limit() {
+    let (dir, repo) = fixture("valid");
+    fifty_one(dir.path());
+    let page = catalog(&repo, "tickets", None, Some(500)).unwrap();
+    assert_eq!(page.entries.len(), 50);
+    assert!(page.next.is_some());
+}
+
+#[test]
+fn bounds_paths_refused() {
+    let (dir, repo) = fixture("valid");
+    assert_eq!(read(&repo, "../x").unwrap_err().to_string(), OUTSIDE);
+    assert_eq!(read(&repo, ".GIT/config").unwrap_err().to_string(), INSIDE_GIT);
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("x.md"), record("x", "X")).unwrap();
+    std::os::unix::fs::symlink(other.path().join("x.md"), dir.path().join("context/out.md")).unwrap();
+    assert_eq!(read(&repo, "context/out.md").unwrap_err().to_string(), OUTSIDE);
+}
+
+#[test]
+fn bounds_yaml_alias_bomb() {
+    let (dir, repo) = fixture("valid");
+    let mut yaml = String::from("id: bomb\ntitle: Bomb\nsummary: Summary.\nstatus: active\n");
+    yaml.push_str("a: &a [\"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\"]\n");
+    for (prev, name) in "abcdefgh".chars().zip("bcdefghi".chars()) {
+        let refs = vec![format!("*{prev}"); 10].join(", ");
+        yaml.push_str(&format!("{name}: &{name} [{refs}]\n"));
+    }
+    yaml.push_str("x: *i\n");
+    std::fs::write(dir.path().join("context/bomb.md"), format!("---\n{yaml}---\nBody.\n")).unwrap();
+    let start = std::time::Instant::now();
+    assert!(catalog(&repo, "context", None, None).is_err());
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
 }
