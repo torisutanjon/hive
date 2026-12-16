@@ -207,7 +207,39 @@ pub fn read(repo: &ContextRepo, rel: &str) -> Result<ReadResult, DomainError> {
     let content = render_index(shelf, &catalog(repo, shelf, cursor, None)?);
     Ok(ReadResult { version: domain::sha256(content.as_bytes()), content })
 }
-pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainError> { todo!("HIVE-026") }
+#[derive(Deserialize)]
+struct WorkflowFile {
+    stages: Vec<StageDef>,
+}
+#[derive(Deserialize)]
+struct StageDef {
+    id: String,
+    contract: String,
+    #[serde(default)]
+    next: Vec<String>,
+}
+pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainError> {
+    if workflow.is_empty() || !workflow.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err(context("invalid workflow name"));
+    }
+    let rel = format!("workflows/{workflow}/workflow.yaml");
+    let yaml = metadata_yaml(&rel, &read_bytes(repo, &rel)?)?.ok_or(DomainError::Internal)?;
+    let wf: WorkflowFile = parse(&rel, &yaml)?;
+    if wf.stages.is_empty() {
+        return Err(DomainError::Context(format!("{rel}: no stages")));
+    }
+    let mut out: Vec<Stage> = Vec::new();
+    for def in wf.stages {
+        if out.iter().any(|s| s.id == def.id) {
+            return Err(DomainError::Context(format!("{rel}: duplicate stage {}", def.id)));
+        }
+        if !repo.resolve_safe(Path::new(&def.contract)).is_ok_and(|abs| abs.is_file()) {
+            return Err(DomainError::Context(format!("{rel}: stage {} contract {} not found", def.id, def.contract)));
+        }
+        out.push(Stage { id: def.id, contract: def.contract, next: def.next });
+    }
+    Ok(out)
+}
 pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> { todo!("HIVE-026") }
 pub fn bundle_snapshot(repo: &ContextRepo) -> Result<Vec<(String, Vec<u8>)>, DomainError> { todo!("HIVE-026") }
 pub fn bundle_digest(snapshot: &[(String, Vec<u8>)]) -> String { todo!("HIVE-026") }
