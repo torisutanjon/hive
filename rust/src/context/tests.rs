@@ -240,3 +240,67 @@ fn stages_bad_name_refused() {
     assert!(stages(&repo, "../x").is_err());
     assert!(stages(&repo, "").is_err());
 }
+
+#[test]
+fn validate_accepts_valid_and_seed() {
+    let (_v, valid) = fixture("valid");
+    assert!(validate(&valid).is_ok());
+    let (_s, seed) = bundle("seed");
+    assert!(validate(&seed).is_ok());
+}
+
+#[test]
+fn validate_dangling() {
+    let (_d, repo) = fixture("dangling");
+    assert_eq!(
+        validate(&repo),
+        Err(vec![Diagnostic::Unresolved {
+            from: "policy/PROJECT.md".into(),
+            field: "requires".into(),
+            to: "context/missing.md".into(),
+        }])
+    );
+}
+
+#[test]
+fn validate_self_loop() {
+    let (_d, repo) = fixture("self-loop");
+    assert_eq!(validate(&repo), Err(vec![Diagnostic::SelfLoop { path: "specs/a.md".into() }]));
+}
+
+#[test]
+fn validate_cycle() {
+    let (_d, repo) = fixture("cycle");
+    assert_eq!(
+        validate(&repo),
+        Err(vec![Diagnostic::Cycle {
+            paths: vec!["specs/a.md".into(), "specs/b.md".into(), "specs/c.md".into()],
+        }])
+    );
+}
+
+#[test]
+fn validate_unknown_next() {
+    let (dir, repo) = fixture("valid");
+    let wf = dir.path().join("workflows/standard/workflow.yaml");
+    let text = std::fs::read_to_string(&wf).unwrap();
+    std::fs::write(&wf, text.replace("next: [02-plan]", "next: [09-nope]")).unwrap();
+    assert_eq!(
+        validate(&repo),
+        Err(vec![Diagnostic::Unresolved {
+            from: "workflows/standard/workflow.yaml".into(),
+            field: "next".into(),
+            to: "09-nope".into(),
+        }])
+    );
+}
+
+#[test]
+fn validate_shadowed_index() {
+    let (dir, repo) = fixture("valid");
+    std::fs::write(dir.path().join("policy/INDEX.md"), "x").unwrap();
+    assert_eq!(
+        validate(&repo),
+        Err(vec![Diagnostic::ShadowedIndex { path: "policy/INDEX.md".into() }])
+    );
+}
