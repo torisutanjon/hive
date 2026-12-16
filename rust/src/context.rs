@@ -2,8 +2,18 @@
 #![cfg_attr(not(test), allow(dead_code))] // wired by HIVE-042
 #![allow(unused_variables)] // skeleton only; removed in Task 7.1
 
-use crate::domain::{DomainError, ReadResult};
-use crate::storage::ContextRepo;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+
+use regex::Regex;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::config;
+use crate::domain::{self, DomainError, ReadResult, context};
+use crate::storage::{ContextRepo, StorageError};
+use crate::workflow::FRONT;
 
 pub const RECORD_LIMIT: u64 = 256 * 1024;
 pub const PAGE_MAX: usize = 50;
@@ -24,15 +34,186 @@ pub enum Diagnostic {
     Invalid { path: String, message: String },
 }
 
-pub fn read_record(repo: &ContextRepo, rel: &str) -> Result<ReadResult, DomainError> { todo!("HIVE-026") }
-pub fn catalog(repo: &ContextRepo, shelf: &str, cursor: Option<&str>, limit: Option<usize>) -> Result<Page, DomainError> { todo!("HIVE-026") }
-pub fn render_index(shelf: &str, page: &Page) -> String { todo!("HIVE-026") }
-pub fn read(repo: &ContextRepo, rel: &str) -> Result<ReadResult, DomainError> { todo!("HIVE-026") }
+const TEXT_MAX: usize = 200;
+
+#[derive(Deserialize)]
+struct Meta {
+    id: String,
+    title: String,
+    summary: String,
+    status: String,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    links: Vec<String>,
+}
+
+fn read_bytes(repo: &ContextRepo, rel: &str) -> Result<Vec<u8>, DomainError> {
+    let abs = repo.resolve_safe(Path::new(rel))?;
+    let io = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => context("not found"),
+        _ => DomainError::Internal,
+    };
+    // Checked before opening: opening a FIFO would block.
+    if !std::fs::metadata(&abs).map_err(io)?.is_file() {
+        return Err(context("not a file"));
+    }
+    let mut buf = Vec::new();
+    File::open(&abs).map_err(io)?.take(RECORD_LIMIT + 1).read_to_end(&mut buf).map_err(io)?;
+    if buf.len() as u64 > RECORD_LIMIT {
+        return Err(DomainError::Context(format!("record exceeds {RECORD_LIMIT} bytes")));
+    }
+    Ok(buf)
+}
+
+/// `.yaml` → the whole text; otherwise the FRONT capture (CRLF→LF first), None without frontmatter.
+fn metadata_yaml(rel: &str, bytes: &[u8]) -> Result<Option<String>, DomainError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| DomainError::Context(format!("{rel}: not UTF-8")))?;
+    if rel.ends_with(".yaml") {
+        return Ok(Some(text.to_owned()));
+    }
+    let front = Regex::new(FRONT).map_err(|_| DomainError::Internal)?;
+    Ok(front.captures(&text.replace("\r\n", "\n")).map(|c| c[1].to_owned()))
+}
+
+fn parse<T: DeserializeOwned>(rel: &str, yaml: &str) -> Result<T, DomainError> {
+    // The serde error is dropped: it quotes the source.
+    serde_saphyr::from_str_with_options(yaml, config::yaml_options())
+        .map_err(|_| DomainError::Context(format!("{rel}: metadata is not valid YAML")))
+}
+
+fn meta(repo: &ContextRepo, rel: &str) -> Result<Meta, DomainError> {
+    let invalid = |message: &str| DomainError::Context(format!("{rel}: {message}"));
+    let yaml = metadata_yaml(rel, &read_bytes(repo, rel)?)?.ok_or_else(|| invalid("missing frontmatter"))?;
+    let m: Meta = parse(rel, &yaml)?;
+    if m.id.is_empty() || m.id.len() > 128 || m.id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("invalid id"));
+    }
+    if [&m.title, &m.summary, &m.status].iter().any(|f| f.trim().is_empty()) {
+        return Err(invalid("missing title, summary or status"));
+    }
+    Ok(m)
+}
+
+/// Record paths of a shelf, '/'-joined, repo-relative.
+fn records(repo: &ContextRepo, shelf: &str) -> Result<Vec<String>, DomainError> {
+    if !SHELVES.contains(&shelf) {
+        return Err(context("unknown shelf"));
+    }
+    match repo.resolve_safe(Path::new(shelf)) {
+        Ok(_) => {}
+        Err(StorageError::NotFound) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    }
+    let is_file = |rel: &String| repo.resolve_safe(Path::new(rel)).is_ok_and(|abs| abs.is_file());
+    let mut out = Vec::new();
+    for domain::Entry { name, kind } in domain::list(repo, shelf)? {
+        let file = kind == domain::EntryKind::File;
+        let rel = match shelf {
+            "commands" => (file && name.ends_with(".yaml")).then(|| format!("{shelf}/{name}")),
+            "skills" => (!file).then(|| format!("{shelf}/{name}/SKILL.md")).filter(is_file),
+            "workflows" => (!file).then(|| format!("{shelf}/{name}/workflow.yaml")).filter(is_file),
+            _ => (file && name.ends_with(".md") && !name.eq_ignore_ascii_case("INDEX.md"))
+                .then(|| format!("{shelf}/{name}")),
+        };
+        out.extend(rel);
+    }
+    Ok(out)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Strict lowercase hex, even length, at most 256 chars.
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    if s.len() > 256 || s.len() % 2 != 0 {
+        return None;
+    }
+    s.as_bytes().chunks(2).map(|p| Some(digit(p[0])? << 4 | digit(p[1])?)).collect()
+}
+
+/// Keeps a frontmatter value from faking an entry or a `Next page:` line.
+fn one_line(s: &str, max: usize) -> String {
+    s.chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .take(max)
+        .collect()
+}
+
+pub fn read_record(repo: &ContextRepo, rel: &str) -> Result<ReadResult, DomainError> {
+    let bytes = read_bytes(repo, rel)?;
+    Ok(ReadResult {
+        version: domain::sha256(&bytes),
+        content: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+pub fn catalog(repo: &ContextRepo, shelf: &str, cursor: Option<&str>, limit: Option<usize>) -> Result<Page, DomainError> {
+    let after = match cursor {
+        Some(c) => unhex(c).ok_or_else(|| context("invalid cursor"))?,
+        None => Vec::new(),
+    };
+    let mut entries = Vec::new();
+    for rel in records(repo, shelf)? {
+        let m = meta(repo, &rel)?;
+        entries.push(CatalogEntry { id: m.id, title: m.title, summary: m.summary, status: m.status, r#ref: rel });
+    }
+    entries.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
+    if let Some([a, b]) = entries.windows(2).find(|w| w[0].id == w[1].id) {
+        return Err(DomainError::Context(format!("{} and {}: duplicate id", a.r#ref, b.r#ref)));
+    }
+    entries.retain(|e| e.id.as_bytes() > after.as_slice());
+    let n = limit.unwrap_or(PAGE_MAX).clamp(1, PAGE_MAX);
+    let next = (entries.len() > n).then(|| hex(entries[n - 1].id.as_bytes()));
+    entries.truncate(n);
+    Ok(Page { entries, next })
+}
+pub fn render_index(shelf: &str, page: &Page) -> String {
+    let mut text = format!("# {shelf} catalog\n\n");
+    for e in &page.entries {
+        text.push_str(&format!(
+            "- {} — {} ({}): {} → {}\n",
+            one_line(&e.id, usize::MAX),
+            one_line(&e.title, TEXT_MAX),
+            one_line(&e.status, usize::MAX),
+            one_line(&e.summary, TEXT_MAX),
+            one_line(&e.r#ref, usize::MAX),
+        ));
+    }
+    text.push('\n');
+    match &page.next {
+        Some(c) => text.push_str(&format!("Next page: {shelf}/INDEX.md?cursor={c}\n")),
+        None => text.push_str("End of catalog.\n"),
+    }
+    text
+}
+pub fn read(repo: &ContextRepo, rel: &str) -> Result<ReadResult, DomainError> {
+    let (path, query) = match rel.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rel, None),
+    };
+    let Some(shelf) = path.strip_suffix("/INDEX.md").filter(|s| SHELVES.contains(s)) else {
+        return read_record(repo, rel);
+    };
+    let cursor = match query {
+        None => None,
+        Some(q) => Some(q.strip_prefix("cursor=").ok_or_else(|| context("invalid cursor"))?),
+    };
+    let content = render_index(shelf, &catalog(repo, shelf, cursor, None)?);
+    Ok(ReadResult { version: domain::sha256(content.as_bytes()), content })
+}
 pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainError> { todo!("HIVE-026") }
 pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> { todo!("HIVE-026") }
 pub fn bundle_snapshot(repo: &ContextRepo) -> Result<Vec<(String, Vec<u8>)>, DomainError> { todo!("HIVE-026") }
 pub fn bundle_digest(snapshot: &[(String, Vec<u8>)]) -> String { todo!("HIVE-026") }
-pub fn approx_tokens(bytes: &[u8]) -> usize { todo!("HIVE-026") }
+pub fn approx_tokens(bytes: &[u8]) -> usize {
+    bytes.len().div_ceil(4)
+}
 
 #[cfg(test)]
 mod tests;
