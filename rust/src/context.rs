@@ -380,8 +380,51 @@ fn cycles(nodes: &BTreeMap<String, Vec<String>>) -> Vec<Diagnostic> {
     }
     found
 }
-pub fn bundle_snapshot(repo: &ContextRepo) -> Result<Vec<(String, Vec<u8>)>, DomainError> { todo!("HIVE-026") }
-pub fn bundle_digest(snapshot: &[(String, Vec<u8>)]) -> String { todo!("HIVE-026") }
+const STABLE: [&str; 9] = ["AGENTS.md", "project.md", "schema.json", "policy", "workflows", "commands", "hooks", "skills", "context"];
+pub fn bundle_snapshot(repo: &ContextRepo) -> Result<Vec<(String, Vec<u8>)>, DomainError> {
+    let root = repo.resolve_safe(Path::new(""))?;
+    let mut pending: Vec<String> = STABLE.iter().map(|s| (*s).to_owned()).collect();
+    let mut out = Vec::new();
+    while let Some(rel) = pending.pop() {
+        let abs = root.join(&rel);
+        let kind = match std::fs::symlink_metadata(&abs) {
+            Ok(m) => m.file_type(),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err(DomainError::Internal),
+        };
+        if kind.is_symlink() {
+            return Err(DomainError::Context(format!("{rel}: symlink in bundle")));
+        } else if kind.is_file() {
+            let bytes = read_bytes(repo, &rel)?;
+            out.push((rel, bytes));
+        } else if kind.is_dir() {
+            for entry in std::fs::read_dir(&abs).map_err(|_| DomainError::Internal)? {
+                let name = entry.map_err(|_| DomainError::Internal)?.file_name();
+                let name = name.to_str().ok_or_else(|| context("non-UTF-8 path in bundle"))?;
+                if name.eq_ignore_ascii_case(".git") {
+                    return Err(DomainError::Context(format!("{rel}/{name}: .git in bundle")));
+                }
+                pending.push(format!("{rel}/{name}"));
+            }
+        } else {
+            return Err(DomainError::Context(format!("{rel}: not a file or directory")));
+        }
+    }
+    out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(out)
+}
+pub fn bundle_digest(snapshot: &[(String, Vec<u8>)]) -> String {
+    let mut refs: Vec<&(String, Vec<u8>)> = snapshot.iter().collect();
+    refs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut buf = Vec::new();
+    for (path, bytes) in refs {
+        buf.extend_from_slice(path.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(domain::sha256(bytes).as_bytes());
+        buf.push(b'\n');
+    }
+    domain::sha256(&buf)
+}
 pub fn approx_tokens(bytes: &[u8]) -> usize {
     bytes.len().div_ceil(4)
 }
