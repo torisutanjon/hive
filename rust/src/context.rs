@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), allow(dead_code))] // wired by HIVE-042
 #![allow(unused_variables)] // skeleton only; removed in Task 7.1
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -240,7 +241,145 @@ pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainEr
     }
     Ok(out)
 }
-pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> { todo!("HIVE-026") }
+#[derive(Deserialize, Default)]
+struct Edges {
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    links: Vec<String>,
+}
+/// An edge as written: `(from, field, to, required)`.
+type Edge = (String, &'static str, String, bool);
+fn declared(from: &str, requires: Vec<String>, links: Vec<String>) -> impl Iterator<Item = Edge> {
+    let requires = requires.into_iter().map(|to| ("requires", to, true));
+    let links = links.into_iter().map(|to| ("links", to, false));
+    requires.chain(links).map(move |(field, to, required)| (from.to_owned(), field, to, required))
+}
+pub fn validate(repo: &ContextRepo) -> Result<(), Vec<Diagnostic>> {
+    let invalid = |path: &str, message: String| Diagnostic::Invalid { path: path.to_owned(), message };
+    let mut diags = Vec::new();
+    // node → normalized required targets
+    let mut nodes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut contracts = Vec::new();
+    for shelf in SHELVES {
+        // An absent or unreadable shelf is left to `records`.
+        for entry in domain::list(repo, shelf).unwrap_or_default() {
+            if entry.name.eq_ignore_ascii_case("INDEX.md") {
+                diags.push(Diagnostic::ShadowedIndex { path: format!("{shelf}/{}", entry.name) });
+            }
+        }
+        let rels = records(repo, shelf).unwrap_or_else(|e| {
+            diags.push(invalid(shelf, e.to_string()));
+            Vec::new()
+        });
+        let mut ids = BTreeSet::new();
+        for rel in rels {
+            match meta(repo, &rel) {
+                Ok(m) => {
+                    if !ids.insert(m.id) {
+                        diags.push(invalid(&rel, "duplicate id".into()));
+                    }
+                    nodes.entry(rel.clone()).or_default();
+                    edges.extend(declared(&rel, m.requires, m.links));
+                }
+                Err(e) => diags.push(invalid(&rel, e.to_string())),
+            }
+            if shelf != "workflows" {
+                continue;
+            }
+            let wf = read_bytes(repo, &rel)
+                .and_then(|bytes| metadata_yaml(&rel, &bytes)?.ok_or(DomainError::Internal))
+                .and_then(|yaml| parse::<WorkflowFile>(&rel, &yaml));
+            let wf = match wf {
+                Ok(wf) => wf,
+                Err(e) => {
+                    diags.push(invalid(&rel, e.to_string()));
+                    continue;
+                }
+            };
+            let stage_ids: BTreeSet<&str> = wf.stages.iter().map(|s| s.id.as_str()).collect();
+            for stage in &wf.stages {
+                edges.push((rel.clone(), "contract", stage.contract.clone(), true));
+                contracts.push(stage.contract.clone());
+                for to in stage.next.iter().filter(|to| !stage_ids.contains(to.as_str())) {
+                    diags.push(Diagnostic::Unresolved { from: rel.clone(), field: "next".into(), to: to.clone() });
+                }
+            }
+        }
+    }
+    let is_file = |rel: &str| repo.resolve_safe(Path::new(rel)).is_ok_and(|abs| abs.is_file());
+    // Contracts come after every record, so one that is also a record is not read twice.
+    for contract in contracts {
+        let Ok(key) = repo.check_path(Path::new(&contract)) else { continue };
+        if nodes.contains_key(&key) || !is_file(&contract) {
+            continue;
+        }
+        let found = read_bytes(repo, &key)
+            .and_then(|bytes| metadata_yaml(&key, &bytes))
+            .and_then(|yaml| yaml.map_or_else(|| Ok(Edges::default()), |yaml| parse(&key, &yaml)));
+        match found {
+            Ok(found) => edges.extend(declared(&key, found.requires, found.links)),
+            Err(e) => diags.push(invalid(&key, e.to_string())),
+        }
+        nodes.insert(key, Vec::new());
+    }
+    for (from, field, to, required) in edges {
+        match repo.check_path(Path::new(&to)) {
+            Ok(key) if is_file(&to) => {
+                if required && key == from {
+                    diags.push(Diagnostic::SelfLoop { path: from });
+                } else if required {
+                    nodes.entry(from).or_default().push(key);
+                }
+            }
+            _ => diags.push(Diagnostic::Unresolved { from, field: field.into(), to }),
+        }
+    }
+    diags.extend(cycles(&nodes));
+    diags.sort();
+    diags.dedup();
+    if diags.is_empty() { Ok(()) } else { Err(diags) }
+}
+/// Iterative depth-first walk. A node is absent (white), `true` (gray, on the path) or `false` (black).
+fn cycles(nodes: &BTreeMap<String, Vec<String>>) -> Vec<Diagnostic> {
+    let mut found = Vec::new();
+    let mut gray: BTreeMap<String, bool> = BTreeMap::new();
+    for start in nodes.keys() {
+        if gray.contains_key(start) {
+            continue;
+        }
+        gray.insert(start.clone(), true);
+        let mut stack: Vec<(String, usize)> = vec![(start.clone(), 0)];
+        let mut path: Vec<String> = vec![start.clone()];
+        while let Some((node, next)) = stack.last_mut() {
+            let Some(key) = nodes.get(node.as_str()).and_then(|targets| targets.get(*next)) else {
+                gray.insert(node.clone(), false);
+                stack.pop();
+                path.pop();
+                continue;
+            };
+            *next += 1;
+            if !nodes.contains_key(key) {
+                continue;
+            }
+            match gray.get(key) {
+                None => {
+                    gray.insert(key.clone(), true);
+                    stack.push((key.clone(), 0));
+                    path.push(key.clone());
+                }
+                Some(true) => {
+                    if let Some(at) = path.iter().position(|p| p == key) {
+                        found.push(Diagnostic::Cycle { paths: path[at..].to_vec() });
+                    }
+                }
+                Some(false) => {}
+            }
+        }
+    }
+    found
+}
 pub fn bundle_snapshot(repo: &ContextRepo) -> Result<Vec<(String, Vec<u8>)>, DomainError> { todo!("HIVE-026") }
 pub fn bundle_digest(snapshot: &[(String, Vec<u8>)]) -> String { todo!("HIVE-026") }
 pub fn approx_tokens(bytes: &[u8]) -> usize {
