@@ -33,49 +33,61 @@ export class ConfigError extends Error {
   override name = 'ConfigError';
 }
 
+function checkContextDir(contextDir: string | undefined, problems: string[]): string | undefined {
+  if (!contextDir) {
+    problems.push('HIVE_CONTEXT_DIR: required');
+    return undefined;
+  }
+  if (!statSync(contextDir, { throwIfNoEntry: false })?.isDirectory()) {
+    problems.push('HIVE_CONTEXT_DIR: not an existing directory');
+    return undefined;
+  }
+  if (!statSync(join(contextDir, '.git'), { throwIfNoEntry: false })) {
+    problems.push('HIVE_CONTEXT_DIR: not a git repository (no .git)');
+    return undefined;
+  }
+  return readTicketKey(contextDir, problems);
+}
+
+function checkTokens(raw: string | undefined, problems: string[]): Record<string, unknown> {
+  if (!raw) {
+    problems.push('HIVE_TOKENS: required');
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // never surface the parse error: V8 echoes the input
+    problems.push('HIVE_TOKENS: not valid JSON');
+    return {};
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
+    problems.push('HIVE_TOKENS: must be a JSON object with at least one token');
+    return {};
+  }
+  const tokens = parsed as Record<string, unknown>;
+  Object.entries(tokens).forEach(([token, value], idx) => {
+    const i = idx + 1;
+    if (token.length < 32) problems.push(`HIVE_TOKENS: token #${i} is shorter than 32 characters`);
+    const d = value as Partial<Developer> | null;
+    const ok =
+      typeof d === 'object' &&
+      d !== null &&
+      typeof d.name === 'string' &&
+      d.name !== '' &&
+      typeof d.email === 'string' &&
+      d.email.includes('@');
+    if (!ok) problems.push(`HIVE_TOKENS: entry #${i} needs a name and an email`);
+  });
+  return tokens;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const problems: string[] = [];
-
-  let ticketKey: string | undefined;
   const contextDir = env.HIVE_CONTEXT_DIR;
-  if (!contextDir) problems.push('HIVE_CONTEXT_DIR: required');
-  else if (!statSync(contextDir, { throwIfNoEntry: false })?.isDirectory()) {
-    problems.push('HIVE_CONTEXT_DIR: not an existing directory');
-  } else if (!statSync(join(contextDir, '.git'), { throwIfNoEntry: false })) {
-    problems.push('HIVE_CONTEXT_DIR: not a git repository (no .git)');
-  } else ticketKey = readTicketKey(contextDir, problems);
-
-  let tokens: Record<string, unknown> = {};
-  if (!env.HIVE_TOKENS) problems.push('HIVE_TOKENS: required');
-  else {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(env.HIVE_TOKENS);
-    } catch {
-      // never surface the parse error: V8 echoes the input
-      problems.push('HIVE_TOKENS: not valid JSON');
-    }
-    if (parsed !== undefined) {
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
-        problems.push('HIVE_TOKENS: must be a JSON object with at least one token');
-      } else {
-        tokens = parsed as Record<string, unknown>;
-        Object.entries(tokens).forEach(([token, value], idx) => {
-          const i = idx + 1;
-          if (token.length < 32) problems.push(`HIVE_TOKENS: token #${i} is shorter than 32 characters`);
-          const d = value as Partial<Developer> | null;
-          const ok =
-            typeof d === 'object' &&
-            d !== null &&
-            typeof d.name === 'string' &&
-            d.name !== '' &&
-            typeof d.email === 'string' &&
-            d.email.includes('@');
-          if (!ok) problems.push(`HIVE_TOKENS: entry #${i} needs a name and an email`);
-        });
-      }
-    }
-  }
+  const ticketKey = checkContextDir(contextDir, problems);
+  const tokens = checkTokens(env.HIVE_TOKENS, problems);
 
   const port = Number(env.PORT);
   if (!/^\d+$/.test(env.PORT ?? '') || port < 1 || port > 65535) {

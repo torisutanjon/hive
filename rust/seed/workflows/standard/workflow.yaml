@@ -1,0 +1,25 @@
+id: standard
+title: Standard workflow
+summary: Seven stages from intake to handoff.
+status: active
+stages:
+  - id: 01-intake
+    contract: workflows/standard/01-intake/STAGE.md
+    next: [02-plan]
+  - id: 02-plan
+    contract: workflows/standard/02-plan/STAGE.md
+    next: [03-test]
+  - id: 03-test
+    contract: workflows/standard/03-test/STAGE.md
+    next: [04-implement]
+  - id: 04-implement
+    contract: workflows/standard/04-implement/STAGE.md
+    next: [05-verify]
+  - id: 05-verify
+    contract: workflows/standard/05-verify/STAGE.md
+    next: [06-review]
+  - id: 06-review
+    contract: workflows/standard/06-review/STAGE.md
+    next: [07-handoff]
+  - id: 07-handoff
+    contract: workflows/standard/07-handoff/STAGE.md
