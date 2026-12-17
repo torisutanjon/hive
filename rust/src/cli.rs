@@ -290,6 +290,7 @@ fn hook_reply(adapter: &str) -> Reply {
         payload: &payload,
         site: hook_site(),
         receipt: None,
+        state_dir: state_dir().map_err(DomainError::Context),
     };
     match hooks::dispatch(inputs) {
         Ok(eval) => hooks::reply(&eval.decision),

@@ -1,4 +1,8 @@
+use tempfile::TempDir;
+
 use super::*;
+use crate::storage::Git;
+use crate::storage::tests::real_git;
 
 fn fixture(name: &str) -> Vec<u8> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks");
@@ -781,4 +785,139 @@ fn guard_matches_v1_rows() {
             .is_ok_and(|event| guard::decide(&event, &hands).is_ok());
         assert_eq!(got, allow, "{name}");
     }
+}
+
+struct Fix {
+    _dirs: [TempDir; 3],
+    ctx_root: PathBuf,
+    app_root: PathBuf,
+    state_dir: PathBuf,
+}
+
+impl Fix {
+    fn new(policy: &str, commands: &[(&str, String)]) -> Fix {
+        let dirs: [TempDir; 3] = std::array::from_fn(|_| tempfile::tempdir().expect("tempdir"));
+        let [ctx_root, app_root, state_dir] =
+            std::array::from_fn(|i| dirs[i].path().canonicalize().expect("canonical"));
+        std::fs::create_dir(ctx_root.join("hooks")).expect("mkdir hooks");
+        std::fs::write(ctx_root.join("hooks/policy.yaml"), policy).expect("policy");
+        std::fs::create_dir(ctx_root.join("commands")).expect("mkdir commands");
+        for (id, def) in commands {
+            std::fs::write(ctx_root.join(format!("commands/{id}.yaml")), def).expect("command");
+        }
+        let init = std::process::Command::new(real_git())
+            .args(["init", "-q"])
+            .current_dir(&app_root)
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        Fix {
+            _dirs: dirs,
+            ctx_root,
+            app_root,
+            state_dir,
+        }
+    }
+
+    fn repo(&self) -> ContextRepo {
+        ContextRepo::new(Git {
+            program: real_git().into_os_string(),
+            root: self.ctx_root.clone(),
+        })
+        .expect("context repo")
+    }
+
+    fn receipt(&self) -> TrustReceipt {
+        let snapshot = context::bundle_snapshot(&self.repo()).expect("snapshot");
+        TrustReceipt {
+            project_id: "proj".into(),
+            bundle_hash: bundle_digest(&snapshot),
+        }
+    }
+
+    fn inputs<'a>(&self, payload: &'a [u8], receipt: Option<&'a TrustReceipt>) -> Inputs<'a> {
+        Inputs {
+            adapter: Adapter::Claude,
+            payload,
+            site: Ok(Site {
+                ctx: self.repo(),
+                ctx_root: self.ctx_root.clone(),
+                app_root: self.app_root.clone(),
+                project_id: Some("proj".into()),
+            }),
+            receipt,
+            state_dir: Ok(self.state_dir.clone()),
+        }
+    }
+}
+
+fn cmd(id: &str, script: &str, timeout: u64) -> String {
+    let script = serde_json::to_string(script).expect("script");
+    format!(
+        "schema_version: 1\nid: \"{id}\"\nexecutable: \"/bin/sh\"\nargv: [\"-c\", {script}]\ntimeout_seconds: {timeout}\nmax_output_bytes: 4096\nallowed_stages: []\n"
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_policy_stops_at_first_deny_in_order() {
+    let mut policy = String::from(
+        "version: 1\nmode: strict\nhandlers:\n  - id: \"guard\"\n    builtin: \"guard_tool\"\n    blocking: true\n",
+    );
+    for id in ["a", "b", "c"] {
+        policy.push_str(&format!(
+            "  - id: \"{id}\"\n    command: \"{id}\"\n    blocking: true\n"
+        ));
+    }
+    let fix = Fix::new(
+        &policy,
+        &[
+            ("a", cmd("a", r#"printf '{"decision":"allow"}'"#, 5)),
+            ("b", cmd("b", r#"printf '{"decision":"deny"}'"#, 5)),
+            (
+                "c",
+                cmd("c", r#"touch c-ran; printf '{"decision":"allow"}'"#, 5),
+            ),
+        ],
+    );
+    let receipt = fix.receipt();
+    let payload = fixture("claude-read.json");
+    let eval = dispatch(fix.inputs(&payload, Some(&receipt))).expect("dispatch");
+    assert_eq!(
+        eval.decision,
+        HookDecision::Deny {
+            reason: "Hive: handler b denied".into()
+        }
+    );
+    assert_eq!(eval.invoked, ["guard", "a", "b"]);
+    let log =
+        std::fs::read_to_string(fix.state_dir.join("proj/hooks/log.jsonl")).expect("log.jsonl");
+    let last: serde_json::Value =
+        serde_json::from_str(log.lines().last().expect("line")).expect("json");
+    assert_eq!(last["invoked"], serde_json::json!(["guard", "a", "b"]));
+    assert!(!fix.app_root.join("c-ran").exists());
+}
+
+#[test]
+fn project_key_falls_back_to_ctx_hash() {
+    let root = Path::new("/ctx");
+    assert_eq!(state::project_key(Some("proj"), root), "proj");
+    let key = state::project_key(None, root);
+    assert_eq!(
+        key,
+        format!("ctx-{}", &crate::domain::sha256(b"/ctx")[..16])
+    );
+}
+
+#[test]
+fn log_line_has_no_paths() {
+    let fix = Fix::new(
+        "version: 1\nmode: strict\nhandlers:\n  - id: \"guard\"\n    builtin: \"guard_tool\"\n    blocking: true\n",
+        &[],
+    );
+    let payload = fixture("claude-edit.json");
+    dispatch(fix.inputs(&payload, None)).expect("dispatch");
+    let log =
+        std::fs::read_to_string(fix.state_dir.join("proj/hooks/log.jsonl")).expect("log.jsonl");
+    assert!(log.contains("\"deny\"") && !log.contains("/p"), "{log}");
 }

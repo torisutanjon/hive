@@ -59,6 +59,9 @@ pub struct Prepared {
     pub timeout: Duration,
     pub max_output_bytes: u64,
     pub def_hash: String,
+    pub stdin: Option<Vec<u8>>,
+    /// Set only by Hive, applied after `env`.
+    pub extra_env: Vec<(String, String)>,
 }
 
 const MAX_ARGV_ITEMS: usize = 64;
@@ -151,6 +154,12 @@ pub fn prepare(def: Def, stage: &str, app_root: &Path) -> Result<Prepared, Comma
     if !def.allowed_stages.iter().any(|s| s == stage) {
         return Err(CommandError::StageNotAllowed);
     }
+    prepare_at(def, app_root)
+}
+
+/// No stage check: hooks have no stage; hooks/policy.yaml is the allowlist.
+pub(crate) fn prepare_at(def: Def, app_root: &Path) -> Result<Prepared, CommandError> {
+    validate(&def)?;
     let cwd = storage::resolve_safe(app_root, Path::new(&def.cwd))
         .map_err(|_| CommandError::CwdEscapes)?;
     if !cwd.is_dir() {
@@ -170,6 +179,8 @@ pub fn prepare(def: Def, stage: &str, app_root: &Path) -> Result<Prepared, Comma
         env,
         timeout: Duration::from_secs(def.timeout_seconds),
         max_output_bytes: def.max_output_bytes,
+        stdin: None,
+        extra_env: vec![],
     })
 }
 
@@ -300,14 +311,19 @@ fn leader_exited(pid: u32) -> bool {
 #[cfg(unix)]
 pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
     use rustix::process::Signal;
+    use std::io::Write;
     use std::os::unix::process::CommandExt;
 
     let spawned = Command::new(&p.executable)
         .args(&p.argv)
         .env_clear()
         .envs(p.env.iter().map(|(k, v)| (k, v)))
+        .envs(p.extra_env.iter().map(|(k, v)| (k, v)))
         .current_dir(&p.cwd)
-        .stdin(Stdio::null())
+        .stdin(match p.stdin {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -333,6 +349,13 @@ pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
         std::thread::spawn(move || drain(e, b, w, d));
     }
     drop(done_tx);
+    if let Some((mut pipe, bytes)) = child.stdin.take().zip(p.stdin.clone()) {
+        // ponytail: writer thread is detached if the child never reads; EPIPE ends it once
+        // the child exits
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
+    }
 
     let pid = child.id();
     let deadline = Instant::now() + p.timeout;

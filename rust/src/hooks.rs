@@ -2,15 +2,17 @@
 #![allow(dead_code)] // removed in 4.2
 
 mod guard;
+mod state;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
-use crate::commands::valid_id;
+use crate::commands::{self, Outcome, valid_id};
 use crate::config;
 use crate::context::{self, bundle_digest};
 use crate::domain::DomainError;
@@ -328,6 +330,7 @@ pub struct Inputs<'a> {
     pub payload: &'a [u8],
     pub site: Result<Site, DomainError>,
     pub receipt: Option<&'a TrustReceipt>,
+    pub state_dir: Result<PathBuf, DomainError>,
 }
 
 pub fn dispatch(i: Inputs) -> Result<Evaluation, DomainError> {
@@ -335,7 +338,12 @@ pub fn dispatch(i: Inputs) -> Result<Evaluation, DomainError> {
     let site = i.site?;
     let snapshot = context::bundle_snapshot(&site.ctx)?;
     let policy = load_policy(&snapshot)?;
-    Ok(evaluate(
+    let hooks_dir = state::hooks_dir(
+        &i.state_dir?,
+        &state::project_key(site.project_id.as_deref(), &site.ctx_root),
+        &[&site.ctx_root, &site.app_root],
+    )?;
+    let eval = evaluate(
         &policy,
         &event,
         &Run {
@@ -347,7 +355,9 @@ pub fn dispatch(i: Inputs) -> Result<Evaluation, DomainError> {
             payload: i.payload,
             child_env: vec![],
         },
-    ))
+    );
+    state::append_log(&hooks_dir, &event, &eval);
+    Ok(eval)
 }
 
 pub(crate) struct Run<'a> {
@@ -427,6 +437,47 @@ fn run_command(id: &str, command: &str, run: &Run) -> Verdict {
     if !trusted {
         return Verdict::Gap(Failure::NoTrust);
     }
-    let _ = (id, command);
-    Verdict::Gap(Failure::Exec)
+    let Ok(def) = commands::load_in(run.snapshot, command) else {
+        return Verdict::Gap(Failure::Exec);
+    };
+    let Ok(mut p) = commands::prepare_at(def, run.app_root) else {
+        return Verdict::Gap(Failure::Exec);
+    };
+    p.stdin = Some(run.payload.to_vec());
+    p.extra_env = run.child_env.clone();
+    let r = commands::execute(&p, &AtomicBool::new(false));
+    match r.outcome {
+        Outcome::Passed => parse_reply(id, &r.stdout),
+        _ => Verdict::Gap(Failure::Exec),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Answer {
+    Allow,
+    Deny,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandlerReply {
+    decision: Answer,
+}
+
+fn parse_reply(id: &str, stdout: &[u8]) -> Verdict {
+    let text = stdout.trim_ascii();
+    // serde also reads a struct from an array; only an object is a reply.
+    if !text.starts_with(b"{") {
+        return Verdict::Gap(Failure::Malformed);
+    }
+    match serde_json::from_slice::<HandlerReply>(text) {
+        Ok(HandlerReply {
+            decision: Answer::Allow,
+        }) => Verdict::Allow,
+        Ok(HandlerReply {
+            decision: Answer::Deny,
+        }) => Verdict::Deny(format!("Hive: handler {id} denied")),
+        Err(_) => Verdict::Gap(Failure::Malformed),
+    }
 }
