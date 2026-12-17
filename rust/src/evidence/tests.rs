@@ -194,3 +194,30 @@ fn deleted_file_is_missing() {
     assert_ne!(clean.tree, deleted.tree);
     assert_eq!(deleted, fp(dir.path()));
 }
+
+#[test]
+fn restaging_different_content_changes_tree() {
+    let dir = repo();
+    std::fs::write(dir.path().join("a.txt"), "X\n").unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    let one = fp(dir.path());
+    std::fs::write(dir.path().join("a.txt"), "Y\n").unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    let two = fp(dir.path());
+    assert_ne!(one.tree, two.tree);
+    assert_eq!(one.head, two.head);
+    assert_eq!(one.workflow, two.workflow);
+}
+
+#[test]
+fn mode_change_changes_tree() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = repo();
+    let before = fp(dir.path());
+    let path = dir.path().join("a.txt");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    let after = fp(dir.path());
+    assert_ne!(before.tree, after.tree);
+    assert_eq!(before.head, after.head);
+}
