@@ -20,11 +20,13 @@ function segmentReadOnly(seg) {
     return GIT_READ.includes(b);
   }
   if (a === 'find') return !/(^|\s)-(delete|exec|execdir|ok|okdir|fprint\w*|fls)(\s|$)/.test(seg);
-  if (a === 'rg') return !args.some((x) => x.startsWith('--pre'));
+  if (a === 'rg') return !args.some((x) => x.startsWith('--pre') || x === '--hostname-bin' || x.startsWith('--hostname-bin='));
   if (PLAIN.includes(a)) return true;
-  if (a === 'yarn') return ['test', 'lint', 'type-check'].includes(b);
-  if (a === 'npm') return b === 'test';
-  return a === 'node' && b === '--test';
+  // A flag after a test or lint runner can load and run other code.
+  const noFlags = !rest.some((x) => x.startsWith('-'));
+  if (a === 'yarn') return ['test', 'lint', 'type-check'].includes(b) && noFlags;
+  if (a === 'npm') return b === 'test' && noFlags;
+  return a === 'node' && b === '--test' && noFlags;
 }
 
 /** @param {unknown} cmd @returns {boolean} */

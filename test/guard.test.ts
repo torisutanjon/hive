@@ -19,6 +19,10 @@ const codex = (tool_name: string, tool_input: object, extra: object = {}): unkno
   ...extra,
 });
 const bash = (command: string, extra: object = {}): unknown => ({ tool_name: 'Bash', tool_input: { command }, ...extra });
+const brainBoth = (cmd: string, want: 'allow' | 'deny'): Array<[string, 'claude' | 'codex', unknown, 'allow' | 'deny']> => [
+  [`claude brain ${cmd}`, 'claude', bash(cmd), want],
+  [`codex brain ${cmd}`, 'codex', codex('Bash', { command: cmd }), want],
+];
 
 const rows: Array<[string, 'claude' | 'codex', unknown, 'allow' | 'deny']> = [
   ['claude Read', 'claude', claude('Read'), 'allow'],
@@ -123,6 +127,14 @@ const rows: Array<[string, 'claude' | 'codex', unknown, 'allow' | 'deny']> = [
   ['codex brain git branch --merged=main', 'codex', codex('Bash', { command: 'git branch --merged=main' }), 'allow'],
   ['claude brain git branch -av', 'claude', bash('git branch -av'), 'allow'],
   ['codex brain git branch -av', 'codex', codex('Bash', { command: 'git branch -av' }), 'allow'],
+  ...([
+    ['rg --hostname-bin=./x pattern', 'deny'], ['rg --hostname-bin ./x pattern', 'deny'], ['rg pattern src', 'allow'],
+    ['node --test --require ./x', 'deny'], ['node --test -r ./x', 'deny'], ['node --test test', 'allow'],
+    ['npm test -- --x', 'deny'], ['npm test', 'allow'],
+    ['yarn test --config ./x', 'deny'], ['yarn test test/guard.test.ts', 'allow'],
+    ['yarn lint --rulesdir ./x', 'deny'], ['yarn lint src', 'allow'],
+    ['yarn type-check --generateTrace x', 'deny'], ['yarn type-check', 'allow'],
+  ] as const).flatMap(([c, w]) => brainBoth(c, w)),
 ];
 
 describe('decide', () => {
