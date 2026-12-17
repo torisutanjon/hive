@@ -152,7 +152,7 @@ pub(crate) fn js_order(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -245,12 +245,10 @@ pub fn list(repo: &ContextRepo, dir: &str) -> Result<Vec<Entry>, DomainError> {
             continue;
         }
         let file_type = item.file_type().map_err(|_| DomainError::Internal)?;
-        let kind = if file_type.is_dir() {
-            EntryKind::Dir
-        } else if file_type.is_file() {
-            EntryKind::File
-        } else {
-            continue;
+        let kind = match (file_type.is_dir(), file_type.is_file()) {
+            (true, _) => EntryKind::Dir,
+            (_, true) => EntryKind::File,
+            _ => continue,
         };
         entries.push(Entry { name, kind });
     }
