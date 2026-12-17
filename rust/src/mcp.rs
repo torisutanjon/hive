@@ -1,4 +1,6 @@
 //! owned by HIVE-039
+mod resources;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -8,8 +10,9 @@ use hyper::http::request::Parts;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
     GetPromptResponse, GetPromptResult, Implementation, JsonObject, ListPromptsResult,
-    ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage,
-    ProtocolVersion, Role, ServerCapabilities, ServerConfig, Tool,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument,
+    PromptMessage, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, ResourceContents, Role, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -48,6 +51,7 @@ impl ServerHandler for Handler {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_prompts()
+                .enable_resources()
                 .build(),
         )
         .with_server_info(Implementation::new("hive", env!("CARGO_PKG_VERSION")))
@@ -103,6 +107,39 @@ impl ServerHandler for Handler {
                 all.valid.iter().map(prompt).collect(),
             )),
             _ => Err(ErrorData::internal_error("internal error", None)),
+        }
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        if request.is_some_and(|r| r.cursor.is_some()) {
+            return Err(ErrorData::invalid_params("invalid cursor", None));
+        }
+        let state = self.state.clone();
+        match tokio::task::spawn_blocking(move || resources::list(&state)).await {
+            Ok(Ok(all)) => Ok(ListResourcesResult::with_all_items(all)),
+            Ok(Err(e)) => Err(resources::error(e)),
+            Err(_) => Err(resources::error(DomainError::Internal)),
+        }
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let state = self.state.clone();
+        let uri = request.uri;
+        let target = uri.clone();
+        match tokio::task::spawn_blocking(move || resources::read(&state, &target)).await {
+            Ok(Ok(read)) => {
+                Ok(ReadResourceResult::new(vec![ResourceContents::text(read.content, uri)]).into())
+            }
+            Ok(Err(e)) => Err(resources::error(e)),
+            Err(_) => Err(resources::error(DomainError::Internal)),
         }
     }
 
