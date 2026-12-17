@@ -245,12 +245,10 @@ pub fn list(repo: &ContextRepo, dir: &str) -> Result<Vec<Entry>, DomainError> {
             continue;
         }
         let file_type = item.file_type().map_err(|_| DomainError::Internal)?;
-        let kind = if file_type.is_dir() {
-            EntryKind::Dir
-        } else if file_type.is_file() {
-            EntryKind::File
-        } else {
-            continue;
+        let kind = match (file_type.is_dir(), file_type.is_file()) {
+            (true, _) => EntryKind::Dir,
+            (_, true) => EntryKind::File,
+            _ => continue,
         };
         entries.push(Entry { name, kind });
     }

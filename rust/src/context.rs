@@ -552,26 +552,28 @@ pub fn bundle_snapshot(repo: &ContextRepo) -> Result<Vec<(String, Vec<u8>)>, Dom
         };
         if kind.is_symlink() {
             return Err(DomainError::Context(format!("{rel}: symlink in bundle")));
-        } else if kind.is_file() {
+        }
+        if kind.is_file() {
             let bytes = read_bytes(repo, &rel)?;
             out.push((rel, bytes));
-        } else if kind.is_dir() {
-            for entry in std::fs::read_dir(&abs).map_err(|_| DomainError::Internal)? {
-                let name = entry.map_err(|_| DomainError::Internal)?.file_name();
-                let name = name
-                    .to_str()
-                    .ok_or_else(|| context("non-UTF-8 path in bundle"))?;
-                if name.eq_ignore_ascii_case(".git") {
-                    return Err(DomainError::Context(format!(
-                        "{rel}/{name}: .git in bundle"
-                    )));
-                }
-                pending.push(format!("{rel}/{name}"));
-            }
-        } else {
+            continue;
+        }
+        if !kind.is_dir() {
             return Err(DomainError::Context(format!(
                 "{rel}: not a file or directory"
             )));
+        }
+        for entry in std::fs::read_dir(&abs).map_err(|_| DomainError::Internal)? {
+            let name = entry.map_err(|_| DomainError::Internal)?.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| context("non-UTF-8 path in bundle"))?;
+            if name.eq_ignore_ascii_case(".git") {
+                return Err(DomainError::Context(format!(
+                    "{rel}/{name}: .git in bundle"
+                )));
+            }
+            pending.push(format!("{rel}/{name}"));
         }
     }
     out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
