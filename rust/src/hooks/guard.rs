@@ -84,6 +84,8 @@ fn segment_read_only(seg: &str) -> bool {
         return false;
     };
     let b = args.first().copied().unwrap_or_default();
+    // Stricter than v1: a flag after a test or lint runner can load and run other code.
+    let no_flags = !args.iter().skip(1).any(|x| x.starts_with('-'));
     match a {
         "git" if args.iter().any(|x| x.starts_with("--output")) => false,
         "git" if b == "branch" => BRANCH_READ
@@ -91,10 +93,13 @@ fn segment_read_only(seg: &str) -> bool {
             .is_some_and(|re| args.iter().skip(1).all(|x| re.is_match(x))),
         "git" => GIT_READ.contains(&b),
         "find" => FIND_BAD.as_ref().is_some_and(|re| !re.is_match(seg)),
-        "rg" => !args.iter().any(|x| x.starts_with("--pre")),
-        "yarn" => ["test", "lint", "type-check"].contains(&b),
-        "npm" => b == "test",
-        "node" => b == "--test",
+        // `--hostname-bin` runs a program; v1 allows it.
+        "rg" => !args.iter().any(|x| {
+            x.starts_with("--pre") || *x == "--hostname-bin" || x.starts_with("--hostname-bin=")
+        }),
+        "yarn" => ["test", "lint", "type-check"].contains(&b) && no_flags,
+        "npm" => b == "test" && no_flags,
+        "node" => b == "--test" && no_flags,
         _ => PLAIN.contains(&a),
     }
 }

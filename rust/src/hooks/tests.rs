@@ -1257,3 +1257,32 @@ fn handler_gets_canonical_state_dir() {
     let eval = dispatch(fix.inputs(&payload, Some(&receipt))).expect("dispatch");
     assert_eq!(eval.decision, HookDecision::Allow);
 }
+
+#[test]
+fn guard_rejects_exec_flags_stricter_than_v1() {
+    let rejected = [
+        "rg --hostname-bin ./x foo",
+        "rg --hostname-bin=./x foo",
+        "node --test --require ./x.js",
+        "node --test test/a.js --import=./x.js",
+        "npm test -- --x",
+        "npm test --script-shell=./x",
+        "yarn test --config x.ts",
+        "yarn lint --fix",
+        "yarn type-check -p x",
+    ];
+    for cmd in rejected {
+        assert!(!guard::read_only(cmd), "allowed: {cmd}");
+    }
+    let allowed = [
+        "rg --hidden foo",
+        "node --test test/a.js",
+        "npm test test/a.js",
+        "yarn test test/a.test.ts",
+        "yarn lint src",
+        "yarn type-check",
+    ];
+    for cmd in allowed {
+        assert!(guard::read_only(cmd), "rejected: {cmd}");
+    }
+}
