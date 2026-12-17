@@ -73,11 +73,10 @@ fn replay(bytes: &[u8]) -> Result<Replay, RunError> {
         let is_last = end + 1 == rest.len();
         let Some(line) = verified(raw, out.seq) else {
             // A bad line is torn only when nothing follows it.
-            return if is_last {
-                Ok(out)
-            } else {
-                Err(RunError::Corrupt)
-            };
+            if !is_last {
+                return Err(RunError::Corrupt);
+            }
+            return Ok(out);
         };
         for e in &line.body {
             out.state.apply(e)?;
