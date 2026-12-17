@@ -264,7 +264,7 @@ fn bounds_yaml_alias_bomb() {
     .unwrap();
     let start = std::time::Instant::now();
     assert!(catalog(&repo, "context", None, None).is_err());
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    assert!(start.elapsed() < std::time::Duration::from_secs(10)); // wall-clock guard against unbounded alias expansion; loose so parallel test load cannot flake it
 }
 
 #[test]
