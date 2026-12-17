@@ -446,9 +446,11 @@ fn run_command(id: &str, command: &str, run: &Run) -> Verdict {
     p.stdin = Some(run.payload.to_vec());
     p.extra_env = run.child_env.clone();
     let r = commands::execute(&p, &AtomicBool::new(false));
-    match r.outcome {
-        Outcome::Passed => parse_reply(id, &r.stdout),
-        _ => Verdict::Gap(Failure::Exec),
+    match (r.outcome, r.truncated) {
+        (Outcome::TimedOut, _) => Verdict::Gap(Failure::Timeout),
+        (Outcome::Passed, true) => Verdict::Gap(Failure::Malformed),
+        (Outcome::Passed, false) => parse_reply(id, &r.stdout),
+        _ => Verdict::Gap(Failure::Exec), // Failed, SpawnFailed, Signaled, Leaked, Cancelled, Stale
     }
 }
 

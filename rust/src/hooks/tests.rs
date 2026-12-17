@@ -921,3 +921,83 @@ fn log_line_has_no_paths() {
         std::fs::read_to_string(fix.state_dir.join("proj/hooks/log.jsonl")).expect("log.jsonl");
     assert!(log.contains("\"deny\"") && !log.contains("/p"), "{log}");
 }
+
+/// Dispatches a one-handler policy (`h`, running `def`) with a valid receipt.
+fn eval_handler(mode: &str, blocking: bool, def: String) -> Evaluation {
+    let policy = format!(
+        "version: 1\nmode: {mode}\nhandlers:\n  - id: \"h\"\n    command: \"h\"\n    blocking: {blocking}\n"
+    );
+    let fix = Fix::new(&policy, &[("h", def)]);
+    let receipt = fix.receipt();
+    let payload = fixture("claude-read.json");
+    dispatch(fix.inputs(&payload, Some(&receipt))).expect("dispatch")
+}
+
+fn observed(failure: Failure) -> HookDecision {
+    HookDecision::Observe {
+        gaps: vec![Gap {
+            handler: "h".into(),
+            failure,
+        }],
+    }
+}
+
+fn denied_failure(label: &str) -> HookDecision {
+    HookDecision::Deny {
+        reason: format!("Hive: handler h failed: {label}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failures_deny_in_strict_and_are_gaps_in_advisory() {
+    let cases = [
+        ("sleep 5", 1, Failure::Timeout, "timed out"),
+        ("exit 3", 5, Failure::Exec, "execution failed"),
+        ("echo nope", 5, Failure::Malformed, "malformed output"),
+    ];
+    for (script, timeout, failure, label) in cases {
+        let def = cmd("h", script, timeout);
+        let strict = eval_handler("strict", true, def.clone());
+        assert_eq!(strict.decision, denied_failure(label), "{script}");
+        let advisory = eval_handler("advisory", true, def);
+        assert_eq!(advisory.decision, observed(failure), "{script}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_failure_is_exec() {
+    let def = cmd("h", "true", 5).replace("/bin/sh", "/nonexistent");
+    let eval = eval_handler("advisory", true, def);
+    assert_eq!(eval.decision, observed(Failure::Exec));
+}
+
+#[cfg(unix)]
+#[test]
+fn truncated_output_is_malformed() {
+    let scripts = [
+        "yes | head -c 9000",
+        // The kept prefix alone would parse as an allow.
+        r#"printf '{"decision":"allow"}'; head -c 9000 /dev/zero | tr '\0' ' '"#,
+    ];
+    for script in scripts {
+        let eval = eval_handler("advisory", true, cmd("h", script, 5));
+        assert_eq!(eval.decision, observed(Failure::Malformed), "{script}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn observer_failure_never_allows_or_denies() {
+    let eval = eval_handler("strict", false, cmd("h", "sleep 5", 1));
+    assert_eq!(eval.decision, observed(Failure::Timeout));
+}
+
+#[cfg(unix)]
+#[test]
+fn json_array_reply_is_malformed() {
+    let def = cmd("h", r#"printf '["allow"]'"#, 5);
+    let eval = eval_handler("advisory", true, def);
+    assert_eq!(eval.decision, observed(Failure::Malformed));
+}
