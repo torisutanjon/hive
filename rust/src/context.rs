@@ -620,8 +620,75 @@ struct RunMeta {
     current_stage: String,
     bundle_digest: String,
 }
+fn name_ok(s: &str, max: usize, extra: &[u8]) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+}
+
+fn front_meta<T: DeserializeOwned>(repo: &ContextRepo, rel: &str) -> Result<T, DomainError> {
+    let yaml = metadata_yaml(rel, &read_bytes(repo, rel)?)?
+        .ok_or_else(|| DomainError::Context(format!("{rel}: missing frontmatter")))?;
+    parse(rel, &yaml)
+}
+
 pub fn active_run(repo: &ContextRepo, project_id: &str, ticket: &str) -> Result<Run, DomainError> {
-    todo!("HIVE-042")
+    if !name_ok(ticket, 128, b"._-") || ticket.starts_with('.') {
+        return Err(context("invalid ticket id"));
+    }
+    let rel = format!("tickets/{ticket}.md");
+    let t: TicketRun = front_meta(repo, &rel)?;
+    if t.id != ticket {
+        return Err(DomainError::Context(format!(
+            "{rel}: id does not match file name"
+        )));
+    }
+    let run = t
+        .active_run
+        .ok_or_else(|| DomainError::Context(format!("{rel}: no active run")))?;
+    let run_ok = run.len() <= 64
+        && !run.is_empty()
+        && run
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !run_ok {
+        return Err(DomainError::Context(format!("{rel}: invalid active_run")));
+    }
+    let run_rel = format!("runs/{run}/run.md");
+    let fail = |message: &str| DomainError::Context(format!("{run_rel}: {message}"));
+    let m: RunMeta = front_meta(repo, &run_rel).map_err(|e| match e {
+        DomainError::Context(m) if m == "not found" => fail("not found"),
+        other => other,
+    })?;
+    if m.id != run {
+        return Err(fail("id does not match"));
+    }
+    if m.project_id != project_id {
+        return Err(fail("belongs to another project"));
+    }
+    if m.ticket != ticket {
+        return Err(fail("belongs to another ticket"));
+    }
+    let digest_ok = m.bundle_digest.len() == 64
+        && m.bundle_digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !digest_ok {
+        return Err(fail("invalid bundle_digest"));
+    }
+    let stage = stages(repo, &m.workflow)?
+        .into_iter()
+        .find(|s| s.id == m.current_stage)
+        .ok_or_else(|| fail(&format!("unknown stage {}", m.current_stage)))?;
+    Ok(Run {
+        id: m.id,
+        ticket: m.ticket,
+        workflow: m.workflow,
+        current_stage: m.current_stage,
+        contract: stage.contract,
+        bundle_digest: m.bundle_digest,
+    })
 }
 
 #[cfg(test)]
