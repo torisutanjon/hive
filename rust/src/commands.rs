@@ -1,8 +1,12 @@
 //! Command definitions (`commands/<id>.yaml`): loaded and validated before anything is spawned.
 #![allow(dead_code)] // wired by the runner and runtime ops later in HIVE-027
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -164,6 +168,47 @@ pub fn prepare(def: Def, stage: &str, app_root: &Path) -> Result<Prepared, Comma
         timeout: Duration::from_secs(def.timeout_seconds),
         max_output_bytes: def.max_output_bytes,
     })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Passed,
+    Failed(i32),
+    TimedOut,
+    Cancelled,
+    SpawnFailed,
+    Signaled,
+}
+
+/// What a stage gate expects of a command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Expect {
+    Pass,
+    Fail,
+}
+
+impl Outcome {
+    /// Only a clean exit satisfies `Pass`; only a nonzero exit satisfies `Fail`.
+    pub fn satisfies(&self, expect: Expect) -> bool {
+        match (expect, self) {
+            (Expect::Pass, Outcome::Passed) => true,
+            (Expect::Fail, Outcome::Failed(code)) => *code != 0,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunResult {
+    pub outcome: Outcome,
+    pub def_hash: String,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
+    todo!()
 }
 
 #[cfg(test)]

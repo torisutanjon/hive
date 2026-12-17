@@ -181,3 +181,161 @@ fn result_records_hash() {
     assert!(p.cwd.is_absolute());
     assert_eq!(p.executable, Path::new("/usr/bin/printf"));
 }
+
+fn run_prepared(
+    exe: &str,
+    argv: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    max: u64,
+    cancel: bool,
+) -> (RunResult, PathBuf, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Prepared {
+        id: "t".into(),
+        executable: PathBuf::from(exe),
+        argv: argv.iter().map(|s| s.to_string()).collect(),
+        cwd: dir.path().canonicalize().unwrap(),
+        env: env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        timeout,
+        max_output_bytes: max,
+        def_hash: "h".into(),
+    };
+    let r = execute(&p, &AtomicBool::new(cancel));
+    (r, p.cwd.clone(), dir)
+}
+
+fn quick(exe: &str, argv: &[&str]) -> RunResult {
+    run_prepared(exe, argv, &[], Duration::from_secs(5), 4096, false).0
+}
+
+#[cfg(unix)]
+#[test]
+fn args_arrive_literal() {
+    let r = quick("/usr/bin/printf", &["%s\n", ";", "$(x)", "|"]);
+    assert_eq!(r.outcome, Outcome::Passed);
+    assert_eq!(r.stdout, b";\n$(x)\n|\n");
+    assert_eq!(r.def_hash, "h");
+    assert!(!r.truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn env_is_allowlisted_only() {
+    let (r, _, _d) = run_prepared(
+        "/usr/bin/env",
+        &[],
+        &[("HIVE_T_A", "1")],
+        Duration::from_secs(5),
+        4096,
+        false,
+    );
+    assert_eq!(r.stdout, b"HIVE_T_A=1\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cwd_is_validated_dir() {
+    let (r, cwd, _d) = run_prepared("/bin/pwd", &[], &[], Duration::from_secs(5), 4096, false);
+    let out = String::from_utf8(r.stdout).unwrap();
+    assert_eq!(Path::new(out.trim()).canonicalize().unwrap(), cwd);
+}
+
+#[cfg(unix)]
+#[test]
+fn flood_is_capped_and_truncated() {
+    let (r, _, _d) = run_prepared(
+        "/bin/sh",
+        &["-c", "yes & yes >&2"],
+        &[],
+        Duration::from_secs(1),
+        1000,
+        false,
+    );
+    assert_eq!(r.outcome, Outcome::TimedOut);
+    assert!(r.truncated);
+    assert_eq!(r.stdout.len() + r.stderr.len(), 1000);
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_is_distinct() {
+    let start = Instant::now();
+    let (r, _, _d) = run_prepared(
+        "/bin/sleep",
+        &["30"],
+        &[],
+        Duration::from_secs(1),
+        4096,
+        false,
+    );
+    assert_eq!(r.outcome, Outcome::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_is_distinct() {
+    let start = Instant::now();
+    let (r, _, _d) = run_prepared(
+        "/bin/sleep",
+        &["30"],
+        &[],
+        Duration::from_secs(2),
+        4096,
+        true,
+    );
+    assert_eq!(r.outcome, Outcome::Cancelled);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn neither_satisfies_gate() {
+    for o in [
+        Outcome::TimedOut,
+        Outcome::Cancelled,
+        Outcome::SpawnFailed,
+        Outcome::Signaled,
+    ] {
+        assert!(!o.satisfies(Expect::Pass) && !o.satisfies(Expect::Fail));
+    }
+    assert!(Outcome::Passed.satisfies(Expect::Pass) && !Outcome::Passed.satisfies(Expect::Fail));
+    assert!(
+        Outcome::Failed(2).satisfies(Expect::Fail) && !Outcome::Failed(2).satisfies(Expect::Pass)
+    );
+    assert!(!Outcome::Failed(0).satisfies(Expect::Fail));
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_failure_is_reported() {
+    let r = quick("/nonexistent/hive-test-binary", &[]);
+    assert_eq!(r.outcome, Outcome::SpawnFailed);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_grandchild_left() {
+    let (r, _, _d) = run_prepared(
+        "/bin/sh",
+        &["-c", "sleep 100 & echo $!; sleep 100"],
+        &[],
+        Duration::from_secs(1),
+        4096,
+        false,
+    );
+    assert_eq!(r.outcome, Outcome::TimedOut);
+    let pid: u32 = String::from_utf8(r.stdout).unwrap().trim().parse().unwrap();
+    let gone = || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(s) => s.contains(") Z"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !gone() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gone(), "grandchild survived");
+}
