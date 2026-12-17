@@ -927,6 +927,23 @@ fn log_line_has_no_paths() {
     assert!(log.contains("\"deny\"") && !log.contains("/p"), "{log}");
 }
 
+#[test]
+fn log_bounds_event_and_tool() {
+    let fix = Fix::new(
+        "version: 1\nmode: strict\nhandlers:\n  - id: \"guard\"\n    builtin: \"guard_tool\"\n    blocking: true\n",
+        &[],
+    );
+    let payload = br#"{"hook_event_name":"/p/secret","tool_name":"/p/tool"}"#;
+    dispatch(fix.inputs(payload, None)).expect("dispatch");
+    let log =
+        std::fs::read_to_string(fix.state_dir.join("proj/hooks/log.jsonl")).expect("log.jsonl");
+    let line: serde_json::Value = serde_json::from_str(log.trim()).expect("json");
+    assert_eq!(
+        (&line["event"], &line["tool"]),
+        (&"unknown".into(), &"other".into())
+    );
+}
+
 /// Dispatches a one-handler policy (`h`, running `def`) with a valid receipt.
 fn eval_handler(mode: &str, blocking: bool, def: String) -> Evaluation {
     let policy = format!(
@@ -1196,22 +1213,27 @@ fn policy_rejects_unknown_event_names() {
 }
 
 #[test]
-fn missing_event_name_runs_every_handler() {
-    let event = parse(Adapter::Claude, br#"{"tool_name":"Read"}"#).expect("event");
-    let eval = evaluate(
-        &command_policy("strict", "[\"PostToolUse\"]"),
-        &event,
-        &Run {
-            snapshot: &[],
-            digest: bundle_digest(&[]),
-            project_id: Some("proj"),
-            receipt: None,
-            app_root: Path::new("."),
-            payload: b"{}",
-            child_env: vec![],
-        },
-    );
-    assert_eq!(eval.invoked, ["lint"]);
+fn missing_or_unknown_event_name_runs_every_handler() {
+    for payload in [
+        &br#"{"tool_name":"Read"}"#[..],
+        br#"{"tool_name":"Read","hook_event_name":"NewEvent"}"#,
+    ] {
+        let event = parse(Adapter::Claude, payload).expect("event");
+        let eval = evaluate(
+            &command_policy("strict", "[\"PostToolUse\"]"),
+            &event,
+            &Run {
+                snapshot: &[],
+                digest: bundle_digest(&[]),
+                project_id: Some("proj"),
+                receipt: None,
+                app_root: Path::new("."),
+                payload: b"{}",
+                child_env: vec![],
+            },
+        );
+        assert_eq!(eval.invoked, ["lint"]);
+    }
 }
 
 #[cfg(unix)]

@@ -461,10 +461,12 @@ enum Verdict {
 pub(crate) fn evaluate(policy: &Policy, event: &HookEvent, run: &Run) -> Evaluation {
     let mut invoked = Vec::new();
     let mut gaps = Vec::new();
-    // A payload without an event name cannot be filtered, so nothing is skipped.
-    let matching = policy.handlers.iter().filter(|h| {
-        h.events.is_empty() || event.event.is_empty() || h.events.contains(&event.event)
-    });
+    // A missing or unknown event name cannot be filtered, so nothing is skipped.
+    let unknown = !EVENTS.contains(&event.event.as_str());
+    let matching = policy
+        .handlers
+        .iter()
+        .filter(|h| unknown || h.events.is_empty() || h.events.contains(&event.event));
     for h in matching {
         invoked.push(h.id.clone());
         let verdict = match (h.builtin, &h.command) {

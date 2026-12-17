@@ -41,11 +41,22 @@ pub(super) fn append_log(hooks_dir: &Path, event: &HookEvent, eval: &Evaluation)
         HookDecision::Deny { .. } => "deny",
         HookDecision::Observe { .. } => "observe",
     };
+    // Both come from the payload, so neither is logged unbounded.
+    let name = Some(event.event.as_str())
+        .filter(|e| super::EVENTS.contains(e))
+        .unwrap_or("unknown");
+    let tool = Some(event.action.tool.as_str())
+        .filter(|t| {
+            (1..=128).contains(&t.len())
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .unwrap_or("other");
     let line = serde_json::json!({
         "v": 1,
         "adapter": event.adapter,
-        "event": event.event,
-        "tool": event.action.tool,
+        "event": name,
+        "tool": tool,
         "invoked": eval.invoked,
         "decision": decision,
     });
