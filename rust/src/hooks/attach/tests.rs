@@ -353,3 +353,146 @@ fn write_checked_keeps_mode() {
     assert_eq!(mode & 0o7777, 0o640);
     assert_eq!(fs::read(&file).expect("read"), b"new");
 }
+
+fn attach_inputs(root: &Path, bin: &str) -> AttachInputs {
+    let i = AttachInputs {
+        adapter: Adapter::Claude,
+        app_root: root.join("app"),
+        ctx_root: root.join("ctx"),
+        state_dir: root.join("state"),
+        project_id: Some("proj".into()),
+        home: root.join("home"),
+        hive_bin: PathBuf::from(bin),
+        provider_bin: None,
+        path_env: None,
+    };
+    fs::create_dir_all(&i.app_root).expect("app");
+    fs::create_dir_all(&i.ctx_root).expect("ctx");
+    i
+}
+
+fn orig_under(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return orig_under(&path);
+            }
+            match path.to_string_lossy().ends_with(".orig") {
+                true => vec![path],
+                false => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn moved_bin_is_replaced_via_sidecar() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut i = attach_inputs(dir.path(), "/old/hive");
+    let path = i.app_root.join(".claude/settings.local.json");
+    run(&i, Verb::Attach).expect("attach from old bin");
+    i.hive_bin = PathBuf::from("/new/hive");
+    run(&i, Verb::Attach).expect("attach from new bin");
+    let text = fs::read_to_string(&path).expect("read");
+    assert!(
+        text.contains("/new/hive") && !text.contains("/old/hive"),
+        "{text}"
+    );
+    assert_eq!(text.matches("hook dispatch").count(), 1, "{text}");
+    run(&i, Verb::Detach).expect("detach");
+    assert!(!path.exists(), "Hive-created file left behind");
+}
+
+#[test]
+fn restore_refuses_tampered_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let i = attach_inputs(dir.path(), "/old/hive");
+    let path = i.app_root.join(".claude/settings.local.json");
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(&path, "{}\n").expect("seed");
+    run(&i, Verb::Attach).expect("attach");
+    let backups = orig_under(&i.state_dir);
+    assert_eq!(backups.len(), 1, "no backup written");
+    fs::write(&backups[0], "tampered").expect("tamper");
+    let before = fs::read(&path).expect("read");
+    let err = run(&i, Verb::Detach).expect_err("tampered backup must refuse");
+    assert!(
+        err.to_string()
+            .contains("attach backup does not match its record"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&path).expect("read"), before);
+}
+
+#[test]
+fn which_skips_relative_path_entries() {
+    // Tests run in the crate root, so `Cargo.toml` stands in for a repo-planted binary.
+    for path in ["", ".", "src/.."] {
+        assert_eq!(
+            which("Cargo.toml", Some(OsStr::new(path))),
+            None,
+            "{path:?}"
+        );
+    }
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mixed = format!(".::{root}");
+    assert_eq!(
+        which("Cargo.toml", Some(OsStr::new(&mixed))),
+        Some(Path::new(root).join("Cargo.toml"))
+    );
+}
+
+#[test]
+fn worktrees_keep_their_own_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = attach_inputs(dir.path(), "/old/hive");
+    let mut b = attach_inputs(dir.path(), "/old/hive");
+    b.app_root = dir.path().join("app2");
+    let path = |i: &AttachInputs| i.app_root.join(".claude/settings.local.json");
+    fs::create_dir_all(path(&b).parent().expect("parent")).expect("mkdir");
+    fs::write(path(&b), "{\"b\": 1}\n").expect("seed");
+
+    run(&a, Verb::Attach).expect("attach a");
+    run(&b, Verb::Attach).expect("attach b");
+    run(&a, Verb::Detach).expect("detach a");
+    assert!(!path(&a).exists(), "Hive-created file left behind");
+    run(&b, Verb::Detach).expect("detach b");
+    assert_eq!(fs::read_to_string(path(&b)).expect("read"), "{\"b\": 1}\n");
+    let agent = a.state_dir.join("attach/proj/claude");
+    assert!(!sidecar_path(&agent, "settings.local.json").exists());
+}
+
+#[test]
+fn probe_ignores_relative_path_entries_and_bins() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = |name: &str, line: &str| {
+        let file = dir.path().join(name);
+        // A child writes the script: a write fd held here could cause ETXTBSY.
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\necho "%s"\n' "$2" > "$1" && chmod 700 "$1""#,
+                "sh",
+            ])
+            .arg(&file)
+            .arg(line)
+            .status()
+            .expect("sh");
+        assert!(status.success());
+        file
+    };
+    script("hive-planted", "9.9.9");
+    let bin = script("provider", "$(hive-planted)");
+    for path in [".:/usr/bin:/bin", ":/usr/bin", "."] {
+        let got = probe_version(Some(&bin), dir.path(), Some(OsStr::new(path)), dir.path());
+        assert_eq!(got, None, "{path:?}");
+    }
+    script("good", "2.1.348");
+    let relative = Some(Path::new("./good"));
+    assert_eq!(probe_version(relative, dir.path(), None, dir.path()), None);
+}

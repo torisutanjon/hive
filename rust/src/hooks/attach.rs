@@ -3,6 +3,7 @@ mod splice;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
@@ -154,6 +155,8 @@ pub(super) fn on_failure_block(a: Adapter, version: Option<&str>) -> bool {
 
 pub(super) fn which(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path_env?)
+        // Relative and empty entries resolve inside the repo, which could plant the binary.
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|file| file.is_file())
 }
@@ -164,13 +167,22 @@ pub(super) fn probe_version(
     path_env: Option<&OsStr>,
     home: &Path,
 ) -> Option<String> {
-    let env = [("PATH", path_env), ("HOME", Some(home.as_os_str()))]
-        .into_iter()
-        .filter_map(|(k, v)| Some((k.to_owned(), v?.to_str()?.to_owned())))
-        .collect();
+    // The child runs inside the app repo: same PATH rule as `which`. An empty PATH means cwd, so drop it.
+    let path_env = path_env
+        .and_then(|p| {
+            std::env::join_paths(std::env::split_paths(p).filter(|dir| dir.is_absolute())).ok()
+        })
+        .filter(|p| !p.is_empty());
+    let env = [
+        ("PATH", path_env.as_deref()),
+        ("HOME", Some(home.as_os_str())),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| Some((k.to_owned(), v?.to_str()?.to_owned())))
+    .collect();
     let p = Prepared {
         id: "version".into(),
-        executable: bin?.to_owned(),
+        executable: bin.filter(|b| b.is_absolute())?.to_owned(),
         argv: vec!["--version".into()],
         cwd: cwd.to_owned(),
         env,
@@ -245,6 +257,8 @@ pub enum AttachError {
     Io(&'static str),
     #[error("attach state is unavailable")]
     State,
+    #[error("attach backup does not match its record")]
+    Backup,
     #[error("the hive binary or context path is not valid UTF-8")]
     NotUtf8,
 }
@@ -688,25 +702,56 @@ fn sidecar_path(dir: &Path, file: &str) -> PathBuf {
     dir.join(format!("{file}.attached.json"))
 }
 
-fn read_sidecar(dir: &Path, file: &str) -> Result<Option<Sidecar>, AttachError> {
-    let path = sidecar_path(dir, file);
-    let Some(bytes) = read_regular(&path, "attach state").map_err(|_| AttachError::State)? else {
-        return Ok(None);
-    };
-    // serde would also fill the struct positionally from a JSON array.
-    if !bytes.trim_ascii_start().starts_with(b"{") {
-        return Err(AttachError::State);
-    }
-    serde_json::from_slice::<Sidecar>(&bytes)
-        .ok()
-        .filter(|s| s.v == 1)
-        .map(Some)
-        .ok_or(AttachError::State)
+/// Worktrees of one project share the file, so records are keyed by the resolved target.
+fn record_key(target: &Path) -> String {
+    sha256(target.as_os_str().as_encoded_bytes())
 }
 
-fn write_sidecar(dir: &Path, file: &str, s: &Sidecar) -> Result<(), AttachError> {
+fn read_records(dir: &Path, file: &str) -> Result<BTreeMap<String, Sidecar>, AttachError> {
     let path = sidecar_path(dir, file);
-    let bytes = serde_json::to_vec(s).map_err(|_| AttachError::State)?;
+    let Some(bytes) = read_regular(&path, "attach state").map_err(|_| AttachError::State)? else {
+        return Ok(BTreeMap::new());
+    };
+    let records = serde_json::from_slice::<BTreeMap<String, Value>>(&bytes)
+        .map_err(|_| AttachError::State)?;
+    records
+        .into_iter()
+        .map(|(key, record)| {
+            // serde would also fill the struct positionally from a JSON array.
+            if !record.is_object() {
+                return Err(AttachError::State);
+            }
+            serde_json::from_value::<Sidecar>(record)
+                .ok()
+                .filter(|s| s.v == 1)
+                .map(|s| (key, s))
+                .ok_or(AttachError::State)
+        })
+        .collect()
+}
+
+/// Sets or, with `None`, drops the record for `target`; no records, no file.
+// ponytail: read-modify-rename can lose another worktree's concurrent update; add flock if it ever bites
+fn put_record(
+    dir: &Path,
+    file: &str,
+    target: &Path,
+    record: Option<Sidecar>,
+) -> Result<(), AttachError> {
+    let path = sidecar_path(dir, file);
+    let mut records = read_records(dir, file)?;
+    let key = record_key(target);
+    match record {
+        Some(record) => {
+            records.insert(key, record);
+        }
+        None if records.remove(&key).is_none() => return Ok(()),
+        None => {}
+    }
+    if records.is_empty() {
+        return fs::remove_file(path).map_err(|_| AttachError::State);
+    }
+    let bytes = serde_json::to_vec(&records).map_err(|_| AttachError::State)?;
     let tmp = write_temp(&path, &bytes, 0o600).ok_or(AttachError::State)?;
     fs::rename(&tmp, &path).map_err(|_| {
         let _ = fs::remove_file(&tmp);
@@ -714,11 +759,45 @@ fn write_sidecar(dir: &Path, file: &str, s: &Sidecar) -> Result<(), AttachError>
     })
 }
 
-fn drop_sidecar(dir: &Path, file: &str) -> Result<(), AttachError> {
-    match fs::remove_file(sidecar_path(dir, file)) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(AttachError::State),
-        _ => Ok(()),
-    }
+fn backup_name(file: &str, sha: &str) -> Option<String> {
+    Some(format!("{file}.{}.orig", sha.get(..12)?))
+}
+
+/// Keeps `bytes` under a content-addressed name, reused only if it holds the same bytes.
+fn backup(dir: &Path, file: &str, bytes: &[u8]) -> Result<String, AttachError> {
+    let name = backup_name(file, &sha256(bytes)).ok_or(AttachError::Backup)?;
+    let path = dir.join(&name);
+    let open = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path);
+    let mut new = match open {
+        Ok(new) => new,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            return match read_regular(&path, "attach state") {
+                Ok(Some(old)) if old == bytes => Ok(name),
+                _ => Err(AttachError::Backup),
+            };
+        }
+        Err(_) => return Err(AttachError::State),
+    };
+    let written = new.write_all(bytes).and_then(|()| new.sync_all());
+    written.map(|()| name).map_err(|_| {
+        // A partial backup would block every later attach of these bytes.
+        let _ = fs::remove_file(&path);
+        AttachError::State
+    })
+}
+
+/// The backup recorded as `sha`, only if it still hashes to it.
+fn read_backup(dir: &Path, file: &str, sha: &str) -> Result<Vec<u8>, AttachError> {
+    let name = backup_name(file, sha).ok_or(AttachError::Backup)?;
+    read_regular(&dir.join(name), "attach state")
+        .ok()
+        .flatten()
+        .filter(|bytes| sha256(bytes) == sha)
+        .ok_or(AttachError::Backup)
 }
 
 /// Returns the lines to print.
@@ -752,14 +831,25 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
         }
     };
     let dir = agent_dir(i)?;
-    let side = read_sidecar(&dir, t.file)?;
+    let side = read_records(&dir, t.file)?.remove(&record_key(&path));
     let owned = scan(&doc, &known_commands(i, bin, ctx, side.as_ref()), rel)?;
 
     if verb == Verb::Detach {
         let Some(text) = text.filter(|_| !owned.is_empty()) else {
-            drop_sidecar(&dir, t.file)?;
+            put_record(&dir, t.file, &path, None)?;
             return Ok(vec![format!("nothing to detach for {id}")]);
         };
+        let post = sha256(text.as_bytes());
+        if let Some(s) = side.as_ref().filter(|s| s.restorable && s.post_sha == post) {
+            let original = s
+                .original_sha
+                .as_deref()
+                .map(|sha| read_backup(&dir, t.file, sha))
+                .transpose()?;
+            write_checked(&path, current.as_deref(), original.as_deref(), rel)?;
+            put_record(&dir, t.file, &path, None)?;
+            return Ok(vec![format!("detached {id}: {rel}")]);
+        }
         let created = side.map(|s| s.created).unwrap_or_default();
         let (new, dropped) = edit_text(text, &owned, None, &created, rel)?;
         let expected = semantic(&doc, &owned, None, &dropped);
@@ -767,7 +857,7 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
         let delete = created.contains(&Created::File) && expected == json!({});
         let new = (!delete).then_some(new.as_bytes());
         write_checked(&path, current.as_deref(), new, rel)?;
-        drop_sidecar(&dir, t.file)?;
+        put_record(&dir, t.file, &path, None)?;
         return Ok(vec![format!("detached {id}: {rel}")]);
     }
 
@@ -807,6 +897,10 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
         }
     };
     self_check(&new, &semantic(&doc, &owned, Some(&want), &[]), rel)?;
+    let saved = current
+        .as_deref()
+        .map(|bytes| backup(&dir, t.file, bytes))
+        .transpose()?;
     let before = sha256(current.as_deref().unwrap_or_default());
     // An untouched earlier attach keeps its restore point and what it created.
     let (original_sha, restorable, created) = match side.filter(|s| s.post_sha == before) {
@@ -822,6 +916,11 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
         restorable,
         created,
     };
-    write_sidecar(&dir, t.file, &sidecar)?;
-    Ok(lines(format!("attached {id}: {rel}")))
+    put_record(&dir, t.file, &path, Some(sidecar))?;
+    let mut out: Vec<String> = lines(format!("attached {id}: {rel}"));
+    if let Some(name) = saved {
+        let key = super::state::project_key(i.project_id.as_deref(), &i.ctx_root);
+        out.push(format!("backup: attach/{key}/{id}/{name}"));
+    }
+    Ok(out)
 }

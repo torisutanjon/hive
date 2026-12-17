@@ -778,3 +778,127 @@ fn attach_version_output() {
         "{out}"
     );
 }
+
+/// Every `*.orig` backup under `dir`.
+fn orig_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return orig_files(&path);
+            }
+            match path.to_string_lossy().ends_with(".orig") {
+                true => vec![path],
+                false => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// Any `*.orig` or `.hive-` leftover in the app tree, `.git` excluded.
+fn app_leftovers(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                return Vec::new();
+            }
+            let mut found = match name.ends_with(".orig") || name.contains(".hive-") {
+                true => vec![path.clone()],
+                false => Vec::new(),
+            };
+            if path.is_dir() {
+                found.extend(app_leftovers(&path));
+            }
+            found
+        })
+        .collect()
+}
+
+const F4: &str = "{\r\n  \"model\": \"sonnet\",\r\n  \"hooks\": {\r\n    \"PreToolUse\": [\r\n      { \"matcher\": \"Bash\", \"hooks\": [ { \"type\": \"command\", \"command\": \"my-lint\" } ] }\r\n    ],\r\n    \"PostToolUse\": []\r\n  },\r\n  \"after\": true\r\n}\r\n";
+
+#[cfg(unix)]
+#[test]
+fn attach_backs_up_original() {
+    let fixtures = [
+        "{}\n",
+        "{\n\t\"model\": \"sonnet\"\n}\n",
+        F4,
+        r#"{"hooks"  :{ "PreToolUse":[  ]   } ,"z":[1,2]}"#,
+        "{ \"hooks\": {} }\n",
+    ];
+    for (agent, version) in [
+        ("claude", "2.1.348 (Claude Code)"),
+        ("codex", "codex-cli 0.178.0"),
+    ] {
+        for (n, original) in fixtures.iter().enumerate() {
+            let at = format!("{agent} F{}", n + 2);
+            let f = Fixture::new();
+            let bin = fake_bin(&f, "provider", version);
+            put(&target(&f, agent), original);
+
+            let out = ok(attach(&f, "attach", agent, &bin));
+            let backups = orig_files(&state(&f).join("attach"));
+            assert_eq!(backups.len(), 1, "{at}");
+            assert_eq!(
+                fs::read_to_string(&backups[0]).expect("backup"),
+                *original,
+                "{at}"
+            );
+            assert!(
+                out.lines().any(|l| l.starts_with("backup: attach/")),
+                "{at}: {out}"
+            );
+            assert!(!out.contains("/tmp"), "{at}: {out}");
+
+            ok(attach(&f, "attach", agent, &bin));
+            assert_eq!(
+                orig_files(&state(&f).join("attach")).len(),
+                1,
+                "{at}: repeat"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn detach_after_user_edit_keeps_edit() {
+    let f = Fixture::new();
+    let bin = fake_bin(&f, "provider", "2.1.348 (Claude Code)");
+    let path = target(&f, "claude");
+    put(&path, F4);
+    ok(attach(&f, "attach", "claude", &bin));
+
+    let now = fs::read_to_string(&path).expect("read");
+    put(&path, &now.replacen('{', "{\"user\": 1, ", 1));
+    ok(attach(&f, "detach", "claude", &bin));
+
+    let want = F4.replacen('{', "{\"user\": 1, ", 1);
+    assert_eq!(fs::read_to_string(&path).expect("read"), want);
+}
+
+#[cfg(unix)]
+#[test]
+fn no_hive_files_in_app_repo() {
+    for original in [None, Some(F4)] {
+        let f = Fixture::new();
+        let bin = fake_bin(&f, "provider", "2.1.348 (Claude Code)");
+        if let Some(text) = original {
+            put(&target(&f, "claude"), text);
+        }
+        ok(attach(&f, "attach", "claude", &bin));
+        ok(attach(&f, "detach", "claude", &bin));
+        let leftovers = app_leftovers(&f.app);
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
