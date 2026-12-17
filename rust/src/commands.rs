@@ -207,8 +207,144 @@ pub struct RunResult {
     pub truncated: bool,
 }
 
+const POLL: Duration = Duration::from_millis(20);
+const KILL_GRACE: Duration = Duration::from_millis(100);
+
+/// One byte budget shared by both drain threads.
+struct Budget {
+    remaining: u64,
+    truncated: bool,
+}
+
+/// Reads to EOF, keeping bytes while the shared budget lasts and discarding the rest.
+fn drain<R: Read>(mut pipe: R, budget: Arc<Mutex<Budget>>) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match pipe.read(&mut buf) {
+            Ok(0) | Err(_) => return kept,
+            Ok(n) => n,
+        };
+        let mut b = budget.lock().unwrap_or_else(PoisonError::into_inner);
+        let take = (n as u64).min(b.remaining) as usize;
+        b.remaining -= take as u64;
+        b.truncated |= take < n;
+        kept.extend_from_slice(&buf[..take]);
+    }
+}
+
+fn result(
+    p: &Prepared,
+    outcome: Outcome,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+) -> RunResult {
+    RunResult {
+        outcome,
+        def_hash: p.def_hash.clone(),
+        stdout,
+        stderr,
+        truncated,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn execute(p: &Prepared, _cancel: &AtomicBool) -> RunResult {
+    result(p, Outcome::SpawnFailed, Vec::new(), Vec::new(), false)
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: rustix::process::Signal) {
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    // Best effort: the group may already be gone.
+    let _ = rustix::process::kill_process_group(pid, signal);
+}
+
+#[cfg(unix)]
 pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
-    todo!()
+    use rustix::process::Signal;
+    use std::os::unix::process::CommandExt;
+
+    let spawned = Command::new(&p.executable)
+        .args(&p.argv)
+        .env_clear()
+        .envs(p.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(&p.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return result(p, Outcome::SpawnFailed, Vec::new(), Vec::new(), false);
+    };
+    let budget = Arc::new(Mutex::new(Budget {
+        remaining: p.max_output_bytes,
+        truncated: false,
+    }));
+    let drains: Vec<_> = [
+        child.stdout.take().map(|o| {
+            let b = Arc::clone(&budget);
+            std::thread::spawn(move || drain(o, b))
+        }),
+        child.stderr.take().map(|e| {
+            let b = Arc::clone(&budget);
+            std::thread::spawn(move || drain(e, b))
+        }),
+    ]
+    .into_iter()
+    .collect();
+
+    let deadline = Instant::now() + p.timeout;
+    let mut status = None;
+    let mut forced = None;
+    while forced.is_none() && status.is_none() {
+        status = child.try_wait().ok().flatten();
+        if status.is_some() {
+            break;
+        }
+        forced = match (cancel.load(Ordering::SeqCst), Instant::now() >= deadline) {
+            (true, _) => Some(Outcome::Cancelled),
+            (false, true) => Some(Outcome::TimedOut),
+            (false, false) => None,
+        };
+        std::thread::sleep(POLL);
+    }
+
+    // Group kill while the leader is still unreaped (a zombie keeps the pgid valid).
+    let pid = child.id();
+    if forced.is_some() {
+        signal_group(pid, Signal::TERM);
+        std::thread::sleep(KILL_GRACE);
+    }
+    signal_group(pid, Signal::KILL);
+    let waited = child.wait().ok();
+    let mut outputs = drains
+        .into_iter()
+        .map(|h| h.and_then(|h| h.join().ok()).unwrap_or_default());
+    let stdout = outputs.next().unwrap_or_default();
+    let stderr = outputs.next().unwrap_or_default();
+    let truncated = budget
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .truncated;
+
+    let outcome = match (forced, status.or(waited)) {
+        (Some(o), _) => o,
+        (None, Some(s)) => match s.code() {
+            Some(0) => Outcome::Passed,
+            Some(n) => Outcome::Failed(n),
+            None => Outcome::Signaled,
+        },
+        (None, None) => Outcome::SpawnFailed,
+    };
+    result(p, outcome, stdout, stderr, truncated)
 }
 
 #[cfg(test)]
