@@ -1,13 +1,19 @@
 //! Runtime ops: trust check, then journal, evidence and runner composed into run operations.
 #![allow(dead_code)] // wired by the CLI in HIVE-027 Goal 9
 
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
-use crate::commands::Outcome;
+use crate::commands::{self, CommandError, Outcome};
+use crate::context::{self, Stage, bundle_digest, bundle_snapshot};
 use crate::domain::DomainError;
+use crate::evidence::{self, EvidenceError, Fingerprint};
 use crate::journal::Journal;
-use crate::machine::{Move, RunStatus, TicketStatus};
-use crate::security::TrustReceipt;
+use crate::machine::RunStatus;
+use crate::machine::{
+    self, Approval, Caller, Event, Live, Move, RunError, RunState, State, TicketStatus,
+};
+use crate::security::{self, TrustContext, TrustReceipt};
 use crate::storage::{ContextRepo, Git};
 
 pub struct Env<'a> {
@@ -43,16 +49,116 @@ pub struct AttemptView {
     pub truncated: bool,
 }
 
+fn cmd_err(e: CommandError) -> DomainError {
+    DomainError::Context(e.to_string())
+}
+
+fn evidence_err(e: EvidenceError) -> DomainError {
+    DomainError::Context(e.to_string())
+}
+
+fn valid_ticket(ticket: &str) -> Result<(), DomainError> {
+    let ok = (1..=128).contains(&ticket.len())
+        && !ticket.starts_with('.')
+        && ticket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    ok.then_some(())
+        .ok_or_else(|| DomainError::Context("invalid ticket id".into()))
+}
+
+/// First step of every op: the receipt must match this project and the current bundle.
+/// Returns the bundle digest it was checked against.
+fn trust(env: &Env) -> Result<String, DomainError> {
+    let digest = bundle_digest(&bundle_snapshot(env.ctx)?);
+    let expected = TrustContext {
+        project_id: env.project_id.into(),
+        bundle_hash: digest.clone(),
+    };
+    security::check(env.receipt, &expected).map_err(RunError::Trust)?;
+    Ok(digest)
+}
+
+fn observe(env: &Env, digest: &str) -> Result<Fingerprint, DomainError> {
+    evidence::fingerprint(env.app, &env.app.root, digest).map_err(evidence_err)
+}
+
+fn latest_attempt_open(run: &RunState, command: &str) -> bool {
+    run.attempts
+        .iter()
+        .rev()
+        .find(|a| a.command == command)
+        .is_some_and(|a| a.finished.is_none())
+}
+
+fn view(state: &State, run: &RunState, stages: &[Stage]) -> RunView {
+    let interrupted = stages
+        .iter()
+        .find(|s| s.id == run.stage)
+        .map(|s| {
+            s.gates
+                .iter()
+                .filter(|g| latest_attempt_open(run, &g.command))
+                .map(|g| g.command.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    RunView {
+        run: run.id.clone(),
+        ticket: run.ticket.clone(),
+        stage: run.stage.clone(),
+        status: run.status,
+        revision: run.revision,
+        epoch: run.lease.epoch,
+        ticket_status: state.ticket_status(&run.ticket),
+        interrupted,
+    }
+}
+
+fn view_of(state: &State, run: &str, stages: &[Stage]) -> Result<RunView, DomainError> {
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    Ok(view(state, r, stages))
+}
+
 pub fn set_ticket_status(
     env: &Env,
     ticket: &str,
     to: TicketStatus,
 ) -> Result<TicketStatus, DomainError> {
-    todo!()
+    trust(env)?;
+    valid_ticket(ticket)?;
+    let state = env
+        .journal
+        .transact(|st| machine::ticket_move(st, ticket, to))?;
+    Ok(state.ticket_status(ticket))
 }
 
 pub fn start(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
-    todo!()
+    let digest = trust(env)?;
+    valid_ticket(ticket)?;
+    let stages = context::stages(env.ctx, env.workflow)?;
+    let first = stages.first().ok_or(DomainError::Internal)?.id.clone();
+    let expires = (env.now)() + machine::LEASE_TTL;
+    let mut started = String::new();
+    let state = env.journal.transact(|st| {
+        if st.ticket_status(ticket) != TicketStatus::Ready {
+            return Err(RunError::IllegalStatus);
+        }
+        if st.active_run_of(ticket).is_some() {
+            return Err(RunError::ActiveRunExists);
+        }
+        let n = st.runs.values().filter(|r| r.ticket == ticket).count() + 1;
+        started = format!("{ticket}-r{n}");
+        Ok(vec![Event::RunStarted {
+            run: started.clone(),
+            ticket: ticket.into(),
+            stage: first.clone(),
+            workflow: digest.clone(),
+            owner: env.owner.clone(),
+            expires,
+        }])
+    })?;
+    view_of(&state, &started, &stages)
 }
 
 pub fn advance(
@@ -62,7 +168,34 @@ pub fn advance(
     epoch: u64,
     mv: Move,
 ) -> Result<RunView, DomainError> {
-    todo!()
+    let digest = trust(env)?;
+    let stages = context::stages(env.ctx, env.workflow)?;
+    let current = env.journal.read()?;
+    let mut def_hashes = BTreeMap::new();
+    let gates = current
+        .runs
+        .get(run)
+        .and_then(|r| stages.iter().find(|s| s.id == r.stage))
+        .map(|s| s.gates.as_slice())
+        .unwrap_or_default();
+    for g in gates {
+        let def = commands::load(env.ctx, &g.command).map_err(cmd_err)?;
+        def_hashes.insert(g.command.clone(), commands::def_hash(&def));
+    }
+    let live = Live {
+        fingerprint: observe(env, &digest)?,
+        def_hashes,
+        subjects: BTreeMap::new(),
+        now: (env.now)(),
+    };
+    let caller = Caller {
+        owner: env.owner.clone(),
+        epoch,
+    };
+    let state = env
+        .journal
+        .transact(|st| machine::decide(st, &stages, run, rev, &caller, &mv, &live))?;
+    view_of(&state, run, &stages)
 }
 
 pub fn verify(
@@ -72,15 +205,106 @@ pub fn verify(
     command: &str,
     cancel: &AtomicBool,
 ) -> Result<AttemptView, DomainError> {
-    todo!()
+    let digest = trust(env)?;
+    let stages = context::stages(env.ctx, env.workflow)?;
+    let current = env.journal.read()?;
+    let r = current.runs.get(run).ok_or(RunError::UnknownRun)?;
+    let stage = stages
+        .iter()
+        .find(|s| s.id == r.stage)
+        .ok_or(RunError::Corrupt)?;
+    if !stage.gates.iter().any(|g| g.command == command) {
+        return Err(RunError::IllegalMove.into());
+    }
+    let def = commands::load(env.ctx, command).map_err(cmd_err)?;
+    let prepared = commands::prepare(def, &stage.id, &env.app.root).map_err(cmd_err)?;
+    let pre = observe(env, &digest)?;
+    let caller = Caller {
+        owner: env.owner.clone(),
+        epoch,
+    };
+    let now = (env.now)();
+    // The intent is durable before anything is spawned.
+    env.journal.transact(|st| {
+        machine::start_attempt(st, run, &caller, command, &prepared.def_hash, now)
+    })?;
+    let result = commands::execute(&prepared, cancel);
+    let post = observe(env, &bundle_digest(&bundle_snapshot(env.ctx)?))?;
+    let outcome = if post == pre {
+        result.outcome
+    } else {
+        Outcome::Stale
+    };
+    let state = env.journal.transact(|_| {
+        Ok(vec![Event::AttemptFinished {
+            run: run.into(),
+            command: command.into(),
+            epoch,
+            outcome: outcome.clone(),
+            post: post.clone(),
+        }])
+    })?;
+    // A holder fenced out meanwhile has its result dropped by the journal.
+    let fenced = state.runs.get(run).is_none_or(|r| r.lease.epoch != epoch);
+    Ok(AttemptView {
+        command: command.into(),
+        outcome: if fenced { Outcome::Stale } else { outcome },
+        def_hash: prepared.def_hash,
+        truncated: result.truncated,
+    })
 }
 
 pub fn approve(env: &Env, run: &str, rev: u64) -> Result<(), DomainError> {
-    todo!()
+    let digest = trust(env)?;
+    let stages = context::stages(env.ctx, env.workflow)?;
+    env.journal.transact(|st| {
+        let r = st.runs.get(run).ok_or(RunError::UnknownRun)?;
+        if r.status != RunStatus::Active {
+            return Err(RunError::NotActive);
+        }
+        if rev != r.revision {
+            return Err(RunError::StaleRevision {
+                current: r.revision,
+            });
+        }
+        if digest != r.workflow {
+            return Err(RunError::WorkflowChanged);
+        }
+        let stage = stages
+            .iter()
+            .find(|s| s.id == r.stage)
+            .ok_or(RunError::Corrupt)?;
+        if !stage.approval {
+            return Err(RunError::IllegalMove);
+        }
+        Ok(vec![Event::Approved {
+            run: run.into(),
+            approval: Approval {
+                stage: stage.id.clone(),
+                revision: r.revision,
+                workflow: r.workflow.clone(),
+                subject: None,
+            },
+        }])
+    })?;
+    Ok(())
 }
 
+/// The ticket's live run, else its most recent one.
 pub fn status(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
-    todo!()
+    trust(env)?;
+    valid_ticket(ticket)?;
+    let stages = context::stages(env.ctx, env.workflow)?;
+    let state = env.journal.read()?;
+    let run = state.active_run_of(ticket).or_else(|| {
+        state
+            .runs
+            .values()
+            .filter(|r| r.ticket == ticket)
+            .max_by_key(|r| r.id.rsplit("-r").next().and_then(|n| n.parse::<u64>().ok()))
+    });
+    let run = run.ok_or(RunError::UnknownRun)?;
+    Ok(view(&state, run, &stages))
 }
 
 #[cfg(test)]
