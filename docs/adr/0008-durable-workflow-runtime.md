@@ -22,7 +22,7 @@ Chosen: a local append-only journal using only the standard library (`serde_json
 - Ticket status lives in the journal, its only writable authority, and drifts from `tickets/*.md` until HIVE-031 projects it.
 - Trust receipt interface: every runtime operation calls `security::check(receipt, expected)` with `expected.bundle_hash` set to the real bundle digest. HIVE-030 issues receipts. Until then the hidden CLI refuses to run without one, and there is no receipt file loader and no env or flag bypass.
 - Approvals and lease identity are advisory: the owner is the app git `user.name <email>`, so the control is same-user, not cryptographic. The lease epoch is the fencing token; an attempt result with a stale epoch is ignored.
-- Dependency: `rustix` is added as a direct `[target.'cfg(unix)'.dependencies]` entry (`default-features = false`, features `std` and `process`), already in `Cargo.lock` through `tempfile`. It is used only for process-group kill, which std cannot do and `unsafe_code = "forbid"` rules out doing by hand. Fallback if it adds lockfile packages: spawn `kill -- -PGID` with fixed argv.
+- Dependency: `rustix` is added as a direct `[target.'cfg(unix)'.dependencies]` entry (`default-features = false`, features `std`, `process` and `fs`), already in `Cargo.lock` through `tempfile`. `process` is for process-group kill, which std cannot do and `unsafe_code = "forbid"` rules out doing by hand; `fs` is for the `O_NOFOLLOW|O_NONBLOCK` opens in the fingerprint. Nothing else. Fallback if it adds lockfile packages: spawn `kill -- -PGID` with fixed argv.
 
 ## Alternatives considered
 
