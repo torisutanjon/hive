@@ -4,6 +4,7 @@ mod config;
 mod context;
 mod domain;
 mod evidence;
+mod journal;
 mod machine;
 mod mcp;
 mod security;

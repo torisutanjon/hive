@@ -62,8 +62,14 @@ pub enum RunError {
     ActiveRunExists,
     #[error("illegal status change")]
     IllegalStatus,
-    #[error("corrupt run state")]
+    #[error("internal error")]
     Corrupt,
+    #[error("journal i/o error")]
+    Io,
+    #[error("journal must live outside the repositories")]
+    InsideRepo,
+    #[error("invalid project id")]
+    BadProjectId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
