@@ -570,11 +570,13 @@ pub fn take_lease(
     }])
 }
 
-/// Records the intent to run a gate command, before it is spawned. Fenced like any run op.
+/// Records the intent to run a gate command, before it is spawned. Fenced like any run op,
+/// and bound to the revision the caller chose the stage at.
 pub fn start_attempt(
     state: &State,
     run: &str,
     who: &Caller,
+    rev: u64,
     command: &str,
     def_hash: &str,
     now: u64,
@@ -582,6 +584,11 @@ pub fn start_attempt(
     let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
     if r.status != RunStatus::Active {
         return Err(RunError::NotActive);
+    }
+    if rev != r.revision {
+        return Err(RunError::StaleRevision {
+            current: r.revision,
+        });
     }
     check_lease(&r.lease, who, now)?;
     Ok(vec![Event::AttemptStarted {

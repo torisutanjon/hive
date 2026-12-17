@@ -248,6 +248,7 @@ pub fn verify(
     let stages = bundle.stages(env)?;
     let current = env.journal.read()?;
     let r = current.runs.get(run).ok_or(RunError::UnknownRun)?;
+    let rev = r.revision;
     let stage = stages
         .iter()
         .find(|s| s.id == r.stage)
@@ -265,7 +266,7 @@ pub fn verify(
     let now = (env.now)();
     // The intent is durable before anything is spawned.
     let started = env.journal.transact(|st| {
-        machine::start_attempt(st, run, &caller, command, &prepared.def_hash, now)
+        machine::start_attempt(st, run, &caller, rev, command, &prepared.def_hash, now)
     })?;
     // The transaction applied our event last, so the newest attempt is ours.
     let attempt = started

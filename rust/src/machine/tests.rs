@@ -698,7 +698,7 @@ fn interrupted_latest_attempt_does_not_satisfy() {
 #[test]
 fn start_attempt_is_fenced_and_applies() {
     let (mut state, _) = fixture("05-verify");
-    let events = start_attempt(&state, "r1", &me(), "v", "d2", 10).unwrap();
+    let events = start_attempt(&state, "r1", &me(), 3, "v", "d2", 10).unwrap();
     assert_eq!(
         events,
         vec![Event::AttemptStarted {
@@ -715,22 +715,22 @@ fn start_attempt_is_fenced_and_applies() {
         epoch: 2,
     };
     assert_eq!(
-        start_attempt(&state, "r1", &other, "v", "d", 10),
+        start_attempt(&state, "r1", &other, 3, "v", "d", 10),
         Err(RunError::NotOwner)
     );
     assert_eq!(
-        start_attempt(&state, "r1", &me(), "v", "d", 1000),
+        start_attempt(&state, "r1", &me(), 3, "v", "d", 1000),
         Err(RunError::LeaseExpired)
     );
     assert_eq!(
-        start_attempt(&state, "nope", &me(), "v", "d", 10),
+        start_attempt(&state, "nope", &me(), 3, "v", "d", 10),
         Err(RunError::UnknownRun)
     );
     events.iter().for_each(|e| state.apply(e).unwrap());
     assert_eq!(run_mut(&mut state).attempts.last().unwrap().finished, None);
     run_mut(&mut state).status = R::Blocked;
     assert_eq!(
-        start_attempt(&state, "r1", &me(), "v", "d", 10),
+        start_attempt(&state, "r1", &me(), 3, "v", "d", 10),
         Err(RunError::NotActive)
     );
 }
@@ -810,7 +810,7 @@ fn in_review_to_done_needs_a_complete_latest_run() {
 
 fn started_event(state: &State) -> Event {
     let who = me();
-    let mut events = start_attempt(state, "r1", &who, "v", "d", 10).unwrap();
+    let mut events = start_attempt(state, "r1", &who, 3, "v", "d", 10).unwrap();
     events.remove(0)
 }
 
@@ -861,4 +861,16 @@ fn finishing_a_missing_or_finished_attempt_is_corrupt() {
     // A fenced-out holder's result is ignored whatever its index.
     assert_eq!(state.apply(&finish_event(7, 1, Outcome::Passed)), Ok(()));
     assert_eq!(state, before);
+}
+
+#[test]
+fn start_attempt_refuses_a_stale_revision() {
+    // The run moved on between the caller's read and its start_attempt.
+    let (state, _) = fixture("05-verify");
+    for stale in [2, 4] {
+        assert_eq!(
+            start_attempt(&state, "r1", &me(), stale, "v", "d", 10),
+            Err(RunError::StaleRevision { current: 3 })
+        );
+    }
 }

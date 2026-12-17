@@ -296,7 +296,9 @@ fn interrupted_attempt_reads_interrupted_and_does_not_satisfy() {
         epoch: 1,
     };
     f.journal
-        .transact(|st| crate::machine::start_attempt(st, &v.run, &who, "check", "h", 100))
+        .transact(|st| {
+            crate::machine::start_attempt(st, &v.run, &who, v.revision, "check", "h", 100)
+        })
         .unwrap();
     let (r, n) = (good_receipt(&f), &now);
     let e = env(&f, "standard", Some(&r), n);
