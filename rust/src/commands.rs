@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -178,6 +178,8 @@ pub enum Outcome {
     Cancelled,
     SpawnFailed,
     Signaled,
+    /// An escaped process still holds the output pipes; never satisfies a gate.
+    Leaked,
 }
 
 /// What a stage gate expects of a command.
@@ -209,6 +211,8 @@ pub struct RunResult {
 
 const POLL: Duration = Duration::from_millis(20);
 const KILL_GRACE: Duration = Duration::from_millis(100);
+/// How long to wait for the pipes to close after the group kill.
+const PIPE_WAIT: Duration = Duration::from_secs(1);
 
 /// One byte budget shared by both drain threads.
 struct Budget {
@@ -216,20 +220,27 @@ struct Budget {
     truncated: bool,
 }
 
-/// Reads to EOF, keeping bytes while the shared budget lasts and discarding the rest.
-fn drain<R: Read>(mut pipe: R, budget: Arc<Mutex<Budget>>) -> Vec<u8> {
-    let mut kept = Vec::new();
+/// Reads to EOF into `out`, keeping bytes while the shared budget lasts and discarding the rest.
+/// `_done` is dropped on exit, which is how the runner learns the pipe closed.
+fn drain<R: Read>(
+    mut pipe: R,
+    budget: Arc<Mutex<Budget>>,
+    out: Arc<Mutex<Vec<u8>>>,
+    _done: mpsc::Sender<()>,
+) {
     let mut buf = [0u8; 8192];
     loop {
         let n = match pipe.read(&mut buf) {
-            Ok(0) | Err(_) => return kept,
+            Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
         let mut b = budget.lock().unwrap_or_else(PoisonError::into_inner);
         let take = (n as u64).min(b.remaining) as usize;
         b.remaining -= take as u64;
         b.truncated |= take < n;
-        kept.extend_from_slice(&buf[..take]);
+        out.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(&buf[..take]);
     }
 }
 
@@ -302,18 +313,20 @@ pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
         remaining: p.max_output_bytes,
         truncated: false,
     }));
-    let drains: Vec<_> = [
-        child.stdout.take().map(|o| {
-            let b = Arc::clone(&budget);
-            std::thread::spawn(move || drain(o, b))
-        }),
-        child.stderr.take().map(|e| {
-            let b = Arc::clone(&budget);
-            std::thread::spawn(move || drain(e, b))
-        }),
-    ]
-    .into_iter()
-    .collect();
+    let (done_tx, done_rx) = mpsc::channel();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let err = Arc::new(Mutex::new(Vec::new()));
+    // ponytail: a reader thread lives until an escaped (setsid) process closes its pipe;
+    // we detach it after PIPE_WAIT. Avoiding the thread would need a poll loop on the fds.
+    if let Some(o) = child.stdout.take() {
+        let (b, w, d) = (Arc::clone(&budget), Arc::clone(&out), done_tx.clone());
+        std::thread::spawn(move || drain(o, b, w, d));
+    }
+    if let Some(e) = child.stderr.take() {
+        let (b, w, d) = (Arc::clone(&budget), Arc::clone(&err), done_tx.clone());
+        std::thread::spawn(move || drain(e, b, w, d));
+    }
+    drop(done_tx);
 
     let pid = child.id();
     let deadline = Instant::now() + p.timeout;
@@ -338,18 +351,21 @@ pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
     }
     signal_group(pid, Signal::KILL);
     let waited = child.wait().ok();
-    let mut outputs = drains
-        .into_iter()
-        .map(|h| h.and_then(|h| h.join().ok()).unwrap_or_default());
-    let stdout = outputs.next().unwrap_or_default();
-    let stderr = outputs.next().unwrap_or_default();
-    let truncated = budget
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .truncated;
+    // Every sender drops when its reader ends, so `Disconnected` means both pipes closed.
+    let closed = done_rx.recv_timeout(PIPE_WAIT) == Err(mpsc::RecvTimeoutError::Disconnected);
+    let take = |buf: &Mutex<Vec<u8>>| {
+        std::mem::take(&mut *buf.lock().unwrap_or_else(PoisonError::into_inner))
+    };
+    let (stdout, stderr) = (take(&out), take(&err));
+    let truncated = !closed
+        || budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .truncated;
 
     let outcome = match (forced, waited) {
         (Some(o), _) => o,
+        (None, _) if !closed => Outcome::Leaked,
         (None, Some(s)) => match s.code() {
             Some(0) => Outcome::Passed,
             Some(n) => Outcome::Failed(n),

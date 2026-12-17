@@ -299,6 +299,7 @@ fn neither_satisfies_gate() {
         Outcome::Cancelled,
         Outcome::SpawnFailed,
         Outcome::Signaled,
+        Outcome::Leaked,
     ] {
         assert!(!o.satisfies(Expect::Pass) && !o.satisfies(Expect::Fail));
     }
@@ -364,4 +365,23 @@ fn normal_exit_with_leftover_grandchild_is_reaped() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(gone(), "grandchild survived");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn escaped_pipe_holder_does_not_block_runner() {
+    let started = Instant::now();
+    // The leader lingers until setsid has run; the escaped sleep escapes the group kill and holds the pipes.
+    let (r, _, _d) = run_prepared(
+        "/bin/sh",
+        &["-c", "setsid sleep 5 & sleep 0.3"],
+        &[],
+        Duration::from_secs(1),
+        4096,
+        false,
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(r.outcome, Outcome::Leaked);
+    assert!(r.truncated);
+    assert!(!r.outcome.satisfies(Expect::Pass) && !r.outcome.satisfies(Expect::Fail));
 }
