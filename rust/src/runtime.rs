@@ -1,5 +1,4 @@
 //! Runtime ops: trust check, then journal, evidence and runner composed into run operations.
-#![allow(dead_code)] // wired by the CLI in HIVE-027 Goal 9
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -199,15 +198,15 @@ pub fn advance(
 }
 
 pub fn block(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
-    todo!()
+    advance(env, run, rev, epoch, Move::Block)
 }
 
 pub fn unblock(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
-    todo!()
+    advance(env, run, rev, epoch, Move::Unblock)
 }
 
 pub fn abandon(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
-    todo!()
+    advance(env, run, rev, epoch, Move::Abandon)
 }
 
 pub fn verify(
