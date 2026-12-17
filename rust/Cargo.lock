@@ -421,6 +421,7 @@ dependencies = [
  "hyper-util",
  "regex",
  "rmcp",
+ "rustix",
  "serde",
  "serde-saphyr",
  "serde_json",
