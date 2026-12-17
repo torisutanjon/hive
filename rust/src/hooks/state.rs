@@ -70,7 +70,7 @@ pub(super) fn append_log(hooks_dir: &Path, event: &HookEvent, eval: &Evaluation)
     }
 }
 
-pub const DEDUP_WAIT: Duration = Duration::from_secs(60); // ponytail: fixed; matches Claude's default hook timeout
+pub const DEDUP_WAIT: Duration = Duration::from_secs(60); // ponytail: fixed; below the 90 s timeout hive attach writes
 const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 const ORIGINS: &str = "hook-origins";
 

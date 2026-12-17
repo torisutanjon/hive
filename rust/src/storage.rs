@@ -73,7 +73,10 @@ fn check_real(root: &Path, path: &Path) -> Result<(), StorageError> {
 
 /// The target may not exist yet, so the nearest existing ancestor is resolved and re-checked.
 /// Returns the real target and its path relative to the real root.
-fn resolve_for_write(root: &Path, rel: &Path) -> Result<(PathBuf, PathBuf), StorageError> {
+pub(crate) fn resolve_for_write(
+    root: &Path,
+    rel: &Path,
+) -> Result<(PathBuf, PathBuf), StorageError> {
     let abs = lexical(root, rel)?;
     if abs == root {
         return Err(StorageError::NotAFile);

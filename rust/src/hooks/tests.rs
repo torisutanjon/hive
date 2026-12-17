@@ -1286,3 +1286,110 @@ fn guard_rejects_exec_flags_stricter_than_v1() {
         assert!(guard::read_only(cmd), "rejected: {cmd}");
     }
 }
+
+use super::matrix::{self, Support};
+
+fn yes_no(b: bool) -> String {
+    match b {
+        true => "yes".into(),
+        false => "no".into(),
+    }
+}
+
+/// Table rows of docs/hook-capabilities.md; `\|` inside a cell is a literal pipe.
+fn doc_rows() -> Vec<Vec<String>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/hook-capabilities.md");
+    let text = std::fs::read_to_string(&path).expect("docs/hook-capabilities.md");
+    text.lines()
+        .filter(|l| l.starts_with("| claude |") || l.starts_with("| codex |"))
+        .map(|l| {
+            l.replace("\\|", "\u{0}")
+                .trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim().trim_matches('`').replace('\u{0}', "|"))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn matrix_blocks_only_on_verified_rows() {
+    for v in ["2.1.348", "2.1.351"] {
+        assert_eq!(
+            matrix::lookup(Adapter::Claude, Some(v), "PreToolUse"),
+            Support::Blocking { fail_closed: true },
+            "{v}"
+        );
+    }
+    assert_eq!(
+        matrix::lookup(Adapter::Codex, Some("0.178.0"), "PreToolUse"),
+        Support::Blocking { fail_closed: false }
+    );
+    assert_eq!(
+        matrix::lookup(Adapter::Claude, Some("2.1.289"), "PreToolUse"),
+        Support::Advisory
+    );
+    let unverified = [
+        (Adapter::Claude, Some("2.1.349"), "PreToolUse"),
+        (Adapter::Claude, Some("2.1.348"), "PostToolUse"),
+        (Adapter::Claude, Some("2.1.348"), "pretooluse"),
+        (Adapter::Claude, None, "PreToolUse"),
+        (Adapter::Claude, Some(""), "PreToolUse"),
+        (Adapter::Codex, Some("0.178.0"), "PermissionRequest"),
+        (Adapter::Codex, Some("0.177.9"), "PreToolUse"),
+        (Adapter::Codex, Some("2.1.348"), "PreToolUse"),
+    ];
+    for (provider, version, hook) in unverified {
+        assert_eq!(
+            matrix::lookup(provider, version, hook),
+            Support::Unverified,
+            "{provider:?} {version:?} {hook}"
+        );
+    }
+}
+
+#[test]
+fn matrix_doc_lists_every_row_exactly() {
+    let want: Vec<Vec<String>> = matrix::ROWS
+        .iter()
+        .map(|r| {
+            let provider = match r.provider {
+                Adapter::Claude => "claude",
+                Adapter::Codex => "codex",
+            };
+            vec![
+                provider.into(),
+                r.version.into(),
+                r.hook.into(),
+                r.matcher.into(),
+                yes_no(r.blocking),
+                yes_no(r.fail_closed),
+                r.prerequisites.into(),
+                r.doc.into(),
+                r.live.into(),
+            ]
+        })
+        .collect();
+    assert_eq!(doc_rows(), want);
+    assert!(!want.is_empty(), "matrix has no rows");
+    assert!(
+        matrix::ROWS
+            .iter()
+            .all(|r| r.doc == matrix::CLAUDE_DOC || r.doc == matrix::CODEX_DOC)
+    );
+}
+
+#[test]
+fn blocking_rows_have_live_pass() {
+    for r in matrix::ROWS.iter().filter(|r| r.blocking) {
+        assert!(
+            r.live.starts_with("pass "),
+            "{:?} {} {}: {}",
+            r.provider,
+            r.version,
+            r.hook,
+            r.live
+        );
+    }
+}

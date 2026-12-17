@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|apply_patch)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@CMD@",
+            "timeout": 90
+          }
+        ]
+      }
+    ]
+  }
+}
