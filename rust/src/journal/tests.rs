@@ -199,6 +199,7 @@ fn state_survives_reopen() {
         started(),
         Event::AttemptStarted {
             run: "r".into(),
+            attempt: 0,
             command: "t".into(),
             revision: 0,
             epoch: 1,
@@ -206,6 +207,7 @@ fn state_survives_reopen() {
         },
         Event::AttemptFinished {
             run: "r".into(),
+            attempt: 0,
             command: "t".into(),
             epoch: 1,
             outcome: Outcome::Passed,

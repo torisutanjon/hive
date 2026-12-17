@@ -567,6 +567,7 @@ fn apply_violation_is_corrupt() {
     });
     bad(Event::AttemptFinished {
         run: "r1".into(),
+        attempt: 0,
         command: "v".into(),
         epoch: 2,
         outcome: Outcome::Passed,
@@ -589,6 +590,7 @@ fn attempt_with_stale_epoch_ignored() {
     state
         .apply(&Event::AttemptStarted {
             run: "r1".into(),
+            attempt: 0,
             command: "v".into(),
             revision: 3,
             epoch: 2,
@@ -598,6 +600,7 @@ fn attempt_with_stale_epoch_ignored() {
     let before = state.clone();
     let stale = Event::AttemptFinished {
         run: "r1".into(),
+        attempt: 0,
         command: "v".into(),
         epoch: 1,
         outcome: Outcome::Passed,
@@ -607,6 +610,7 @@ fn attempt_with_stale_epoch_ignored() {
     assert_eq!(state, before);
     let ok = Event::AttemptFinished {
         run: "r1".into(),
+        attempt: 0,
         command: "v".into(),
         epoch: 2,
         outcome: Outcome::Passed,
@@ -699,6 +703,7 @@ fn start_attempt_is_fenced_and_applies() {
         events,
         vec![Event::AttemptStarted {
             run: "r1".into(),
+            attempt: 1,
             command: "v".into(),
             revision: 3,
             epoch: 2,
@@ -801,4 +806,59 @@ fn in_review_to_done_needs_a_complete_latest_run() {
             "numeric {to:?}"
         );
     }
+}
+
+fn started_event(state: &State) -> Event {
+    let who = me();
+    let mut events = start_attempt(state, "r1", &who, "v", "d", 10).unwrap();
+    events.remove(0)
+}
+
+fn finish_event(attempt: u64, epoch: u64, outcome: Outcome) -> Event {
+    Event::AttemptFinished {
+        run: "r1".into(),
+        attempt,
+        command: "v".into(),
+        epoch,
+        outcome,
+        post: fp(),
+    }
+}
+
+#[test]
+fn interleaved_attempts_finish_onto_their_own_index() {
+    let (mut state, _) = fixture("01-intake");
+    for want in [0, 1] {
+        let e = started_event(&state);
+        assert!(matches!(&e, Event::AttemptStarted { attempt, .. } if *attempt == want));
+        state.apply(&e).unwrap();
+    }
+    // The second attempt finishes first; neither result may land on the other.
+    state.apply(&finish_event(1, 2, Outcome::Passed)).unwrap();
+    state
+        .apply(&finish_event(0, 2, Outcome::Failed(1)))
+        .unwrap();
+    let outcomes: Vec<_> = state.runs["r1"]
+        .attempts
+        .iter()
+        .map(|a| a.finished.as_ref().unwrap().outcome.clone())
+        .collect();
+    assert_eq!(outcomes, [Outcome::Failed(1), Outcome::Passed]);
+}
+
+#[test]
+fn finishing_a_missing_or_finished_attempt_is_corrupt() {
+    let (mut state, _) = fixture("01-intake");
+    state.apply(&started_event(&state)).unwrap();
+    state.apply(&finish_event(0, 2, Outcome::Passed)).unwrap();
+    let before = state.clone();
+    for e in [
+        finish_event(0, 2, Outcome::Passed),
+        finish_event(1, 2, Outcome::Passed),
+    ] {
+        assert_eq!(state.apply(&e), Err(RunError::Corrupt), "{e:?}");
+    }
+    // A fenced-out holder's result is ignored whatever its index.
+    assert_eq!(state.apply(&finish_event(7, 1, Outcome::Passed)), Ok(()));
+    assert_eq!(state, before);
 }

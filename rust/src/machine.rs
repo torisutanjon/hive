@@ -157,6 +157,7 @@ pub enum Event {
     },
     AttemptStarted {
         run: String,
+        attempt: u64,
         command: String,
         revision: u64,
         epoch: u64,
@@ -164,6 +165,7 @@ pub enum Event {
     },
     AttemptFinished {
         run: String,
+        attempt: u64,
         command: String,
         epoch: u64,
         outcome: Outcome,
@@ -303,12 +305,14 @@ impl State {
             }
             Event::AttemptStarted {
                 run,
+                attempt,
                 command,
                 revision,
                 epoch,
                 def_hash,
             } => {
                 let r = self.run_mut(run)?;
+                guard(*attempt == r.attempts.len() as u64)?;
                 guard(*revision == r.revision && *epoch == r.lease.epoch)?;
                 r.attempts.push(Attempt {
                     command: command.clone(),
@@ -320,6 +324,7 @@ impl State {
             }
             Event::AttemptFinished {
                 run,
+                attempt,
                 command,
                 epoch,
                 outcome,
@@ -330,13 +335,12 @@ impl State {
                 if *epoch != r.lease.epoch {
                     return Ok(());
                 }
-                let open = r
-                    .attempts
-                    .iter_mut()
-                    .rev()
-                    .find(|a| a.command == *command && a.epoch == *epoch && a.finished.is_none())
+                let own = usize::try_from(*attempt)
+                    .ok()
+                    .and_then(|i| r.attempts.get_mut(i))
                     .ok_or(RunError::Corrupt)?;
-                open.finished = Some(Finished {
+                guard(own.command == *command && own.epoch == *epoch && own.finished.is_none())?;
+                own.finished = Some(Finished {
                     outcome: outcome.clone(),
                     post: post.clone(),
                 });
@@ -582,6 +586,7 @@ pub fn start_attempt(
     check_lease(&r.lease, who, now)?;
     Ok(vec![Event::AttemptStarted {
         run: run.to_string(),
+        attempt: r.attempts.len() as u64,
         command: command.to_string(),
         revision: r.revision,
         epoch: r.lease.epoch,

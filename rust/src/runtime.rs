@@ -264,9 +264,15 @@ pub fn verify(
     };
     let now = (env.now)();
     // The intent is durable before anything is spawned.
-    env.journal.transact(|st| {
+    let started = env.journal.transact(|st| {
         machine::start_attempt(st, run, &caller, command, &prepared.def_hash, now)
     })?;
+    // The transaction applied our event last, so the newest attempt is ours.
+    let attempt = started
+        .runs
+        .get(run)
+        .and_then(|r| r.attempts.len().checked_sub(1))
+        .ok_or(RunError::Corrupt)? as u64;
     let result = commands::execute(&prepared, cancel);
     let post = observe(env, &bundle_digest(&bundle_snapshot(env.ctx)?))?;
     let outcome = if post == pre {
@@ -277,6 +283,7 @@ pub fn verify(
     let state = env.journal.transact(|_| {
         Ok(vec![Event::AttemptFinished {
             run: run.into(),
+            attempt,
             command: command.into(),
             epoch,
             outcome: outcome.clone(),
