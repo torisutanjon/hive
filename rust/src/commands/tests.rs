@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::storage::tests::real_git;
 use crate::storage::{ContextRepo, Git};
@@ -133,10 +135,12 @@ fn rejects_bad_env_names_and_argv_bounds() {
     }
 }
 
+type Edit = Box<dyn Fn(&mut Def)>;
+
 #[test]
 fn hash_changes_per_exec_field() {
     let base = prepared(ok_def()).def_hash;
-    let edits: Vec<(&str, Box<dyn Fn(&mut Def)>)> = vec![
+    let edits: Vec<(&str, Edit)> = vec![
         (
             "executable",
             Box::new(|d| d.executable = "/usr/bin/env".into()),
