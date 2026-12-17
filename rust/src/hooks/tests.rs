@@ -1379,3 +1379,18 @@ fn matrix_doc_lists_every_row_exactly() {
             .all(|r| r.doc == matrix::CLAUDE_DOC || r.doc == matrix::CODEX_DOC)
     );
 }
+
+#[test]
+#[ignore = "needs the manual live runs (HIVE-044 Goal 5)"]
+fn blocking_rows_have_live_pass() {
+    for r in matrix::ROWS.iter().filter(|r| r.blocking) {
+        assert!(
+            r.live.starts_with("pass "),
+            "{:?} {} {}: {}",
+            r.provider,
+            r.version,
+            r.hook,
+            r.live
+        );
+    }
+}
