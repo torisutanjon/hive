@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::domain::{self, DomainError};
+use crate::domain;
 use crate::storage::{self, ContextRepo};
 use crate::{config, context};
 
@@ -101,16 +101,19 @@ fn validate(def: &Def) -> Result<(), CommandError> {
 }
 
 pub fn load(repo: &ContextRepo, id: &str) -> Result<Def, CommandError> {
+    let snapshot = context::bundle_snapshot(repo).map_err(|_| CommandError::Internal)?;
+    load_in(&snapshot, id)
+}
+
+/// The definition parsed from `snapshot` bytes, so it matches what was hashed.
+pub fn load_in(snapshot: &[(String, Vec<u8>)], id: &str) -> Result<Def, CommandError> {
     if !valid_id(id) {
         return Err(CommandError::Invalid);
     }
-    let record =
-        context::read_record(repo, &format!("commands/{id}.yaml")).map_err(|e| match e {
-            DomainError::Context(_) => CommandError::Unknown,
-            _ => CommandError::Internal,
-        })?;
+    let bytes = context::snapshot_file(snapshot, &format!("commands/{id}.yaml"))
+        .map_err(|_| CommandError::Unknown)?;
     let def: Def = serde_saphyr::with_deserializer_from_str_with_options(
-        &record.content,
+        &String::from_utf8_lossy(bytes),
         config::yaml_options(),
         |de| Def::deserialize(de),
     )

@@ -384,6 +384,18 @@ fn stages_missing_contract_named() {
 }
 
 #[test]
+fn stages_in_reads_the_snapshot_not_the_disk() {
+    let (dir, repo) = bundle("seed");
+    let snapshot = bundle_snapshot(&repo).unwrap();
+    let before = stages(&repo, "standard").unwrap();
+    let wf = dir.path().join("workflows/standard/workflow.yaml");
+    let text = std::fs::read_to_string(&wf).unwrap();
+    std::fs::write(&wf, text.replace("approval: true", "approval: false")).unwrap();
+    assert_ne!(stages(&repo, "standard").unwrap(), before);
+    assert_eq!(stages_in(&snapshot, "standard").unwrap(), before);
+}
+
+#[test]
 fn stages_bad_name_refused() {
     let (_dir, repo) = bundle("seed");
     assert!(stages(&repo, "../x").is_err());

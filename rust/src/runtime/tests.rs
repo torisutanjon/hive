@@ -681,3 +681,13 @@ fn e2e_command_killed_mid_gate_reads_interrupted_after_restart() {
     let mut d = spawn_child(&rt.base, "d");
     assert!(d.wait().unwrap().success(), "phase d failed");
 }
+
+/// Ops must parse stages and commands from the snapshot `trust` hashed, never from a
+/// second read of the working tree. Source check: simple and deterministic.
+#[test]
+fn ops_never_reread_the_working_tree_for_stages_or_commands() {
+    let src = include_str!("../runtime.rs");
+    for banned in ["context::stages(", "commands::load("] {
+        assert!(!src.contains(banned), "runtime.rs calls {banned}");
+    }
+}

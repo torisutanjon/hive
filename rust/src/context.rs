@@ -324,7 +324,28 @@ struct StageDef {
     #[serde(default)]
     approval: bool,
 }
+/// A file of a bundle snapshot by its bundle-relative path.
+pub(crate) fn snapshot_file<'a>(
+    snapshot: &'a [(String, Vec<u8>)],
+    rel: &str,
+) -> Result<&'a [u8], DomainError> {
+    snapshot
+        .iter()
+        .find(|(path, _)| path == rel)
+        .map(|(_, bytes)| bytes.as_slice())
+        .ok_or_else(|| context("not found"))
+}
+
 pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainError> {
+    stages_in(&bundle_snapshot(repo)?, workflow)
+}
+
+/// The workflow's stages parsed from `snapshot` bytes, so they match what was hashed.
+/// A contract must be a file of the snapshot.
+pub fn stages_in(
+    snapshot: &[(String, Vec<u8>)],
+    workflow: &str,
+) -> Result<Vec<Stage>, DomainError> {
     if workflow.is_empty()
         || !workflow
             .bytes()
@@ -333,7 +354,7 @@ pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainEr
         return Err(context("invalid workflow name"));
     }
     let rel = format!("workflows/{workflow}/workflow.yaml");
-    let yaml = metadata_yaml(&rel, &read_bytes(repo, &rel)?)?.ok_or(DomainError::Internal)?;
+    let yaml = metadata_yaml(&rel, snapshot_file(snapshot, &rel)?)?.ok_or(DomainError::Internal)?;
     let wf: WorkflowFile = parse(&rel, &yaml)?;
     if wf.stages.is_empty() {
         return Err(DomainError::Context(format!("{rel}: no stages")));
@@ -346,10 +367,7 @@ pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainEr
                 def.id
             )));
         }
-        if !repo
-            .resolve_safe(Path::new(&def.contract))
-            .is_ok_and(|abs| abs.is_file())
-        {
+        if snapshot_file(snapshot, &def.contract).is_err() {
             return Err(DomainError::Context(format!(
                 "{rel}: stage {} contract {} not found",
                 def.id, def.contract

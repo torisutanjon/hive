@@ -66,16 +66,33 @@ fn valid_ticket(ticket: &str) -> Result<(), DomainError> {
         .ok_or_else(|| DomainError::Context("invalid ticket id".into()))
 }
 
+/// The bundle as `trust` hashed it. Stages and command definitions are parsed from these
+/// bytes, never from a second read of the working tree, so they match the digest.
+struct Bundle {
+    snapshot: Vec<(String, Vec<u8>)>,
+    digest: String,
+}
+
+impl Bundle {
+    fn stages(&self, env: &Env) -> Result<Vec<Stage>, DomainError> {
+        context::stages_in(&self.snapshot, env.workflow)
+    }
+
+    fn def(&self, command: &str) -> Result<commands::Def, DomainError> {
+        commands::load_in(&self.snapshot, command).map_err(cmd_err)
+    }
+}
+
 /// First step of every op: the receipt must match this project and the current bundle.
-/// Returns the bundle digest it was checked against.
-fn trust(env: &Env) -> Result<String, DomainError> {
-    let digest = bundle_digest(&bundle_snapshot(env.ctx)?);
+fn trust(env: &Env) -> Result<Bundle, DomainError> {
+    let snapshot = bundle_snapshot(env.ctx)?;
+    let digest = bundle_digest(&snapshot);
     let expected = TrustContext {
         project_id: env.project_id.into(),
         bundle_hash: digest.clone(),
     };
     security::check(env.receipt, &expected).map_err(RunError::Trust)?;
-    Ok(digest)
+    Ok(Bundle { snapshot, digest })
 }
 
 fn observe(env: &Env, digest: &str) -> Result<Fingerprint, DomainError> {
@@ -133,9 +150,9 @@ pub fn set_ticket_status(
 }
 
 pub fn start(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
-    let digest = trust(env)?;
+    let bundle = trust(env)?;
     valid_ticket(ticket)?;
-    let stages = context::stages(env.ctx, env.workflow)?;
+    let stages = bundle.stages(env)?;
     let first = stages.first().ok_or(DomainError::Internal)?.id.clone();
     let expires = (env.now)() + machine::LEASE_TTL;
     let mut started = String::new();
@@ -152,7 +169,7 @@ pub fn start(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
             run: started.clone(),
             ticket: ticket.into(),
             stage: first.clone(),
-            workflow: digest.clone(),
+            workflow: bundle.digest.clone(),
             owner: env.owner.clone(),
             expires,
         }])
@@ -167,8 +184,8 @@ pub fn advance(
     epoch: u64,
     mv: Move,
 ) -> Result<RunView, DomainError> {
-    let digest = trust(env)?;
-    let stages = context::stages(env.ctx, env.workflow)?;
+    let bundle = trust(env)?;
+    let stages = bundle.stages(env)?;
     let current = env.journal.read()?;
     let mut def_hashes = BTreeMap::new();
     let gates = current
@@ -178,11 +195,11 @@ pub fn advance(
         .map(|s| s.gates.as_slice())
         .unwrap_or_default();
     for g in gates {
-        let def = commands::load(env.ctx, &g.command).map_err(cmd_err)?;
+        let def = bundle.def(&g.command)?;
         def_hashes.insert(g.command.clone(), commands::def_hash(&def));
     }
     let live = Live {
-        fingerprint: observe(env, &digest)?,
+        fingerprint: observe(env, &bundle.digest)?,
         def_hashes,
         subjects: BTreeMap::new(),
         now: (env.now)(),
@@ -216,8 +233,8 @@ pub fn verify(
     command: &str,
     cancel: &AtomicBool,
 ) -> Result<AttemptView, DomainError> {
-    let digest = trust(env)?;
-    let stages = context::stages(env.ctx, env.workflow)?;
+    let bundle = trust(env)?;
+    let stages = bundle.stages(env)?;
     let current = env.journal.read()?;
     let r = current.runs.get(run).ok_or(RunError::UnknownRun)?;
     let stage = stages
@@ -227,9 +244,9 @@ pub fn verify(
     if !stage.gates.iter().any(|g| g.command == command) {
         return Err(RunError::IllegalMove.into());
     }
-    let def = commands::load(env.ctx, command).map_err(cmd_err)?;
+    let def = bundle.def(command)?;
     let prepared = commands::prepare(def, &stage.id, &env.app.root).map_err(cmd_err)?;
-    let pre = observe(env, &digest)?;
+    let pre = observe(env, &bundle.digest)?;
     let caller = Caller {
         owner: env.owner.clone(),
         epoch,
@@ -266,8 +283,8 @@ pub fn verify(
 }
 
 pub fn approve(env: &Env, run: &str, rev: u64) -> Result<(), DomainError> {
-    let digest = trust(env)?;
-    let stages = context::stages(env.ctx, env.workflow)?;
+    let bundle = trust(env)?;
+    let stages = bundle.stages(env)?;
     env.journal.transact(|st| {
         let r = st.runs.get(run).ok_or(RunError::UnknownRun)?;
         if r.status != RunStatus::Active {
@@ -278,7 +295,7 @@ pub fn approve(env: &Env, run: &str, rev: u64) -> Result<(), DomainError> {
                 current: r.revision,
             });
         }
-        if digest != r.workflow {
+        if bundle.digest != r.workflow {
             return Err(RunError::WorkflowChanged);
         }
         let stage = stages
@@ -303,9 +320,9 @@ pub fn approve(env: &Env, run: &str, rev: u64) -> Result<(), DomainError> {
 
 /// The ticket's live run, else its most recent one.
 pub fn status(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
-    trust(env)?;
+    let bundle = trust(env)?;
     valid_ticket(ticket)?;
-    let stages = context::stages(env.ctx, env.workflow)?;
+    let stages = bundle.stages(env)?;
     let state = env.journal.read()?;
     let run = state
         .active_run_of(ticket)

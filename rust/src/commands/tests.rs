@@ -65,6 +65,22 @@ fn rejects_invalid_yaml_and_unknown_field() {
 }
 
 #[test]
+fn load_in_reads_the_snapshot_not_the_disk() {
+    let (dir, repo) = repo_with("echo", &fixture_text("ok"));
+    let snapshot = context::bundle_snapshot(&repo).unwrap();
+    let before = load(&repo, "echo").unwrap();
+    let edited = fixture_text("ok").replace("timeout_seconds: 5", "timeout_seconds: 9");
+    std::fs::write(dir.path().join("commands/echo.yaml"), edited).unwrap();
+    assert_ne!(def_hash(&load(&repo, "echo").unwrap()), def_hash(&before));
+    let got = load_in(&snapshot, "echo").unwrap();
+    assert_eq!(def_hash(&got), def_hash(&before));
+    assert!(matches!(
+        load_in(&snapshot, "nope"),
+        Err(CommandError::Unknown)
+    ));
+}
+
+#[test]
 fn rejects_disallowed_stage() {
     let root = tempfile::tempdir().unwrap();
     let err = prepare(ok_def(), "05-review", root.path()).unwrap_err();
