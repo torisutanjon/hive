@@ -7,6 +7,7 @@ mod evidence;
 mod journal;
 mod machine;
 mod mcp;
+mod runtime;
 mod security;
 mod serve;
 mod storage;
