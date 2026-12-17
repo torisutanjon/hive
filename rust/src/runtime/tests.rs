@@ -370,3 +370,208 @@ fn restart_restores_state() {
     assert_eq!(before.stage, "03-test");
     assert_eq!(f.journal.read().unwrap(), reopened.read().unwrap());
 }
+
+/// One tempdir holding the context copy, the app repo and the journal dir, so a second
+/// process can reopen the same three places from `base` alone.
+struct Rt {
+    _tmp: Option<TempDir>,
+    base: PathBuf,
+    app_root: PathBuf,
+    ctx_root: PathBuf,
+    ctx: ContextRepo,
+    app: Git,
+    journal: Journal,
+    workflow: &'static str,
+}
+
+impl Rt {
+    fn new(workflow: &'static str) -> Rt {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        for d in ["ctx", "app", "state"] {
+            std::fs::create_dir(base.join(d)).unwrap();
+        }
+        copy_dir(
+            &manifest_dir().join("tests/fixtures/icm/e2e"),
+            &base.join("ctx"),
+        );
+        git(&base.join("app"), &["init", "-q"]);
+        std::fs::write(base.join("app/README.md"), "app\n").unwrap();
+        git(&base.join("app"), &["add", "."]);
+        git(&base.join("app"), &["commit", "-q", "-m", "init"]);
+        Rt::at(base, Some(tmp), workflow)
+    }
+
+    fn at(base: PathBuf, tmp: Option<TempDir>, workflow: &'static str) -> Rt {
+        let (app_root, ctx_root) = (base.join("app"), base.join("ctx"));
+        let ctx = ContextRepo::new(Git {
+            program: real_git().into_os_string(),
+            root: ctx_root.clone(),
+        })
+        .unwrap();
+        let app = Git {
+            program: real_git().into_os_string(),
+            root: app_root.clone(),
+        };
+        let journal = Journal::open(&base.join("state"), PROJECT, &[&ctx_root, &app_root]).unwrap();
+        Rt {
+            _tmp: tmp,
+            base,
+            app_root,
+            ctx_root,
+            ctx,
+            app,
+            journal,
+            workflow,
+        }
+    }
+
+    /// A fresh handle on the same places, as a restarted process would have.
+    fn open(base: &Path, workflow: &'static str) -> Rt {
+        Rt::at(base.to_path_buf(), None, workflow)
+    }
+
+    /// Runs `f` with an env whose receipt matches the bundle as it is right now.
+    fn with<R>(&self, f: impl FnOnce(&Env) -> R) -> R {
+        let r = receipt_for(PROJECT, bundle_digest(&bundle_snapshot(&self.ctx).unwrap()));
+        f(&Env {
+            ctx: &self.ctx,
+            app: &self.app,
+            project_id: PROJECT,
+            workflow: self.workflow,
+            journal: &self.journal,
+            receipt: Some(&r),
+            owner: "me".into(),
+            now: &now,
+        })
+    }
+
+    fn start(&self) -> RunView {
+        self.with(|e| {
+            set_ticket_status(e, TICKET, TicketStatus::Ready).unwrap();
+            start(e, TICKET).unwrap()
+        })
+    }
+
+    fn advance(&self, run: &str, rev: u64, mv: Move) -> Result<RunView, DomainError> {
+        self.with(|e| advance(e, run, rev, 1, mv))
+    }
+
+    fn go(&self, v: &RunView, to: &str) -> RunView {
+        self.advance(&v.run, v.revision, Move::Advance(to.into()))
+            .unwrap()
+    }
+
+    fn approve(&self, v: &RunView) {
+        self.with(|e| approve(e, &v.run, v.revision)).unwrap();
+    }
+
+    fn verify(&self, run: &str, command: &str) -> AttemptView {
+        let cancel = AtomicBool::new(false);
+        self.with(|e| verify(e, run, 1, command, &cancel)).unwrap()
+    }
+
+    fn status(&self) -> RunView {
+        self.with(|e| status(e, TICKET)).unwrap()
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.app_root.join("marker.txt")
+    }
+}
+
+fn is_missing_or_stale(r: &Result<RunView, DomainError>) -> bool {
+    is_run(r, RunError::MissingEvidence) || is_run(r, RunError::StaleEvidence)
+}
+
+/// 01 -> 04: a failing probe blocks 03-test, then a created marker lets it pass.
+fn walk_to_04(rt: &Rt) -> RunView {
+    let v = rt.start();
+    let v = rt.go(&v, "02-plan");
+    rt.approve(&v);
+    let v = rt.go(&v, "03-test");
+    assert_eq!(rt.verify(&v.run, "probe").outcome, Outcome::Failed(1));
+    assert!(is_missing_or_stale(&rt.advance(
+        &v.run,
+        v.revision,
+        Move::Advance("04-implement".into())
+    )));
+    std::fs::write(rt.marker(), "x\n").unwrap();
+    assert_eq!(rt.verify(&v.run, "probe").outcome, Outcome::Passed);
+    rt.go(&v, "04-implement")
+}
+
+/// 04 -> 06 through the probe gate at 05-verify.
+fn walk_to_06(rt: &Rt, v: &RunView) -> RunView {
+    let v = rt.go(v, "05-verify");
+    assert_eq!(rt.verify(&v.run, "probe").outcome, Outcome::Passed);
+    rt.go(&v, "06-review")
+}
+
+/// 06 -> 07 and Complete.
+fn finish(rt: &Rt, v: &RunView) -> RunView {
+    rt.approve(v);
+    let v = rt.go(v, "07-handoff");
+    rt.advance(&v.run, v.revision, Move::Complete).unwrap()
+}
+
+#[test]
+fn e2e_intake_to_handoff_through_runtime_ops() {
+    let rt = Rt::new("standard");
+    let v = walk_to_04(&rt);
+    assert_eq!((v.stage.as_str(), v.revision), ("04-implement", 3));
+    // Out of order is refused and nothing moves.
+    let before = rt.journal.read().unwrap();
+    let got = rt.advance(&v.run, v.revision, Move::Advance("07-handoff".into()));
+    assert!(is_run(&got, RunError::IllegalMove));
+    assert_eq!(rt.journal.read().unwrap(), before);
+    assert_eq!(rt.status(), v);
+    let v = walk_to_06(&rt, &v);
+    let v = finish(&rt, &v);
+    assert_eq!(v.status, RunStatus::Complete);
+    assert_eq!(v.stage, "07-handoff");
+    assert_eq!(v.ticket_status, TicketStatus::InReview);
+    assert_eq!(rt.status(), v);
+}
+
+#[test]
+fn rework_edge_goes_back_ungated() {
+    let rt = Rt::new("standard");
+    let v = walk_to_04(&rt);
+    let v = walk_to_06(&rt, &v);
+    let back = rt
+        .advance(&v.run, v.revision, Move::Rework("04-implement".into()))
+        .unwrap();
+    assert_eq!(back.stage, "04-implement");
+    assert_eq!(back.revision, v.revision + 1);
+    assert_eq!(back.status, RunStatus::Active);
+    assert_eq!(back.ticket_status, TicketStatus::InProgress);
+}
+
+#[test]
+fn abandon_after_workflow_change() {
+    let rt = Rt::new("standard");
+    let v = rt.start();
+    let contract = rt.ctx_root.join("workflows/standard/04-implement/STAGE.md");
+    std::fs::write(contract, "# Stage\n\nchanged\n").unwrap();
+    let got = rt.advance(&v.run, v.revision, Move::Advance("02-plan".into()));
+    assert!(is_run(&got, RunError::WorkflowChanged));
+    let gone = rt.advance(&v.run, v.revision, Move::Abandon).unwrap();
+    assert_eq!(gone.status, RunStatus::Abandoned);
+    assert_eq!(gone.ticket_status, TicketStatus::Ready);
+}
+
+#[test]
+fn block_unblock_abandon_wrappers() {
+    let rt = Rt::new("standard");
+    let v = rt.start();
+    let b = rt.with(|e| block(e, &v.run, v.revision, 1)).unwrap();
+    assert_eq!(b.status, RunStatus::Blocked);
+    assert_eq!(b.ticket_status, TicketStatus::Blocked);
+    let u = rt.with(|e| unblock(e, &v.run, b.revision, 1)).unwrap();
+    assert_eq!(u.status, RunStatus::Active);
+    assert_eq!(u.ticket_status, TicketStatus::InProgress);
+    let a = rt.with(|e| abandon(e, &v.run, u.revision, 1)).unwrap();
+    assert_eq!(a.status, RunStatus::Abandoned);
+    assert_eq!(a.ticket_status, TicketStatus::Ready);
+}

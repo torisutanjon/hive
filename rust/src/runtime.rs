@@ -198,6 +198,18 @@ pub fn advance(
     view_of(&state, run, &stages)
 }
 
+pub fn block(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
+    todo!()
+}
+
+pub fn unblock(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
+    todo!()
+}
+
+pub fn abandon(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
+    todo!()
+}
+
 pub fn verify(
     env: &Env,
     run: &str,
