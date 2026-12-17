@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::SystemTime;
 
 const ID: &str = "8caa9d62-963a-4d9b-8f13-16b7f10c7b80";
 
@@ -482,4 +483,298 @@ fn hook_dispatch_forged_origin_runs_policy() {
     let (code, stdout, stderr) = dispatch_from_origin(&f, &"b".repeat(64), true);
     assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
     assert!(stderr.contains("the brain plans"), "{stderr}");
+}
+
+// HIVE-044 `hive attach|detach`. HOME is the temp dir and the provider binary is always a fake.
+
+/// Written by a child shell so this process never holds a write fd on the script (ETXTBSY).
+fn fake_bin(f: &Fixture, name: &str, output: &str) -> PathBuf {
+    let path = f.tmp.path().join(name);
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n");
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&path)
+        .arg(script)
+        .status()
+        .expect("write fake bin");
+    assert!(status.success());
+    path
+}
+
+fn state(f: &Fixture) -> PathBuf {
+    f.tmp.path().join("state")
+}
+
+fn attach(f: &Fixture, verb: &str, agent: &str, bin: &Path) -> Output {
+    let bin_env = match agent {
+        "claude" => "CLAUDE_BIN",
+        _ => "CODEX_BIN",
+    };
+    let mut command = f.command(&[verb, "--agent", agent]);
+    command.env("HIVE_STATE_DIR", state(f)).env(bin_env, bin);
+    run(command, "")
+}
+
+fn rel(agent: &str) -> &'static str {
+    match agent {
+        "claude" => ".claude/settings.local.json",
+        _ => ".codex/hooks.json",
+    }
+}
+
+fn target(f: &Fixture, agent: &str) -> PathBuf {
+    f.app.join(rel(agent))
+}
+
+/// Bytes and mtime, `None` when there is no readable file.
+fn snap(p: &Path) -> Option<(Vec<u8>, SystemTime)> {
+    let bytes = fs::read(p).ok()?;
+    let mtime = fs::metadata(p).and_then(|m| m.modified()).expect("mtime");
+    Some((bytes, mtime))
+}
+
+fn put(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(path, text).expect("write");
+}
+
+/// Asserts `after` is `before` plus one contiguous block, and returns that block.
+fn single_insertion(before: &str, after: &str) -> String {
+    let (a, b) = (before.as_bytes(), after.as_bytes());
+    let p = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let s = a[p..]
+        .iter()
+        .rev()
+        .zip(b[p..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    assert_eq!(p + s, a.len(), "not one insertion: {before:?} -> {after:?}");
+    after[p..after.len() - s].into()
+}
+
+#[test]
+fn attach_round_trip_byte_identical() {
+    let fixtures = [
+        None,
+        Some("{}\n"),
+        Some("{\n\t\"model\": \"sonnet\"\n}\n"),
+        Some(
+            "{\r\n  \"model\": \"sonnet\",\r\n  \"hooks\": {\r\n    \"PreToolUse\": [\r\n      { \"matcher\": \"Bash\", \"hooks\": [ { \"type\": \"command\", \"command\": \"my-lint\" } ] }\r\n    ],\r\n    \"PostToolUse\": []\r\n  },\r\n  \"after\": true\r\n}\r\n",
+        ),
+        Some(r#"{"hooks"  :{ "PreToolUse":[  ]   } ,"z":[1,2]}"#),
+        Some("{ \"hooks\": {} }\n"),
+    ];
+    for (agent, version) in [
+        ("claude", "2.1.348 (Claude Code)"),
+        ("codex", "codex-cli 0.178.0"),
+    ] {
+        for (n, original) in fixtures.iter().enumerate() {
+            let at = format!("{agent} F{}", n + 1);
+            let f = Fixture::new();
+            let bin = fake_bin(&f, "provider", version);
+            let path = target(&f, agent);
+            if let Some(text) = original {
+                put(&path, text);
+            }
+
+            let out = ok(attach(&f, "attach", agent, &bin));
+            let first = format!("attached {agent}: {}\n", rel(agent));
+            assert!(out.starts_with(&first), "{at}: {out}");
+            let now = fs::read_to_string(&path).expect("attached file");
+            let added = single_insertion(original.unwrap_or(""), &now);
+            let command = format!("hook dispatch --adapter {agent} --context");
+            assert!(added.contains(&command), "{at}: {added}");
+
+            let before = snap(&path);
+            let out = ok(attach(&f, "attach", agent, &bin));
+            assert!(out.starts_with("already attached"), "{at}: {out}");
+            assert_eq!(snap(&path), before, "{at}");
+
+            let out = ok(attach(&f, "detach", agent, &bin));
+            assert_eq!(out, format!("detached {agent}: {}\n", rel(agent)), "{at}");
+            let restored = fs::read(&path).ok();
+            assert_eq!(
+                restored.as_deref(),
+                original.map(str::as_bytes),
+                "{at}: detach"
+            );
+
+            let before = snap(&path);
+            let out = ok(attach(&f, "detach", agent, &bin));
+            assert_eq!(out, format!("nothing to detach for {agent}\n"), "{at}");
+            assert_eq!(snap(&path), before, "{at}");
+        }
+    }
+}
+
+/// No attach record was written anywhere under the state dir.
+fn no_sidecar(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    entries.flatten().all(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return no_sidecar(&path);
+        }
+        !entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".attached.json")
+    })
+}
+
+/// `attach` exits 1 with `stderr` and leaves the target alone.
+fn refuses(f: &Fixture, agent: &str, stderr: &str, at: &str) {
+    let bin = fake_bin(f, "provider", "2.1.348 (Claude Code)");
+    let path = target(f, agent);
+    let before = snap(&path);
+    let got = fails(attach(f, "attach", agent, &bin));
+    assert_eq!(got, format!("{stderr}\n"), "{at}");
+    assert_eq!(snap(&path), before, "{at}");
+    assert!(no_sidecar(&state(f)), "{at}: sidecar written");
+}
+
+#[cfg(unix)]
+#[test]
+fn ambiguous_fixtures_refuse_unchanged() {
+    let claude = rel("claude");
+    let entry = |event: &str, command: &str| {
+        serde_json::json!({"hooks": {event: [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": command}
+        ]}]}})
+        .to_string()
+    };
+    let foreign = "a hook names Hive but is not Hive's; fix or remove it, then retry";
+    let shape = "hooks must be an object and PreToolUse an array";
+    let env = "env X=1 hive hook dispatch --adapter claude";
+    let other = "'/other/hive' hook dispatch --adapter claude --context '/x'";
+    for (name, fixture, error) in [
+        ("A1", entry("PreToolUse", env), foreign),
+        ("A2", entry("PreToolUse", other), foreign),
+        ("A3", entry("PostToolUse", env), foreign),
+        ("A4", r#"{"hooks":{},"hooks":{}}"#.into(), "duplicate key"),
+        ("A5", r#"{"hooks":[]}"#.into(), shape),
+        ("A6", r#"{"hooks":{"PreToolUse":{}}}"#.into(), shape),
+        ("A7 open", "{".into(), "not a JSON object"),
+        ("A7 array", "[]".into(), "not a JSON object"),
+    ] {
+        let f = Fixture::new();
+        put(&target(&f, "claude"), &fixture);
+        refuses(&f, "claude", &format!("{claude}: {error}"), name);
+    }
+
+    let not_regular = format!("{claude}: symlink or not a regular file");
+    let f = Fixture::new();
+    let real = f.app.join("real.json");
+    put(&real, "{}");
+    let link = target(&f, "claude");
+    fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let before = snap(&real);
+    refuses(&f, "claude", &not_regular, "A8 symlink");
+    assert_eq!(snap(&real), before);
+    assert!(link.is_symlink());
+
+    let f = Fixture::new();
+    fs::create_dir_all(target(&f, "claude")).expect("mkdir");
+    refuses(&f, "claude", &not_regular, "A8 directory");
+    assert!(target(&f, "claude").is_dir());
+
+    let f = Fixture::new();
+    put(
+        &f.app.join(".codex/config.toml"),
+        "[hooks]\n[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n[[hooks.PreToolUse.hooks]]\ncommand = \"hive hook dispatch --adapter codex\"\n",
+    );
+    let error = ".codex/config.toml: names a Hive hook; move it to .codex/hooks.json or remove it, then retry";
+    refuses(&f, "codex", error, "A9");
+    assert!(!target(&f, "codex").exists());
+}
+
+#[test]
+fn legacy_and_shared_entries() {
+    let matcher = "Edit|Write|NotebookEdit|MultiEdit|Bash|PowerShell|Monitor";
+    let lint = serde_json::json!({"type": "command", "command": "my-lint"});
+    let group =
+        |hooks: &[&serde_json::Value]| serde_json::json!({"matcher": matcher, "hooks": hooks});
+    let file = |groups: &[serde_json::Value]| serde_json::json!({"hooks": {"PreToolUse": groups}});
+    for case in ["L1", "L2", "L3"] {
+        let f = Fixture::new();
+        let bin = fake_bin(&f, "provider", "2.1.348 (Claude Code)");
+        let legacy = serde_json::json!({"type": "command", "onFailure": "block", "command": format!(
+            "node '{}/.hive/bin/guard.mjs' claude hands-careful,hands-mechanical",
+            f.tmp.path().display()
+        )});
+        let (groups, kept) = match case {
+            "L1" => (vec![group(&[&legacy])], vec![]),
+            "L2" => (vec![group(&[&lint, &legacy])], vec![group(&[&lint])]),
+            _ => (vec![group(&[&legacy]), group(&[&legacy])], vec![]),
+        };
+        let path = target(&f, "claude");
+        put(&path, &file(&groups).to_string());
+        let json = || -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json")
+        };
+
+        ok(attach(&f, "attach", "claude", &bin));
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("guard.mjs"), "{case}: {text}");
+        assert_eq!(text.matches("hook dispatch").count(), 1, "{case}: {text}");
+        let now = json();
+        let now = now["hooks"]["PreToolUse"].as_array().expect("groups");
+        assert_eq!(now.len(), kept.len() + 1, "{case}: {text}");
+        assert_eq!(now[..kept.len()], kept[..], "{case}: {text}");
+
+        ok(attach(&f, "detach", "claude", &bin));
+        assert_eq!(json(), file(&kept), "{case}");
+    }
+}
+
+#[test]
+fn user_guard_skips_claude() {
+    let f = Fixture::new();
+    let bin = fake_bin(&f, "provider", "2.1.348 (Claude Code)");
+    put(
+        &f.tmp.path().join(".claude/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"my-guard.sh"}]}]}}"#,
+    );
+    let out = ok(attach(&f, "attach", "claude", &bin));
+    assert_eq!(
+        out,
+        "Claude: your own guard is active; Hive guard not added\n"
+    );
+    assert!(!target(&f, "claude").exists());
+}
+
+#[test]
+fn attach_version_output() {
+    let attached = |agent: &str, version: &str| {
+        let f = Fixture::new();
+        let bin = fake_bin(&f, "provider", version);
+        let out = ok(attach(&f, "attach", agent, &bin));
+        let file = fs::read_to_string(target(&f, agent)).expect("read");
+        (out, file)
+    };
+
+    let (out, file) = attached("claude", "nonsense");
+    for line in [
+        "Claude Code unknown: unverified; the hook is not advertised as blocking",
+        "Claude Code unknown: below 2.1.295 or unknown, so the guard fails open if it crashes or times out",
+    ] {
+        assert!(out.contains(line), "{out}");
+    }
+    assert!(!file.contains("onFailure"), "{file}");
+
+    let (out, file) = attached("claude", "2.1.348 (Claude Code)");
+    assert!(
+        out.contains("Claude Code 2.1.348: PreToolUse blocking verified"),
+        "{out}"
+    );
+    assert!(file.contains("onFailure"), "{file}");
+
+    let (out, _) = attached("codex", "codex-cli 0.178.0");
+    assert!(
+        out.contains("Codex: run /hooks once in this project to trust the Hive guard"),
+        "{out}"
+    );
 }

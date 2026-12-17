@@ -8,6 +8,7 @@ use clap::{ArgGroup, Parser, Subcommand};
 use crate::domain::{
     self, Author, DeleteRequest, DomainError, Project, ReadRequest, WriteRequest, WriteResult,
 };
+use crate::hooks::attach::{self, AttachInputs, Verb};
 use crate::hooks::{self, Reply};
 use crate::journal::Journal;
 use crate::machine::{Move, TicketStatus};
@@ -54,6 +55,18 @@ enum Command {
     /// Provider hook entry point; attach (HIVE-044) wires providers to it
     #[command(hide = true, subcommand)]
     Hook(HookCommand),
+    /// Wire hook dispatch into this project's provider config
+    #[command(hide = true)]
+    Attach {
+        #[arg(long)]
+        agent: String,
+    },
+    /// Remove what attach added
+    #[command(hide = true)]
+    Detach {
+        #[arg(long)]
+        agent: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -140,6 +153,8 @@ pub fn run() -> ExitCode {
         Command::Hook(HookCommand::Dispatch { adapter, context }) => {
             return hook_dispatch(&adapter, context);
         }
+        Command::Attach { agent } => attach_cli(&agent, Verb::Attach),
+        Command::Detach { agent } => attach_cli(&agent, Verb::Detach),
         command => execute(command),
     };
     match result {
@@ -191,7 +206,12 @@ fn execute(command: Command) -> Result<(), String> {
             };
             report(domain::delete(&repo, &project, None, request).map_err(text)?)
         }
-        Command::Serve | Command::Run(_) | Command::Hook(_) => return Ok(()), // `run` handles them
+        // `run` handles these.
+        Command::Serve
+        | Command::Run(_)
+        | Command::Hook(_)
+        | Command::Attach { .. }
+        | Command::Detach { .. } => return Ok(()),
     };
     let mut stdout = std::io::stdout();
     stdout
@@ -325,6 +345,36 @@ fn hook_site(context: Option<PathBuf>) -> Result<hooks::Site, DomainError> {
         app_root,
         project_id,
     })
+}
+
+/// `hive attach|detach --agent claude|codex`, in the app repo.
+fn attach_cli(agent: &str, verb: Verb) -> Result<(), String> {
+    let adapter = hooks::Adapter::parse(agent).map_err(|e| e.to_string())?;
+    let ctx_root = context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))?;
+    let app_root = storage::app_toplevel(Path::new("."))
+        .map_err(|e| text(e.into()))?
+        .ok_or("not inside a git repository")?;
+    let project = Project::locate(&app_root).map_err(text)?;
+    let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+    let inputs = AttachInputs {
+        adapter,
+        project_id: domain::project_id(&project).map_err(text)?,
+        state_dir: state_dir()?,
+        home: set("HOME").ok_or("HOME: required")?.into(),
+        hive_bin: std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|_| "cannot locate the hive binary")?,
+        provider_bin: set(attach::target(adapter).bin_env).map(PathBuf::from),
+        path_env: std::env::var_os("PATH"),
+        app_root,
+        ctx_root,
+    };
+    let lines = attach::run(&inputs, verb).map_err(text)?;
+    let mut stdout = std::io::stdout();
+    lines
+        .iter()
+        .try_for_each(|line| writeln!(stdout, "{line}"))
+        .map_err(|_| "cannot write to stdout".into())
 }
 
 /// `hive run ...`: composes `runtime::*` ops. There is no receipt loader, env var or flag

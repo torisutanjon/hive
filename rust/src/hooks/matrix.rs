@@ -1,5 +1,4 @@
 //! Verified (provider, version, hook) entries. Anything not listed is unverified (AC5).
-#![allow(dead_code)] // used by the attach CLI in Goal 3; removed there
 
 use super::Adapter;
 
@@ -7,6 +6,8 @@ pub const CLAUDE_DOC: &str = "https://code.claude.com/docs/en/hooks";
 pub const CODEX_DOC: &str = "https://learn.chatgpt.com/docs/hooks.md";
 
 #[derive(Debug, Clone, Copy)]
+// `matcher`, `prerequisites`, `doc` and `live` are the record the doc-equality test reads.
+#[cfg_attr(not(test), expect(dead_code))]
 pub struct Row {
     pub provider: Adapter,
     pub version: &'static str,

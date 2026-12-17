@@ -130,3 +130,226 @@ fn notices_text() {
         );
     }
 }
+
+fn whole(text: &str) -> splice::Span {
+    splice::Span {
+        start: 0,
+        end: text.len(),
+    }
+}
+
+/// Element spans, or member spans as `remove` wants them (first one from its key).
+fn siblings(text: &str) -> Vec<splice::Span> {
+    if text.starts_with('[') {
+        return splice::elements(text, whole(text)).expect("elements");
+    }
+    let members = splice::members(text, whole(text)).expect("members");
+    let mut spans: Vec<splice::Span> = members.iter().map(|m| m.value).collect();
+    if let Some(first) = spans.first_mut() {
+        first.start = splice::key_start(text, whole(text));
+    }
+    spans
+}
+
+#[test]
+fn root_refuses_array_invalid_dup_at_depth() {
+    use splice::SpliceError::{Duplicate, Invalid};
+    for text in ["[]", "{", "", "1", "{} x", "\u{feff}{}", "{\"a\":1e999}"] {
+        assert!(matches!(splice::root(text), Err(Invalid)), "{text}");
+    }
+    let deep = format!("{{\"a\":{}{}}}", "[".repeat(5000), "]".repeat(5000));
+    assert!(matches!(splice::root(&deep), Err(Invalid)));
+    for text in [
+        r#"{"a":1,"a":2}"#,
+        r#"{"a":{"b":1,"b":2}}"#,
+        r#"{"a":[{"b":1,"\u0062":2}]}"#,
+    ] {
+        assert!(matches!(splice::root(text), Err(Duplicate)), "{text}");
+    }
+    let ok = r#"{"a":[true,null,-1,2,1.5,"s",{"a":1}]}"#;
+    assert!(splice::root(ok).is_ok());
+}
+
+#[test]
+fn spans_point_at_values() {
+    let text = " \r\n{ \"a\" : { \"b\" : [ 1 , \"two\" , {\"c\":null} ] } }\n";
+    let at = |s: splice::Span| &text[s.start..s.end];
+    let root = splice::root(text).expect("root");
+    assert_eq!(at(root), text.trim());
+    let a = splice::members(text, root).expect("root members");
+    assert_eq!(a[0].key, "a");
+    assert_eq!(at(a[0].value), r#"{ "b" : [ 1 , "two" , {"c":null} ] }"#);
+    let b = splice::members(text, a[0].value).expect("a members");
+    let items = splice::elements(text, b[0].value).expect("elements");
+    let raw: Vec<&str> = items.into_iter().map(at).collect();
+    assert_eq!(raw, ["1", r#""two""#, r#"{"c":null}"#]);
+    let outside = splice::Span {
+        start: 0,
+        end: text.len() + 1,
+    };
+    assert!(splice::members(text, outside).is_err());
+    assert!(splice::elements(text, outside).is_err());
+}
+
+#[test]
+fn append_then_remove_is_identity() {
+    let cases = [
+        "[]",
+        "[  ]",
+        "[1]",
+        "[1,\r\n  2]",
+        "{}",
+        r#"{"a":1}"#,
+        "{\n\t\"a\": 1\n}",
+    ];
+    for text in cases {
+        let item = if text.starts_with('[') {
+            r#"{"x":1}"#
+        } else {
+            r#""k": {"x":1}"#
+        };
+        let last = siblings(text).last().copied();
+        let added = splice::append(text, whole(text), last, item);
+        serde_json::from_str::<Value>(&added).expect("still JSON");
+        let spans = siblings(&added);
+        assert_eq!(spans.len(), siblings(text).len() + 1, "{text}");
+        assert_eq!(
+            splice::remove(&added, &spans, spans.len() - 1),
+            text,
+            "{added}"
+        );
+    }
+}
+
+#[test]
+fn append_follows_indent_and_eol_and_remove_first() {
+    let text = "{\r\n\t\"a\": 1\r\n}";
+    let last = siblings(text).last().copied();
+    let added = splice::append(text, whole(text), last, r#""k": 2"#);
+    assert_eq!(added, "{\r\n\t\"a\": 1,\r\n\t\"k\": 2\r\n}");
+    assert_eq!(splice::remove("[1, 2]", &siblings("[1, 2]"), 0), "[2]");
+    assert_eq!(splice::remove("[1]", &siblings("[1]"), 9), "[1]");
+}
+
+#[test]
+fn escaped_keys_and_unicode_spans() {
+    let text = r#"{"h\u006foks":{"é":[1]}}"#;
+    let root = splice::root(text).expect("root");
+    let hooks = splice::members(text, root).expect("root members");
+    assert_eq!(hooks[0].key, "hooks");
+    let inner = splice::members(text, hooks[0].value).expect("hooks members");
+    assert_eq!(inner[0].key, "é");
+    let span = inner[0].value;
+    assert_eq!(&text[span.start..span.end], "[1]");
+}
+
+#[test]
+fn root_refuses_serde_private_keys() {
+    for text in [
+        r#"{"$serde_json::private::RawValue":"{}"}"#,
+        r#"{"a":[{"\u0024serde_json::private::Number":"1"}]}"#,
+    ] {
+        assert!(
+            matches!(splice::root(text), Err(splice::SpliceError::Invalid)),
+            "{text}"
+        );
+    }
+}
+
+fn pre(hooks: &[Value]) -> Value {
+    serde_json::json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": hooks}]}})
+}
+
+fn cmd(c: &str) -> Value {
+    serde_json::json!({"type": "command", "command": c})
+}
+
+#[test]
+fn scan_classifies() {
+    let known = ["mine".to_owned()];
+    let found = |doc: &Value| scan(doc, &known, "f");
+    let owned = found(&pre(&[cmd("mine")])).expect("owned");
+    assert!(matches!(
+        owned[..],
+        [Owned {
+            group: 0,
+            hook: 0,
+            alone: true
+        }]
+    ));
+    let shared = found(&pre(&[cmd("lint"), cmd("mine")])).expect("shared");
+    assert!(matches!(
+        shared[..],
+        [Owned {
+            hook: 1,
+            alone: false,
+            ..
+        }]
+    ));
+    let other = serde_json::json!({"hooks": {"Stop": [{"hooks": [cmd("x hook dispatch")]}]}});
+    assert!(matches!(found(&other), Err(AttachError::Ambiguous("f"))));
+    let number = pre(&[serde_json::json!({"command": 3})]);
+    assert!(found(&number).expect("ignored").is_empty());
+}
+
+#[test]
+fn edit_and_semantic_agree() {
+    let want = group_value(Adapter::Claude, "new", true);
+    let add = group_text(Adapter::Claude, "new", true, "", "\n");
+    let known = ["mine".to_owned()];
+    let mine = cmd("mine");
+    let lint = cmd("lint");
+    let two = serde_json::json!({"hooks": {"PreToolUse": [
+        {"hooks": [mine]}, {"hooks": [mine, mine]}
+    ]}});
+    let texts = [
+        "{}\n".to_owned(),
+        "{\n\t\"model\": \"sonnet\"\n}\n".to_owned(),
+        "{\r\n  \"hooks\": {\r\n    \"PostToolUse\": []\r\n  },\r\n  \"after\": true\r\n}\r\n"
+            .to_owned(),
+        r#"{"hooks"  :{ "PreToolUse":[  ]   } ,"z":[1,2]}"#.to_owned(),
+        "{ \"hooks\": {} }\n".to_owned(),
+        pre(std::slice::from_ref(&mine)).to_string(),
+        pre(&[lint, mine.clone()]).to_string(),
+        two.to_string(),
+    ];
+    for text in texts {
+        let doc: Value = serde_json::from_str(&text).expect("json");
+        let owned = scan(&doc, &known, "f").expect("scan");
+        let (new, created) = edit_text(&text, &owned, Some(&add), &[], "f").expect("add");
+        self_check(&new, &semantic(&doc, &owned, Some(&want), &[]), "f").expect(&text);
+        assert!(!new.contains("\"mine\""), "{new}");
+
+        let doc: Value = serde_json::from_str(&new).expect("json");
+        let owned = scan(&doc, &["new".to_owned()], "f").expect("scan");
+        let (back, dropped) = edit_text(&new, &owned, None, &created, "f").expect("drop");
+        self_check(&back, &semantic(&doc, &owned, None, &dropped), "f").expect(&text);
+        assert_eq!(dropped.len(), created.len(), "{back}");
+    }
+}
+
+#[test]
+fn write_checked_refuses_changed_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("f.json");
+    fs::write(&file, "other").expect("write");
+    for new in [Some(&b"new"[..]), None] {
+        let got = write_checked(&file, Some(b"old"), new, "f");
+        assert!(matches!(got, Err(AttachError::Changed("f"))));
+    }
+    assert_eq!(fs::read(&file).expect("read"), b"other");
+    assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1);
+}
+
+#[test]
+fn write_checked_keeps_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("f.json");
+    fs::write(&file, "old").expect("write");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).expect("chmod");
+    write_checked(&file, Some(b"old"), Some(b"new"), "f").expect("write");
+    let mode = fs::metadata(&file).expect("meta").permissions().mode();
+    assert_eq!(mode & 0o7777, 0o640);
+    assert_eq!(fs::read(&file).expect("read"), b"new");
+}
