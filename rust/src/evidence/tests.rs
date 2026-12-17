@@ -251,3 +251,34 @@ fn moved_submodule_commit_errors() {
         Err(EvidenceError::DirtySubmodule)
     ));
 }
+
+#[test]
+fn symlink_to_fifo_is_not_followed_or_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe");
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&fifo, &link).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        content_hash(&link).unwrap(),
+        domain::sha256(fifo.as_os_str().as_bytes())
+    );
+    assert_eq!(content_hash(&fifo).unwrap(), "other");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn large_file_streams_to_the_one_shot_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes: Vec<u8> = (0..5_000_003u32).map(|i| (i % 251) as u8).collect();
+    let path = dir.path().join("big");
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(content_hash(&path).unwrap(), domain::sha256(&bytes));
+}

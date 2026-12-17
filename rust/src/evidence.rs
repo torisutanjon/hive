@@ -3,9 +3,13 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use rustix::fs::OFlags;
+use sha2::{Digest, Sha256};
 
 use crate::domain;
 use crate::storage::Git;
@@ -107,11 +111,38 @@ fn content_hash(path: &Path) -> Result<String, EvidenceError> {
         return Ok(domain::sha256(target.as_os_str().as_bytes()));
     }
     if kind.is_file() {
-        let bytes = std::fs::read(path).map_err(|_| EvidenceError::Io)?;
-        return Ok(domain::sha256(&bytes));
+        return hash_regular_file(path);
     }
     // Directories (submodule roots) and special files are never opened; `status` covers them.
     Ok("other".into())
+}
+
+/// Opens without following a symlink or blocking on a FIFO, re-checks the opened inode
+/// (fstat) and streams it; anything that is not a regular file hashes as "other".
+fn hash_regular_file(path: &Path) -> Result<String, EvidenceError> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .map_err(|_| EvidenceError::Io)?;
+    if !file.metadata().map_err(|_| EvidenceError::Io)?.is_file() {
+        return Ok("other".into());
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(EvidenceError::Io),
+        }
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 #[cfg(test)]
