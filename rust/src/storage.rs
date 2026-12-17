@@ -108,7 +108,7 @@ fn resolve_for_write(root: &Path, rel: &Path) -> Result<(PathBuf, PathBuf), Stor
 }
 
 /// For reads: the target must exist. Returns its real path.
-fn resolve_safe(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
+pub(crate) fn resolve_safe(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
     let abs = lexical(root, rel)?;
     let real = abs.canonicalize().map_err(|e| match e.kind() {
         ErrorKind::NotFound => StorageError::NotFound,

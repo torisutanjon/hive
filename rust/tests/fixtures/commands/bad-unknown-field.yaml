@@ -1,0 +1,10 @@
+schema_version: 1
+id: bad-unknown-field
+executable: /usr/bin/printf
+argv: ["%s\n", ";"]
+cwd: "."
+env: ["PATH", "HOME"]
+timeout_seconds: 5
+max_output_bytes: 1024
+allowed_stages: ["04-implement"]
+extra: 1

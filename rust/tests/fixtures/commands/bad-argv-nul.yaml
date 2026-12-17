@@ -1,0 +1,9 @@
+schema_version: 1
+id: bad-argv-nul
+executable: /usr/bin/printf
+argv: ["a\0b"]
+cwd: "."
+env: ["PATH", "HOME"]
+timeout_seconds: 5
+max_output_bytes: 1024
+allowed_stages: ["04-implement"]
