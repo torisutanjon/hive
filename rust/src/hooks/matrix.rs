@@ -1,5 +1,5 @@
 //! Verified (provider, version, hook) entries. Anything not listed is unverified (AC5).
-#![allow(dead_code)] // used by attach in Goal 2; removed in 2.4
+#![allow(dead_code)] // used by the attach CLI in Goal 3; removed there
 
 use super::Adapter;
 

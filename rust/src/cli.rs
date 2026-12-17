@@ -61,6 +61,9 @@ enum HookCommand {
     Dispatch {
         #[arg(long)]
         adapter: String,
+        /// Context repo; overrides HIVE_CONTEXT_DIR
+        #[arg(long)]
+        context: Option<PathBuf>,
     },
 }
 
@@ -134,7 +137,9 @@ pub fn run() -> ExitCode {
     let result = match command {
         Command::Serve => return serve::run(),
         Command::Run(command) => run_command(command),
-        Command::Hook(HookCommand::Dispatch { adapter }) => return hook_dispatch(&adapter),
+        Command::Hook(HookCommand::Dispatch { adapter, context }) => {
+            return hook_dispatch(&adapter, context);
+        }
         command => execute(command),
     };
     match result {
@@ -260,14 +265,14 @@ fn author() -> Result<Author, String> {
 }
 
 /// `hive hook dispatch`: payload on stdin, reply on stdout and stderr, exit code from the decision.
-fn hook_dispatch(adapter: &str) -> ExitCode {
-    let reply = hook_reply(adapter);
+fn hook_dispatch(adapter: &str, context: Option<PathBuf>) -> ExitCode {
+    let reply = hook_reply(adapter, context);
     let _ = std::io::stdout().write_all(reply.stdout.as_bytes());
     let _ = std::io::stderr().write_all(reply.stderr.as_bytes());
     ExitCode::from(reply.exit)
 }
 
-fn hook_reply(adapter: &str) -> Reply {
+fn hook_reply(adapter: &str, context: Option<PathBuf>) -> Reply {
     let failed = |stderr: String| Reply {
         exit: 2,
         stdout: String::new(),
@@ -288,7 +293,7 @@ fn hook_reply(adapter: &str) -> Reply {
     let inputs = hooks::Inputs {
         adapter,
         payload: &payload,
-        site: hook_site(),
+        site: hook_site(context),
         receipt: None,
         state_dir: state_dir().map_err(DomainError::Context),
         origin: std::env::var("HIVE_HOOK_ORIGIN").ok(),
@@ -300,9 +305,13 @@ fn hook_reply(adapter: &str) -> Reply {
     }
 }
 
-fn hook_site() -> Result<hooks::Site, DomainError> {
-    let ctx_root = context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))
-        .map_err(|e| DomainError::Context(e.into()))?;
+fn hook_site(context: Option<PathBuf>) -> Result<hooks::Site, DomainError> {
+    let ctx_root = context_dir(
+        context
+            .map(PathBuf::into_os_string)
+            .or_else(|| std::env::var_os("HIVE_CONTEXT_DIR")),
+    )
+    .map_err(|e| DomainError::Context(e.into()))?;
     let ctx = ContextRepo::new(Git {
         program: "git".into(),
         root: ctx_root.clone(),

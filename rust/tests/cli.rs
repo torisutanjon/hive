@@ -382,6 +382,34 @@ fn hook_dispatch_unknown_adapter_is_an_explicit_error() {
 }
 
 #[test]
+fn hook_dispatch_accepts_context_flag() {
+    let f = Fixture::new();
+    hook_policy(&f, GUARD_POLICY);
+    let context = f.context.to_str().expect("utf8 path");
+    let mut c = f.command(&[
+        "hook",
+        "dispatch",
+        "--adapter",
+        "claude",
+        "--context",
+        context,
+    ]);
+    c.env_remove("HIVE_CONTEXT_DIR");
+    let out = run(c, &hook_fixture("claude-read.json"));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+
+    let mut c = f.command(&["hook", "dispatch", "--adapter", "claude"]);
+    c.env_remove("HIVE_CONTEXT_DIR");
+    let out = run(c, &hook_fixture("claude-read.json"));
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "HIVE_CONTEXT_DIR: required\n"
+    );
+}
+
+#[test]
 fn hook_dispatch_keeps_v1_guard_exit_codes() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../migration/fixtures/hook");
     let f = Fixture::new();
