@@ -183,6 +183,7 @@ fn no_receipt_refused_before_any_effect() {
         verify(&e, &v.run, 1, "mutate", &cancel).map(|_| ())
     ));
     assert!(missing(approve(&e, &v.run, 1)));
+    assert!(missing(claim(&e, &v.run).map(|_| ())));
     assert!(missing(status(&e, TICKET).map(|_| ())));
     assert_eq!(f.journal.read().unwrap(), before);
     // The mutating command never ran.
@@ -690,4 +691,83 @@ fn ops_never_reread_the_working_tree_for_stages_or_commands() {
     for banned in ["context::stages(", "commands::load("] {
         assert!(!src.contains(banned), "runtime.rs calls {banned}");
     }
+}
+
+fn expired() -> u64 {
+    100 + machine::LEASE_TTL + 1
+}
+
+fn as_owner<'a>(e: Env<'a>, owner: &str) -> Env<'a> {
+    Env {
+        owner: owner.into(),
+        ..e
+    }
+}
+
+fn run_err(r: Result<RunView, DomainError>) -> RunError {
+    match r {
+        Err(DomainError::Run(e)) => e,
+        other => panic!("expected a run error, got {other:?}"),
+    }
+}
+
+#[test]
+fn holder_renews_after_expiry_with_the_same_epoch() {
+    let f = fix();
+    let v = begin(&f, "standard");
+    let (r, late) = (good_receipt(&f), &expired);
+    let e = env(&f, "standard", Some(&r), late);
+    let to_plan = || advance(&e, &v.run, 0, 1, Move::Advance("02-plan".into()));
+    assert_eq!(run_err(to_plan()), RunError::LeaseExpired);
+    let c = claim(&e, &v.run).unwrap();
+    assert_eq!((c.epoch, c.revision), (1, 0));
+    assert_eq!(to_plan().unwrap().stage, "02-plan");
+}
+
+#[test]
+fn verify_needs_no_claim_while_the_lease_is_valid_and_fails_once_expired() {
+    let f = fix();
+    let v = to_gate(&f);
+    assert_eq!(verify_check(&f, &v.run).outcome, Outcome::Passed);
+    let r = good_receipt(&f);
+    let e = env(&f, "standard", Some(&r), &expired);
+    let got = verify(&e, &v.run, 1, "check", &AtomicBool::new(false));
+    assert!(matches!(got, Err(DomainError::Run(RunError::LeaseExpired))));
+    claim(&e, &v.run).unwrap();
+    verify(&e, &v.run, 1, "check", &AtomicBool::new(false)).unwrap();
+}
+
+#[test]
+fn another_owner_takes_over_only_after_expiry_and_fences_the_old_epoch() {
+    let f = fix();
+    let v = to_gate(&f);
+    let r = good_receipt(&f);
+    let early = as_owner(env(&f, "standard", Some(&r), &now), "other");
+    assert_eq!(run_err(claim(&early, &v.run)), RunError::NotOwner);
+    let late = as_owner(env(&f, "standard", Some(&r), &expired), "other");
+    let c = claim(&late, &v.run).unwrap();
+    assert_eq!(c.epoch, 2);
+    // The new holder with the old epoch is fenced, for advance and for verify.
+    let stale = advance(
+        &late,
+        &v.run,
+        v.revision,
+        1,
+        Move::Advance("04-done".into()),
+    );
+    assert_eq!(run_err(stale), RunError::Fenced);
+    let got = verify(&late, &v.run, 1, "check", &AtomicBool::new(false));
+    assert!(matches!(got, Err(DomainError::Run(RunError::Fenced))));
+    // The previous owner is no longer the holder at all.
+    let old = env(&f, "standard", Some(&r), &expired);
+    assert_eq!(
+        run_err(advance(
+            &old,
+            &v.run,
+            v.revision,
+            1,
+            Move::Advance("04-done".into())
+        )),
+        RunError::NotOwner
+    );
 }

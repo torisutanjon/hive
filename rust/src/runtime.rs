@@ -214,6 +214,17 @@ pub fn advance(
     view_of(&state, run, &stages)
 }
 
+/// Renews the caller's own lease, or takes an expired one over with a bumped epoch.
+pub fn claim(env: &Env, run: &str) -> Result<RunView, DomainError> {
+    let bundle = trust(env)?;
+    let stages = bundle.stages(env)?;
+    let now = (env.now)();
+    let state = env
+        .journal
+        .transact(|st| machine::take_lease(st, run, &env.owner, now))?;
+    view_of(&state, run, &stages)
+}
+
 pub fn block(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
     advance(env, run, rev, epoch, Move::Block)
 }

@@ -60,6 +60,9 @@ enum RunCommand {
     Status {
         ticket: String,
     },
+    Claim {
+        run: String,
+    },
     #[command(group(ArgGroup::new("move").required(true).args(["to", "rework", "complete"])))]
     Advance {
         run: String,
@@ -299,6 +302,7 @@ fn run_op(env: &Env, command: RunCommand) -> Result<String, DomainError> {
     let view = match command {
         RunCommand::Start { ticket } => runtime::start(env, &ticket)?,
         RunCommand::Status { ticket } => runtime::status(env, &ticket)?,
+        RunCommand::Claim { run } => runtime::claim(env, &run)?,
         RunCommand::Advance {
             run,
             rev,
