@@ -33,7 +33,7 @@ pub const ROWS: &[Row] = &[
         fail_closed: true,
         prerequisites: "project .claude/settings.local.json; onFailure block (2.1.295+) makes it fail closed",
         doc: CLAUDE_DOC,
-        live: "pending",
+        live: "pass 2026-12-18",
     },
     Row {
         provider: Adapter::Claude,
@@ -44,7 +44,7 @@ pub const ROWS: &[Row] = &[
         fail_closed: true,
         prerequisites: "project .claude/settings.local.json; onFailure block (2.1.295+) makes it fail closed",
         doc: CLAUDE_DOC,
-        live: "pending",
+        live: "pass 2026-12-18",
     },
     Row {
         provider: Adapter::Codex,
@@ -55,7 +55,7 @@ pub const ROWS: &[Row] = &[
         fail_closed: false,
         prerequisites: "project trust; hook trust via /hooks or --dangerously-bypass-hook-trust; fail-open behaviour undocumented",
         doc: CODEX_DOC,
-        live: "pending",
+        live: "pass 2026-12-18",
     },
     Row {
         provider: Adapter::Claude,

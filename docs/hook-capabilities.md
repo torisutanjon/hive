@@ -6,9 +6,9 @@ A row whose live result does not start with `pass` is unverified, and its blocki
 
 | Provider | Version | Hook | Matcher | Blocking | Fail-closed | Prerequisites | Docs | Live |
 |---|---|---|---|---|---|---|---|---|
-| claude | 2.1.348 | PreToolUse | `Edit\|Write\|NotebookEdit\|MultiEdit\|Bash\|PowerShell\|Monitor` | yes | yes | project .claude/settings.local.json; onFailure block (2.1.295+) makes it fail closed | https://code.claude.com/docs/en/hooks | pending |
-| claude | 2.1.351 | PreToolUse | `Edit\|Write\|NotebookEdit\|MultiEdit\|Bash\|PowerShell\|Monitor` | yes | yes | project .claude/settings.local.json; onFailure block (2.1.295+) makes it fail closed | https://code.claude.com/docs/en/hooks | pending |
-| codex | 0.178.0 | PreToolUse | `^(Bash\|apply_patch)$` | yes | no | project trust; hook trust via /hooks or --dangerously-bypass-hook-trust; fail-open behaviour undocumented | https://learn.chatgpt.com/docs/hooks.md | pending |
+| claude | 2.1.348 | PreToolUse | `Edit\|Write\|NotebookEdit\|MultiEdit\|Bash\|PowerShell\|Monitor` | yes | yes | project .claude/settings.local.json; onFailure block (2.1.295+) makes it fail closed | https://code.claude.com/docs/en/hooks | pass 2026-12-18 |
+| claude | 2.1.351 | PreToolUse | `Edit\|Write\|NotebookEdit\|MultiEdit\|Bash\|PowerShell\|Monitor` | yes | yes | project .claude/settings.local.json; onFailure block (2.1.295+) makes it fail closed | https://code.claude.com/docs/en/hooks | pass 2026-12-18 |
+| codex | 0.178.0 | PreToolUse | `^(Bash\|apply_patch)$` | yes | no | project trust; hook trust via /hooks or --dangerously-bypass-hook-trust; fail-open behaviour undocumented | https://learn.chatgpt.com/docs/hooks.md | pass 2026-12-18 |
 | claude | 2.1.289 | PreToolUse | `Edit\|Write\|NotebookEdit\|MultiEdit\|Bash\|PowerShell\|Monitor` | no | no | below 2.1.295: no onFailure, fails open; advisory only | https://code.claude.com/docs/en/hooks | not run |
 
 ## Manual cleanup

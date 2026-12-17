@@ -1381,7 +1381,6 @@ fn matrix_doc_lists_every_row_exactly() {
 }
 
 #[test]
-#[ignore = "needs the manual live runs (HIVE-044 Goal 5)"]
 fn blocking_rows_have_live_pass() {
     for r in matrix::ROWS.iter().filter(|r| r.blocking) {
         assert!(

@@ -807,7 +807,9 @@ fn attach_version_output() {
 
     let (out, file) = attached("claude", "2.1.348 (Claude Code)");
     assert!(
-        out.contains("Claude Code 2.1.348: PreToolUse blocking is not yet proven by a live run"),
+        out.contains(
+            "Claude Code 2.1.348: PreToolUse blocking verified (docs/hook-capabilities.md)"
+        ),
         "{out}"
     );
     assert!(file.contains("onFailure"), "{file}");
