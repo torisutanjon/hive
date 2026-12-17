@@ -396,6 +396,7 @@ mod tests {
     const FILE_LINE: &str = "project.md: missing or not a regular file; it must set ticket_key \
                              (uppercase letters/digits starting with a letter, e.g. HIVE)";
     const PORT_LINE: &str = "PORT: must be an integer 1-65535";
+    const AGENTS: &str = "# Agents entry\n";
     const GOOD: &str = "---\nticket_key: \"HIVE\"\n---\n";
 
     fn context(project: &str) -> tempfile::TempDir {
@@ -604,6 +605,13 @@ mod tests {
                 .unwrap()
         };
         assert!(git(&["init", "-q"]).status.success());
+        fs::create_dir(app.path().join(".hive")).unwrap();
+        fs::write(
+            app.path().join(".hive/project.yaml"),
+            include_str!("../tests/fixtures/icm/walk.project.yaml"),
+        )
+        .unwrap();
+        fs::write(dir.path().join("AGENTS.md"), AGENTS).unwrap();
         let state = State {
             repo: ContextRepo::new(Git {
                 program: "git".into(),
@@ -750,5 +758,57 @@ mod tests {
         let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
         assert!(!headers.contains("application/json"), "{reply}");
         assert!(serde_json::from_str::<Value>(body).is_err(), "{reply}");
+    }
+
+    /// resources/list and resources/read over a real socket, no session (stateless).
+    #[test]
+    fn resources_over_http() {
+        const URI: &str = "hive://8caa9d62-963a-4d9b-8f13-16b7f10c7b80/AGENTS.md";
+        let (_dir, _app, handler, developers, listener) = server();
+        let port = listener.local_addr().unwrap().port();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let listener = TcpListener::from_std(listener).unwrap();
+        runtime.spawn(listen(
+            listener,
+            handler,
+            Arc::new(developers),
+            HEADER_TIMEOUT,
+        ));
+
+        let post = |body: &str| {
+            let mut stream = (0..200)
+                .find_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::net::TcpStream::connect(("127.0.0.1", port)).ok()
+                })
+                .unwrap();
+            write!(
+                stream,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\n\
+                 Content-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\n\
+                 MCP-Protocol-Version: 2025-11-25\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            reply
+        };
+
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        let reply = post(initialize);
+        assert!(reply.contains(r#""resources""#), "{reply}");
+
+        let reply = post(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#);
+        assert!(reply.contains(URI), "{reply}");
+
+        let read = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{{"uri":"{URI}"}}}}"#
+        );
+        let reply = post(&read);
+        assert!(reply.contains("# Agents entry"), "{reply}");
     }
 }
