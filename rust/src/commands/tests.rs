@@ -300,6 +300,7 @@ fn neither_satisfies_gate() {
         Outcome::SpawnFailed,
         Outcome::Signaled,
         Outcome::Leaked,
+        Outcome::Stale,
     ] {
         assert!(!o.satisfies(Expect::Pass) && !o.satisfies(Expect::Fail));
     }

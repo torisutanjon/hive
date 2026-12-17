@@ -123,7 +123,7 @@ pub fn load(repo: &ContextRepo, id: &str) -> Result<Def, CommandError> {
 }
 
 /// Versioned, length-prefixed encoding of every execution-relevant field.
-fn def_hash(def: &Def) -> String {
+pub(crate) fn def_hash(def: &Def) -> String {
     fn field(out: &mut Vec<u8>, bytes: &[u8]) {
         out.extend((bytes.len() as u64).to_le_bytes());
         out.extend(bytes);
@@ -180,6 +180,8 @@ pub enum Outcome {
     Signaled,
     /// An escaped process still holds the output pipes; never satisfies a gate.
     Leaked,
+    /// The tree or bundle changed while the command ran; never satisfies a gate.
+    Stale,
 }
 
 /// What a stage gate expects of a command.

@@ -34,7 +34,7 @@ pub enum RunStatus {
 }
 
 /// Fixed messages only: nothing here carries a secret or a path.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum RunError {
     #[error("stale revision")]
     StaleRevision { current: u64 },
@@ -70,6 +70,8 @@ pub enum RunError {
     InsideRepo,
     #[error("invalid project id")]
     BadProjectId,
+    #[error(transparent)]
+    Trust(#[from] crate::security::TrustError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,16 +406,17 @@ fn current_stage<'a>(stages: &'a [Stage], run: &RunState) -> Result<&'a Stage, R
         .ok_or(RunError::Corrupt)
 }
 
-/// Every gate needs its latest finished attempt from this visit and lease, still valid now.
+/// Every gate needs its latest attempt (finished or not) from this visit and lease, still valid now.
 fn check_evidence(run: &RunState, stage: &Stage, live: &Live) -> Result<(), RunError> {
     for gate in &stage.gates {
         let attempt = run
             .attempts
             .iter()
             .rev()
-            .find(|a| a.command == gate.command && a.finished.is_some())
+            .find(|a| a.command == gate.command)
             .ok_or(RunError::MissingEvidence)?;
-        let done = attempt.finished.as_ref().ok_or(RunError::MissingEvidence)?;
+        // An unfinished latest attempt (interrupted) hides any older result.
+        let done = attempt.finished.as_ref().ok_or(RunError::StaleEvidence)?;
         let fresh = attempt.revision == run.revision
             && attempt.epoch == run.lease.epoch
             && done.outcome.satisfies(gate.expect)
@@ -552,6 +555,29 @@ pub fn take_lease(
         owner: who_owner.to_string(),
         epoch: r.lease.epoch + 1,
         expires,
+    }])
+}
+
+/// Records the intent to run a gate command, before it is spawned. Fenced like any run op.
+pub fn start_attempt(
+    state: &State,
+    run: &str,
+    who: &Caller,
+    command: &str,
+    def_hash: &str,
+    now: u64,
+) -> Result<Vec<Event>, RunError> {
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    if r.status != RunStatus::Active {
+        return Err(RunError::NotActive);
+    }
+    check_lease(&r.lease, who, now)?;
+    Ok(vec![Event::AttemptStarted {
+        run: run.to_string(),
+        command: command.to_string(),
+        revision: r.revision,
+        epoch: r.lease.epoch,
+        def_hash: def_hash.to_string(),
     }])
 }
 

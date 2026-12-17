@@ -366,14 +366,14 @@ fn missing_evidence_rejected() {
         decide_at(&state, &live, 3, &me(), &adv("06-review")),
         Err(RunError::MissingEvidence)
     );
-    // an attempt that never finished is not evidence
+    // an attempt that never finished is not evidence (interrupted, so stale)
     run_mut(&mut state).attempts.push(Attempt {
         finished: None,
         ..finished("v", Outcome::Passed)
     });
     assert_eq!(
         decide_at(&state, &live, 3, &me(), &adv("06-review")),
-        Err(RunError::MissingEvidence)
+        Err(RunError::StaleEvidence)
     );
 }
 
@@ -674,4 +674,59 @@ fn gate_expect_fail_satisfied_only_by_nonzero_exit() {
         let got = decide_at(&state, &live, 3, &me(), &adv("04-implement"));
         assert_eq!(got.is_ok(), ok, "{outcome:?}");
     }
+}
+
+#[test]
+fn interrupted_latest_attempt_does_not_satisfy() {
+    let (mut state, live) = fixture("05-verify");
+    assert!(decide_at(&state, &live, 3, &me(), &adv("06-review")).is_ok());
+    // A newer attempt at the same revision and epoch was started but never finished.
+    let older = run_mut(&mut state).attempts[0].clone();
+    run_mut(&mut state).attempts.push(Attempt {
+        finished: None,
+        ..older
+    });
+    assert_eq!(
+        decide_at(&state, &live, 3, &me(), &adv("06-review")),
+        Err(RunError::StaleEvidence)
+    );
+}
+
+#[test]
+fn start_attempt_is_fenced_and_applies() {
+    let (mut state, _) = fixture("05-verify");
+    let events = start_attempt(&state, "r1", &me(), "v", "d2", 10).unwrap();
+    assert_eq!(
+        events,
+        vec![Event::AttemptStarted {
+            run: "r1".into(),
+            command: "v".into(),
+            revision: 3,
+            epoch: 2,
+            def_hash: "d2".into(),
+        }]
+    );
+    let other = Caller {
+        owner: "x".into(),
+        epoch: 2,
+    };
+    assert_eq!(
+        start_attempt(&state, "r1", &other, "v", "d", 10),
+        Err(RunError::NotOwner)
+    );
+    assert_eq!(
+        start_attempt(&state, "r1", &me(), "v", "d", 1000),
+        Err(RunError::LeaseExpired)
+    );
+    assert_eq!(
+        start_attempt(&state, "nope", &me(), "v", "d", 10),
+        Err(RunError::UnknownRun)
+    );
+    events.iter().for_each(|e| state.apply(e).unwrap());
+    assert_eq!(run_mut(&mut state).attempts.last().unwrap().finished, None);
+    run_mut(&mut state).status = R::Blocked;
+    assert_eq!(
+        start_attempt(&state, "r1", &me(), "v", "d", 10),
+        Err(RunError::NotActive)
+    );
 }
