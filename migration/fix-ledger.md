@@ -4,7 +4,7 @@ Pinned SHA: 174193ab7d8e76f40da1e9eab691d25eabb2b336. v1 fixes that land after t
 
 | Fix commit | Ticket | Status | Notes |
 |------------|--------|--------|-------|
-| 34715b7 (HIVE-037 merge, PR #25) | HIVE-037 guard gaps (PowerShell/Monitor, onFailure, git branch allowlist) | outstanding | Developed in a separate worktree. Affects HOOK-CLAUDE-* and TIERS-BUILTIN-001 fixtures and threat-model items T-HOOK-01 to 03 and T-HOOK-05. Outstanding = not yet ported to 2.0. |
+| 34715b7 (HIVE-037 merge, PR #25) | HIVE-037 guard gaps (PowerShell/Monitor, onFailure, git branch allowlist) | outstanding | Developed in a separate worktree. Affects HOOK-CLAUDE-* and TIERS-BUILTIN-001 fixtures and threat-model items T-HOOK-01 to 03 and T-HOOK-05. Outstanding = not yet ported to 2.0. HIVE-028 ports the PowerShell/Monitor tools and the `git branch` allowlist into the 2.0 `guard_tool` (rust/src/hooks/guard.rs); `onFailure: block` lands with attach in HIVE-044, so the row stays outstanding. |
 | candidate, no ticket yet | v1 writer exclusion: schema-version check that makes v1 refuse a newer schema, or a lock file (ADR 0004, T-GIT-03) | outstanding | Needed only if the cutover cannot rely on a manual stop-all-v1 step. Decide in ADR 0004. |
 | ba2a32a | HIVE-040 v1 `resolveForWrite` (src/context.ts) follows a dangling symlink into `.git` or outside the root | ported | v1 now rejects it like 2.0; added post-pin fixture GIT-SYMLINK-002 (compatibility row GIT-SYMLINK-002). |
 
