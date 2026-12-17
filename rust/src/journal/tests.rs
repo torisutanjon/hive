@@ -363,3 +363,21 @@ fn failed_apply_writes_nothing() {
     assert_eq!(same, f.journal.read().unwrap());
     assert_eq!(fs::read(&f.journal.path).unwrap(), before);
 }
+
+#[test]
+fn inside_repo_refusal_creates_nothing() {
+    let repo = TempDir::new().unwrap();
+    let state = repo.path().join("state");
+    let r = Journal::open(&state, "p", &[repo.path()]);
+    assert_eq!(r.err(), Some(RunError::InsideRepo));
+    assert!(!state.exists(), "state dir was created before the check");
+    assert_eq!(fs::read_dir(repo.path()).unwrap().count(), 0);
+
+    // A repo nested under the would-be journal dir is refused the same way.
+    let outer = TempDir::new().unwrap();
+    let nested = outer.path().join("state").join("p").join("repo");
+    fs::create_dir_all(&nested).unwrap();
+    let r = Journal::open(&outer.path().join("state"), "p", &[&nested]);
+    assert_eq!(r.err(), Some(RunError::InsideRepo));
+    assert!(!outer.path().join("state/p/journal.jsonl").exists());
+}

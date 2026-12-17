@@ -127,6 +127,21 @@ fn private_file(path: &Path, dir: &Path) -> Result<(), RunError> {
         .ok_or(RunError::Io)
 }
 
+/// Canonical form of `path` even when its tail does not exist yet: the deepest existing
+/// ancestor is canonicalized and the missing components are appended.
+fn future_canonical(path: &Path) -> Result<PathBuf, RunError> {
+    let mut missing = Vec::new();
+    let mut at = path;
+    while !at.exists() {
+        let name = at.file_name().ok_or(RunError::Io)?;
+        missing.push(name);
+        at = at.parent().ok_or(RunError::Io)?;
+    }
+    let mut out = io(at.canonicalize())?;
+    out.extend(missing.iter().rev());
+    Ok(out)
+}
+
 impl Journal {
     pub fn open(
         state_dir: &Path,
@@ -136,15 +151,16 @@ impl Journal {
         if !valid_project_id(project_id) {
             return Err(RunError::BadProjectId);
         }
-        let dir = state_dir.join(project_id);
-        private_dir(state_dir, &dir)?;
-        let dir = io(dir.canonicalize())?;
+        let target = future_canonical(&state_dir.join(project_id))?;
         for root in repo_roots {
             let root = io(root.canonicalize())?;
-            if dir.starts_with(&root) || root.starts_with(&dir) {
+            if target.starts_with(&root) || root.starts_with(&target) {
                 return Err(RunError::InsideRepo);
             }
         }
+        let dir = state_dir.join(project_id);
+        private_dir(state_dir, &dir)?;
+        let dir = io(dir.canonicalize())?;
         let path = dir.join(FILE_NAME);
         private_file(&path, &dir)?;
         Ok(Journal { path })
