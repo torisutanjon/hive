@@ -307,13 +307,9 @@ pub fn status(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
     valid_ticket(ticket)?;
     let stages = context::stages(env.ctx, env.workflow)?;
     let state = env.journal.read()?;
-    let run = state.active_run_of(ticket).or_else(|| {
-        state
-            .runs
-            .values()
-            .filter(|r| r.ticket == ticket)
-            .max_by_key(|r| r.id.rsplit("-r").next().and_then(|n| n.parse::<u64>().ok()))
-    });
+    let run = state
+        .active_run_of(ticket)
+        .or_else(|| state.latest_run_of(ticket));
     let run = run.ok_or(RunError::UnknownRun)?;
     Ok(view(&state, run, &stages))
 }

@@ -217,6 +217,14 @@ impl State {
         })
     }
 
+    /// The ticket's most recent run: the highest `-r<n>` suffix.
+    pub fn latest_run_of(&self, ticket: &str) -> Option<&RunState> {
+        self.runs
+            .values()
+            .filter(|r| r.ticket == ticket)
+            .max_by_key(|r| r.id.rsplit("-r").next().and_then(|n| n.parse::<u64>().ok()))
+    }
+
     /// Applies one journaled event, re-validating it: a violation is `Corrupt`.
     /// Stage-graph legality (next/rework/gates/approval) is NOT re-checked here: it
     /// depends on the workflow files and was enforced by `decide` at write time.
@@ -581,13 +589,26 @@ pub fn start_attempt(
     }])
 }
 
-/// Moves a ticket with no live run; a ticket with one moves through run moves instead.
-pub fn ticket_move(state: &State, ticket: &str, to: TicketStatus) -> Result<Vec<Event>, RunError> {
-    if !ticket_edge(state.ticket_status(ticket), to) {
-        return Err(RunError::IllegalStatus);
+/// The manual edges outside a run; every other status change comes from a run move.
+fn manual_edge(state: &State, ticket: &str, to: TicketStatus) -> bool {
+    use TicketStatus::*;
+    let from = state.ticket_status(ticket);
+    match (from, to) {
+        (Draft, Ready | Cancelled) | (Ready, Draft | Cancelled) => true,
+        (InReview, Done) => state
+            .latest_run_of(ticket)
+            .is_some_and(|r| r.status == RunStatus::Complete),
+        _ => false,
     }
+}
+
+/// Moves a ticket by hand. A ticket with a live run moves through run moves instead.
+pub fn ticket_move(state: &State, ticket: &str, to: TicketStatus) -> Result<Vec<Event>, RunError> {
     if state.active_run_of(ticket).is_some() {
         return Err(RunError::ActiveRunExists);
+    }
+    if !manual_edge(state, ticket, to) {
+        return Err(RunError::IllegalStatus);
     }
     Ok(vec![Event::TicketMoved {
         ticket: ticket.to_string(),

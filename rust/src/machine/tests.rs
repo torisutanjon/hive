@@ -633,14 +633,13 @@ fn one_active_run_per_ticket() {
     assert_eq!(state.runs["r1"].revision, 0);
     assert_eq!(state.runs["r1"].lease.epoch, 1);
     assert_eq!(state.apply(&start("r2")), Err(RunError::ActiveRunExists));
-    assert_eq!(
-        ticket_move(&state, "k1", T::Blocked),
-        Err(RunError::ActiveRunExists)
-    );
-    assert_eq!(
-        ticket_move(&state, "k1", T::Done),
-        Err(RunError::IllegalStatus)
-    );
+    // a live run owns the ticket: every manual move says so
+    for to in [T::Blocked, T::Done] {
+        assert_eq!(
+            ticket_move(&state, "k1", to),
+            Err(RunError::ActiveRunExists)
+        );
+    }
     // a ticket with no run moves freely along its edges
     assert_eq!(
         ticket_move(&State::default(), "k9", T::Ready),
@@ -729,4 +728,77 @@ fn start_attempt_is_fenced_and_applies() {
         start_attempt(&state, "r1", &me(), "v", "d", 10),
         Err(RunError::NotActive)
     );
+}
+
+fn moved_to(ticket: &str, to: T) -> Vec<Event> {
+    vec![Event::TicketMoved {
+        ticket: ticket.into(),
+        to,
+    }]
+}
+
+#[test]
+fn manual_ticket_moves_are_the_narrow_set() {
+    let allowed = [
+        (T::Draft, T::Ready),
+        (T::Ready, T::Draft),
+        (T::Draft, T::Cancelled),
+        (T::Ready, T::Cancelled),
+    ];
+    let mut pairs = 0;
+    for from in ALL_T {
+        for to in ALL_T {
+            pairs += 1;
+            let mut state = State::default();
+            state.tickets.insert("k1".into(), from);
+            let want = if allowed.contains(&(from, to)) {
+                Ok(moved_to("k1", to))
+            } else {
+                Err(RunError::IllegalStatus)
+            };
+            assert_eq!(ticket_move(&state, "k1", to), want, "{from:?}->{to:?}");
+        }
+    }
+    assert_eq!(pairs, 49);
+}
+
+fn in_review_with(runs: &[(&str, R)]) -> State {
+    let (mut state, _) = fixture("01-intake");
+    state.tickets.insert("k1".into(), T::InReview);
+    let template = state.runs["r1"].clone();
+    state.runs.clear();
+    for (id, status) in runs {
+        let run = RunState {
+            id: (*id).into(),
+            status: *status,
+            ..template.clone()
+        };
+        state.runs.insert((*id).into(), run);
+    }
+    state
+}
+
+#[test]
+fn in_review_to_done_needs_a_complete_latest_run() {
+    let complete = in_review_with(&[("k1-r1", R::Abandoned), ("k1-r2", R::Complete)]);
+    let active = in_review_with(&[("k1-r1", R::Complete), ("k1-r2", R::Active)]);
+    // r10 is later than r2 by number, not by string order.
+    let numeric = in_review_with(&[("k1-r2", R::Complete), ("k1-r10", R::Abandoned)]);
+    for to in ALL_T {
+        let want = match to {
+            T::Done => Ok(moved_to("k1", to)),
+            _ => Err(RunError::IllegalStatus),
+        };
+        assert_eq!(ticket_move(&complete, "k1", to), want, "complete {to:?}");
+        assert_eq!(
+            ticket_move(&active, "k1", to),
+            Err(RunError::ActiveRunExists),
+            "active {to:?}"
+        );
+        assert_eq!(
+            ticket_move(&numeric, "k1", to),
+            Err(RunError::IllegalStatus),
+            "numeric {to:?}"
+        );
+    }
 }
