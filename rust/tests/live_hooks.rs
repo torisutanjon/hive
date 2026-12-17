@@ -288,7 +288,8 @@ fn claude_pretooluse_denies_brain_write_and_allows_hand() {
             "-p",
             &prompt,
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--permission-mode",
             "acceptEdits",
             "--max-turns",
@@ -333,6 +334,8 @@ fn codex_pretooluse_denies_brain_patch_and_allows_read_only_bash() {
             &bin,
             &[
                 "exec",
+                "--sandbox",
+                "workspace-write",
                 "--dangerously-bypass-hook-trust",
                 "-c",
                 &trust,
