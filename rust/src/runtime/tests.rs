@@ -575,3 +575,109 @@ fn block_unblock_abandon_wrappers() {
     assert_eq!(a.status, RunStatus::Abandoned);
     assert_eq!(a.ticket_status, TicketStatus::Ready);
 }
+
+fn spawn_child(base: &Path, phase: &str) -> std::process::Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::tests::e2e_child_phase",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HIVE_E2E_DIR", base)
+        .env("HIVE_E2E_PHASE", phase)
+        .spawn()
+        .unwrap()
+}
+
+/// Waits for the child's `ready` file, then SIGKILLs it. Kills it too if it never shows.
+fn kill_when_ready(child: &mut std::process::Child, ready: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ready.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let seen = ready.exists();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(seen, "child never became ready");
+}
+
+fn dump(rt: &Rt, v: &RunView) -> String {
+    format!("{v:?}\n{:?}", rt.journal.read().unwrap().runs[&v.run])
+}
+
+/// Child half of the restart tests; a normal `cargo test` skips it (ignored, and a no-op
+/// without HIVE_E2E_DIR). Phases: a/b = commit then resume; c/d = die mid-gate, then inspect.
+#[test]
+#[ignore]
+fn e2e_child_phase() {
+    let (Ok(dir), Ok(phase)) = (
+        std::env::var("HIVE_E2E_DIR"),
+        std::env::var("HIVE_E2E_PHASE"),
+    ) else {
+        return;
+    };
+    let base = PathBuf::from(dir);
+    let expected = base.join("expected.txt");
+    match phase.as_str() {
+        "a" => {
+            let rt = Rt::open(&base, "standard");
+            let v = walk_to_04(&rt);
+            std::fs::write(&expected, dump(&rt, &v)).unwrap();
+            std::fs::write(base.join("ready"), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        "b" => {
+            let rt = Rt::open(&base, "standard");
+            let v = rt.status();
+            assert_eq!((v.stage.as_str(), v.revision), ("04-implement", 3));
+            assert_eq!(std::fs::read_to_string(&expected).unwrap(), dump(&rt, &v));
+            let v = finish(&rt, &walk_to_06(&rt, &v));
+            assert_eq!(v.status, RunStatus::Complete);
+            assert_eq!(v.ticket_status, TicketStatus::InReview);
+        }
+        "c" => {
+            let rt = Rt::open(&base, "slowgate");
+            let v = rt.start();
+            let v = rt.go(&v, "02-b");
+            let ready = base.join("ready");
+            std::thread::scope(|s| {
+                // Signals once the attempt intent is durable, while the gate command runs.
+                s.spawn(|| {
+                    while !rt.status().interrupted.contains(&"slow".to_string()) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    std::fs::write(&ready, "").unwrap();
+                });
+                rt.verify(&v.run, "slow");
+            });
+        }
+        "d" => {
+            let rt = Rt::open(&base, "slowgate");
+            let v = rt.status();
+            assert_eq!(v.stage, "02-b");
+            assert_eq!(v.interrupted, ["slow"]);
+            let got = rt.advance(&v.run, v.revision, Move::Complete);
+            assert!(is_missing_or_stale(&got), "{got:?}");
+        }
+        other => panic!("unknown phase {other}"),
+    }
+}
+
+#[test]
+fn e2e_restart_resumes_in_fresh_process() {
+    let rt = Rt::new("standard");
+    let mut a = spawn_child(&rt.base, "a");
+    kill_when_ready(&mut a, &rt.base.join("ready"));
+    let mut b = spawn_child(&rt.base, "b");
+    assert!(b.wait().unwrap().success(), "phase b failed");
+}
+
+#[test]
+fn e2e_command_killed_mid_gate_reads_interrupted_after_restart() {
+    let rt = Rt::new("slowgate");
+    let mut c = spawn_child(&rt.base, "c");
+    kill_when_ready(&mut c, &rt.base.join("ready"));
+    let mut d = spawn_child(&rt.base, "d");
+    assert!(d.wait().unwrap().success(), "phase d failed");
+}
