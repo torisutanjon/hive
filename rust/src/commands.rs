@@ -183,7 +183,8 @@ pub enum Outcome {
 }
 
 /// What a stage gate expects of a command.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Expect {
     Pass,
     Fail,

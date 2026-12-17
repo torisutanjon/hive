@@ -46,6 +46,15 @@ pub struct Stage {
     pub id: String,
     pub contract: String,
     pub next: Vec<String>,
+    pub rework: Vec<String>,
+    pub gates: Vec<Gate>,
+    pub approval: bool,
+}
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gate {
+    pub command: String,
+    pub expect: crate::commands::Expect,
 }
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Diagnostic {
@@ -302,11 +311,18 @@ struct WorkflowFile {
     stages: Vec<StageDef>,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StageDef {
     id: String,
     contract: String,
     #[serde(default)]
     next: Vec<String>,
+    #[serde(default)]
+    rework: Vec<String>,
+    #[serde(default)]
+    gates: Vec<Gate>,
+    #[serde(default)]
+    approval: bool,
 }
 pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainError> {
     if workflow.is_empty()
@@ -343,7 +359,22 @@ pub fn stages(repo: &ContextRepo, workflow: &str) -> Result<Vec<Stage>, DomainEr
             id: def.id,
             contract: def.contract,
             next: def.next,
+            rework: def.rework,
+            gates: def.gates,
+            approval: def.approval,
         });
+    }
+    for s in &out {
+        if s.next
+            .iter()
+            .chain(&s.rework)
+            .any(|t| !out.iter().any(|o| &o.id == t))
+        {
+            return Err(DomainError::Context(format!(
+                "{rel}: stage {} targets an unknown stage",
+                s.id
+            )));
+        }
     }
     Ok(out)
 }
