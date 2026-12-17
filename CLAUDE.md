@@ -22,7 +22,7 @@ CI also runs `cargo deny check` and `cargo audit` from `rust/`. Install cargo-de
 
 ## Test-driven development
 
-Write the failing test first. v1: vitest (`yarn test`). Rust: `cargo test`. Unit tests live in module `tests` files (e.g. `rust/src/storage/tests.rs`), CLI tests in `rust/tests/cli.rs`, fixtures in `rust/tests/fixtures`.
+Write the failing test first. v1: vitest (`yarn test`). Rust: `cargo test --manifest-path rust/Cargo.toml --locked`. Unit tests live in module `tests` files (e.g. `rust/src/storage/tests.rs`), CLI tests in `rust/tests/cli.rs`, fixtures in `rust/tests/fixtures`.
 
 ## Conventions
 
