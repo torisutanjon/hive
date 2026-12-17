@@ -97,7 +97,7 @@ fn valid_project_id(id: &str) -> bool {
 }
 
 /// Creates the project dir (0700) if absent; rejects anything but a private real dir.
-fn private_dir(state_dir: &Path, dir: &Path) -> Result<(), RunError> {
+pub(crate) fn private_dir(state_dir: &Path, dir: &Path) -> Result<(), RunError> {
     io(fs::create_dir_all(state_dir))?;
     match DirBuilder::new().mode(0o700).create(dir) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(RunError::Io),
@@ -141,25 +141,34 @@ fn future_canonical(path: &Path) -> Result<PathBuf, RunError> {
     Ok(out)
 }
 
+/// `<state_dir>/<project_id>`, 0700, never inside a repo root; canonical.
+pub(crate) fn project_dir(
+    state_dir: &Path,
+    project_id: &str,
+    repo_roots: &[&Path],
+) -> Result<PathBuf, RunError> {
+    if !valid_project_id(project_id) {
+        return Err(RunError::BadProjectId);
+    }
+    let target = future_canonical(&state_dir.join(project_id))?;
+    for root in repo_roots {
+        let root = io(root.canonicalize())?;
+        if target.starts_with(&root) || root.starts_with(&target) {
+            return Err(RunError::InsideRepo);
+        }
+    }
+    let dir = state_dir.join(project_id);
+    private_dir(state_dir, &dir)?;
+    io(dir.canonicalize())
+}
+
 impl Journal {
     pub fn open(
         state_dir: &Path,
         project_id: &str,
         repo_roots: &[&Path],
     ) -> Result<Journal, RunError> {
-        if !valid_project_id(project_id) {
-            return Err(RunError::BadProjectId);
-        }
-        let target = future_canonical(&state_dir.join(project_id))?;
-        for root in repo_roots {
-            let root = io(root.canonicalize())?;
-            if target.starts_with(&root) || root.starts_with(&target) {
-                return Err(RunError::InsideRepo);
-            }
-        }
-        let dir = state_dir.join(project_id);
-        private_dir(state_dir, &dir)?;
-        let dir = io(dir.canonicalize())?;
+        let dir = project_dir(state_dir, project_id, repo_roots)?;
         let path = dir.join(FILE_NAME);
         private_file(&path, &dir)?;
         Ok(Journal { path })

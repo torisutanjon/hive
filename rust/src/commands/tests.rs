@@ -219,6 +219,8 @@ fn run_prepared(
         timeout,
         max_output_bytes: max,
         def_hash: "h".into(),
+        stdin: None,
+        extra_env: vec![],
     };
     let r = execute(&p, &AtomicBool::new(cancel));
     (r, p.cwd.clone(), dir)
@@ -401,4 +403,50 @@ fn escaped_pipe_holder_does_not_block_runner() {
     assert_eq!(r.outcome, Outcome::Leaked);
     assert!(r.truncated);
     assert!(!r.outcome.satisfies(Expect::Pass) && !r.outcome.satisfies(Expect::Fail));
+}
+
+#[cfg(unix)]
+#[test]
+fn stdin_and_extra_env_reach_child() {
+    let mut def = ok_def();
+    def.executable = "/bin/sh".into();
+    def.argv = vec!["-c".into(), "cat; printf %s \"$X_EXTRA\"".into()];
+    let mut p = prepared(def);
+    let dir = tempfile::tempdir().unwrap();
+    p.cwd = dir.path().into();
+    p.stdin = Some(b"hi".to_vec());
+    p.extra_env = vec![("X_EXTRA".into(), "y".into())];
+    let r = execute(&p, &AtomicBool::new(false));
+    assert_eq!(r.outcome, Outcome::Passed);
+    assert_eq!(r.stdout, b"hiy");
+}
+
+#[cfg(unix)]
+#[test]
+fn big_stdin_to_non_reader_does_not_hang() {
+    let mut def = ok_def();
+    def.executable = "/bin/true".into();
+    def.argv = vec![];
+    let root = tempfile::tempdir().unwrap();
+    let mut p = prepare_at(def, root.path()).unwrap();
+    p.stdin = Some(vec![b'x'; 2 << 20]);
+    let start = Instant::now();
+    assert_eq!(
+        execute(&p, &AtomicBool::new(false)).outcome,
+        Outcome::Passed
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn prepare_at_skips_stage_check_prepare_does_not() {
+    let root = tempfile::tempdir().unwrap();
+    let mut def = ok_def();
+    def.allowed_stages = vec![];
+    assert!(matches!(
+        prepare(def.clone(), "04-implement", root.path()),
+        Err(CommandError::StageNotAllowed)
+    ));
+    let p = prepare_at(def, root.path()).unwrap();
+    assert!(p.stdin.is_none() && p.extra_env.is_empty());
 }

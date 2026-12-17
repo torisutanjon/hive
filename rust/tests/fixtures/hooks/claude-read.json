@@ -1,0 +1,1 @@
+{"session_id":"s1","transcript_path":"/p/t.jsonl","cwd":"/p","permission_mode":"default","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/p/src/a.rs"},"tool_use_id":"toolu_01"}
