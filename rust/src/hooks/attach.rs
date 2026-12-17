@@ -204,12 +204,18 @@ pub(super) fn notices(
     version: Option<&str>,
     support: Support,
     block: bool,
+    proven: bool,
 ) -> Vec<String> {
     let v = version.unwrap_or("unknown");
     let label = target(a).label;
     let first = match support {
-        Support::Blocking { .. } => {
+        Support::Blocking { .. } if proven => {
             format!("{label} {v}: PreToolUse blocking verified (docs/hook-capabilities.md)")
+        }
+        Support::Blocking { .. } => {
+            format!(
+                "{label} {v}: PreToolUse blocking is not yet proven by a live run (docs/hook-capabilities.md)"
+            )
         }
         Support::Advisory => {
             format!("{label} {v}: advisory only; the hook is not advertised as blocking")
@@ -438,10 +444,19 @@ fn read_regular(path: &Path, rel: &'static str) -> Result<Option<Vec<u8>>, Attac
 
 fn codex_toml_names_hive(app_root: &Path) -> Result<bool, AttachError> {
     let path = app_root.join(CODEX_CONFIG);
-    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-        return Ok(false);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(AttachError::Io(CODEX_CONFIG)),
+        Ok(_) => {}
     }
-    let bytes = read_regular(&path, CODEX_CONFIG)?.unwrap_or_default();
+    // Codex follows a symlink here, so the scan does too; a pipe or device would hang the read.
+    if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Err(AttachError::NotRegular(CODEX_CONFIG));
+    }
+    let bytes = read_capped(&path).map_err(|_| AttachError::Io(CODEX_CONFIG))?;
+    if bytes.len() > MAX_CONFIG {
+        return Err(AttachError::TooLarge(CODEX_CONFIG));
+    }
     let text = String::from_utf8_lossy(&bytes);
     Ok(MARKERS.iter().any(|m| text.contains(m)))
 }
@@ -873,11 +888,18 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
     );
     let support = matrix::lookup(i.adapter, version.as_deref(), "PreToolUse");
     let block = on_failure_block(i.adapter, version.as_deref());
+    let proven = matrix::live_pass(i.adapter, version.as_deref(), "PreToolUse");
     let command = command(bin, i.adapter, ctx);
     let want = group_value(i.adapter, &command, block);
     let lines = |first: String| {
         std::iter::once(first)
-            .chain(notices(i.adapter, version.as_deref(), support, block))
+            .chain(notices(
+                i.adapter,
+                version.as_deref(),
+                support,
+                block,
+                proven,
+            ))
             .collect()
     };
     if let [only] = owned.as_slice()

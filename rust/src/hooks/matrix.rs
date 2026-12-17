@@ -77,6 +77,16 @@ pub enum Support {
     Unverified,
 }
 
+/// Whether a live run has proven this entry.
+pub fn live_pass(provider: Adapter, version: Option<&str>, hook: &str) -> bool {
+    ROWS.iter().any(|r| {
+        r.provider == provider
+            && Some(r.version) == version
+            && r.hook == hook
+            && r.live.starts_with("pass ")
+    })
+}
+
 pub fn lookup(provider: Adapter, version: Option<&str>, hook: &str) -> Support {
     let Some(version) = version else {
         return Support::Unverified;

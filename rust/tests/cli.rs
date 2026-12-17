@@ -689,6 +689,46 @@ fn ambiguous_fixtures_refuse_unchanged() {
     let error = ".codex/config.toml: names a Hive hook; move it to .codex/hooks.json or remove it, then retry";
     refuses(&f, "codex", error, "A9");
     assert!(!target(&f, "codex").exists());
+
+    let f = Fixture::new();
+    let real = f.app.join("real.toml");
+    put(&real, "command = \"hive hook dispatch --adapter codex\"\n");
+    let link = f.app.join(".codex/config.toml");
+    fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    refuses(&f, "codex", error, "A9 symlink");
+    assert!(!target(&f, "codex").exists());
+
+    let f = Fixture::new();
+    put(&target(&f, "claude"), &" ".repeat((1 << 20) + 1));
+    refuses(
+        &f,
+        "claude",
+        &format!("{claude}: too large"),
+        "A10 too large",
+    );
+
+    let f = Fixture::new();
+    put(&target(&f, "claude"), "");
+    fs::write(target(&f, "claude"), b"{\"\xff\":1}").expect("write");
+    let error = format!("{claude}: not a JSON object");
+    refuses(&f, "claude", &error, "A11 invalid UTF-8");
+
+    let f = Fixture::new();
+    let outside = f.tmp.path().join("outside");
+    put(&outside.join("settings.local.json"), "{}");
+    std::os::unix::fs::symlink(&outside, f.app.join(".claude")).expect("symlink");
+    let error = format!("{claude}: cannot read or write");
+    refuses(&f, "claude", &error, "A12 directory outside the repo");
+    assert_eq!(fs::read_dir(&outside).expect("read_dir").count(), 1);
+
+    let f = Fixture::new();
+    let missing = f.app.join("missing.json");
+    let link = target(&f, "claude");
+    fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+    std::os::unix::fs::symlink(&missing, &link).expect("symlink");
+    refuses(&f, "claude", &not_regular, "A13 dangling");
+    assert!(link.is_symlink() && !missing.exists());
 }
 
 #[test]
@@ -767,7 +807,7 @@ fn attach_version_output() {
 
     let (out, file) = attached("claude", "2.1.348 (Claude Code)");
     assert!(
-        out.contains("Claude Code 2.1.348: PreToolUse blocking verified"),
+        out.contains("Claude Code 2.1.348: PreToolUse blocking is not yet proven by a live run"),
         "{out}"
     );
     assert!(file.contains("onFailure"), "{file}");

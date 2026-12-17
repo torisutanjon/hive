@@ -96,18 +96,24 @@ fn probe_garbage_or_missing_is_unverified() {
 fn notices_text() {
     let blocking = Support::Blocking { fail_closed: true };
     assert_eq!(
-        notices(Adapter::Claude, Some("2.1.348"), blocking, true),
+        notices(Adapter::Claude, Some("2.1.348"), blocking, true, true),
         ["Claude Code 2.1.348: PreToolUse blocking verified (docs/hook-capabilities.md)"]
     );
     assert_eq!(
-        notices(Adapter::Claude, Some("2.1.289"), Support::Advisory, false),
+        notices(
+            Adapter::Claude,
+            Some("2.1.289"),
+            Support::Advisory,
+            false,
+            false
+        ),
         [
             "Claude Code 2.1.289: advisory only; the hook is not advertised as blocking",
             "Claude Code 2.1.289: below 2.1.295 or unknown, so the guard fails open if it crashes or times out",
         ]
     );
     assert_eq!(
-        notices(Adapter::Claude, None, Support::Unverified, false)[0],
+        notices(Adapter::Claude, None, Support::Unverified, false, false)[0],
         "Claude Code unknown: unverified; the hook is not advertised as blocking"
     );
     for (support, first) in [
@@ -125,10 +131,16 @@ fn notices_text() {
         ),
     ] {
         assert_eq!(
-            notices(Adapter::Codex, Some("1.0.0"), support, false),
+            notices(Adapter::Codex, Some("1.0.0"), support, false, true),
             [first, CODEX_TRUST]
         );
     }
+    assert_eq!(
+        notices(Adapter::Claude, Some("2.1.348"), blocking, true, false),
+        [
+            "Claude Code 2.1.348: PreToolUse blocking is not yet proven by a live run (docs/hook-capabilities.md)"
+        ]
+    );
 }
 
 fn whole(text: &str) -> splice::Span {
