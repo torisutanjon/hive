@@ -1,5 +1,4 @@
 //! Provider hook dispatch: payload to `HookEvent`, policy handlers to `HookDecision`.
-#![allow(dead_code)] // removed in 4.2
 
 mod guard;
 mod state;
@@ -9,6 +8,7 @@ mod tests;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,8 @@ use crate::context::{self, bundle_digest};
 use crate::domain::DomainError;
 use crate::security::{self, TrustContext, TrustReceipt};
 use crate::storage::ContextRepo;
+
+pub use state::DEDUP_WAIT;
 
 pub const MAX_PAYLOAD: usize = 1 << 20;
 
@@ -331,18 +333,54 @@ pub struct Inputs<'a> {
     pub site: Result<Site, DomainError>,
     pub receipt: Option<&'a TrustReceipt>,
     pub state_dir: Result<PathBuf, DomainError>,
+    /// `HIVE_HOOK_ORIGIN`: set by Hive for the children of its handlers.
+    pub origin: Option<String>,
+    pub dedup_wait: Duration,
 }
 
 pub fn dispatch(i: Inputs) -> Result<Evaluation, DomainError> {
     let event = parse(i.adapter, i.payload)?;
+    let state_dir = i.state_dir?;
+    // A Hive-launched handler does not re-enter policy.
+    if state::origin_is_live(&state_dir, i.origin.as_deref()) {
+        return Ok(Evaluation {
+            decision: HookDecision::Allow,
+            invoked: vec![],
+        });
+    }
     let site = i.site?;
     let snapshot = context::bundle_snapshot(&site.ctx)?;
     let policy = load_policy(&snapshot)?;
     let hooks_dir = state::hooks_dir(
-        &i.state_dir?,
+        &state_dir,
         &state::project_key(site.project_id.as_deref(), &site.ctx_root),
         &[&site.ctx_root, &site.app_root],
     )?;
+    state::prune(&hooks_dir, &state::origins_dir(&state_dir));
+    let claimed = match state::dedup_key(&event) {
+        None => None,
+        Some(key) => match state::claim(&hooks_dir, &key, i.dedup_wait)? {
+            state::Claim::First(claimed) => Some(claimed),
+            state::Claim::Done(eval) => return Ok(eval),
+            state::Claim::Abandoned => return Ok(abandoned(policy.mode)),
+        },
+    };
+    let origin = policy
+        .handlers
+        .iter()
+        .any(|h| h.command.is_some())
+        .then(|| state::Origin::new(&state_dir))
+        .transpose()?;
+    let child_env = match &origin {
+        None => vec![],
+        Some(origin) => vec![
+            ("HIVE_HOOK_ORIGIN".to_owned(), origin.nonce.clone()),
+            (
+                "HIVE_STATE_DIR".to_owned(),
+                state_dir.to_str().ok_or(HookError::State)?.to_owned(),
+            ),
+        ],
+    };
     let eval = evaluate(
         &policy,
         &event,
@@ -353,11 +391,34 @@ pub fn dispatch(i: Inputs) -> Result<Evaluation, DomainError> {
             receipt: i.receipt,
             app_root: &site.app_root,
             payload: i.payload,
-            child_env: vec![],
+            child_env,
         },
     );
+    if let Some(claimed) = claimed {
+        claimed.finish(&eval);
+    }
     state::append_log(&hooks_dir, &event, &eval);
+    drop(origin);
     Ok(eval)
+}
+
+/// A claim nobody finished is never a plain allow.
+fn abandoned(mode: Mode) -> Evaluation {
+    let decision = match mode {
+        Mode::Strict => HookDecision::Deny {
+            reason: "Hive: a duplicate delivery of this event did not finish".into(),
+        },
+        Mode::Advisory => HookDecision::Observe {
+            gaps: vec![Gap {
+                handler: "dedup".into(),
+                failure: Failure::Timeout,
+            }],
+        },
+    };
+    Evaluation {
+        decision,
+        invoked: vec![],
+    }
 }
 
 pub(crate) struct Run<'a> {

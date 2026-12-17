@@ -1,3 +1,6 @@
+use std::sync::Barrier;
+use std::time::{Duration, SystemTime};
+
 use tempfile::TempDir;
 
 use super::*;
@@ -847,6 +850,8 @@ impl Fix {
             }),
             receipt,
             state_dir: Ok(self.state_dir.clone()),
+            origin: None,
+            dedup_wait: Duration::from_secs(30),
         }
     }
 }
@@ -1000,4 +1005,172 @@ fn json_array_reply_is_malformed() {
     let def = cmd("h", r#"printf '["allow"]'"#, 5);
     let eval = eval_handler("advisory", true, def);
     assert_eq!(eval.decision, observed(Failure::Malformed));
+}
+
+/// A one-handler policy whose handler leaves a line in `count` and denies.
+fn counting_fix() -> Fix {
+    let script = r#"sleep 0.3; echo x >> count; printf '{"decision":"deny"}'"#;
+    Fix::new(
+        "version: 1\nmode: strict\nhandlers:\n  - id: \"h\"\n    command: \"h\"\n    blocking: true\n",
+        &[("h", cmd("h", script, 10))],
+    )
+}
+
+fn runs(fix: &Fix) -> usize {
+    std::fs::read_to_string(fix.app_root.join("count"))
+        .expect("count")
+        .lines()
+        .count()
+}
+
+/// A fixture payload under another `tool_use_id`, so dedup does not answer for it.
+fn with_id(name: &str, id: &str) -> Vec<u8> {
+    let mut payload: serde_json::Value = serde_json::from_slice(&fixture(name)).expect("json");
+    payload["tool_use_id"] = id.into();
+    payload.to_string().into_bytes()
+}
+
+fn reaped_pid() -> u32 {
+    let mut child = std::process::Command::new("/bin/true")
+        .spawn()
+        .expect("spawn");
+    let pid = child.id();
+    child.wait().expect("wait");
+    pid
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_same_id_runs_once() {
+    let fix = counting_fix();
+    let receipt = fix.receipt();
+    let payload = fixture("claude-read.json");
+    let barrier = Barrier::new(8);
+    let decisions: Vec<HookDecision> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let inputs = fix.inputs(&payload, Some(&receipt));
+                    barrier.wait();
+                    dispatch(inputs).expect("dispatch").decision
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().expect("join"))
+            .collect()
+    });
+    assert_eq!(runs(&fix), 1);
+    let want = HookDecision::Deny {
+        reason: "Hive: handler h denied".into(),
+    };
+    assert!(decisions.iter().all(|d| *d == want), "{decisions:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn distinct_ids_run_independently() {
+    let fix = counting_fix();
+    let receipt = fix.receipt();
+    for id in ["one", "two"] {
+        let payload = with_id("claude-read.json", id);
+        dispatch(fix.inputs(&payload, Some(&receipt))).expect("dispatch");
+    }
+    assert_eq!(runs(&fix), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn abandoned_claim_applies_mode() {
+    let strict = HookDecision::Deny {
+        reason: "Hive: a duplicate delivery of this event did not finish".into(),
+    };
+    let advisory = HookDecision::Observe {
+        gaps: vec![Gap {
+            handler: "dedup".into(),
+            failure: Failure::Timeout,
+        }],
+    };
+    let payload = fixture("claude-read.json");
+    let event = parse(Adapter::Claude, &payload).expect("event");
+    let key = state::dedup_key(&event).expect("key");
+    // A dead owner, then a live one that outlasts the wait.
+    for (mode, want) in [("strict", strict), ("advisory", advisory)] {
+        for (pid, wait) in [(reaped_pid(), 30_000), (std::process::id(), 50)] {
+            let policy = format!("version: 1\nmode: {mode}\nhandlers: []\n");
+            let fix = Fix::new(&policy, &[]);
+            let hooks = state::hooks_dir(&fix.state_dir, "proj", &[]).expect("hooks dir");
+            std::fs::write(hooks.join(format!("dedup/{key}.lock")), pid.to_string()).expect("lock");
+            let mut inputs = fix.inputs(&payload, None);
+            inputs.dedup_wait = Duration::from_millis(wait);
+            let eval = dispatch(inputs).expect("dispatch");
+            assert_eq!(eval.decision, want);
+            assert!(eval.invoked.is_empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_origin_skips_policy_stale_forged_absent_run_it() {
+    let fix = Fix::new(
+        "version: 1\nmode: strict\nhandlers:\n  - id: \"guard\"\n    builtin: \"guard_tool\"\n    blocking: true\n",
+        &[],
+    );
+    let run = |id: &str, origin: Option<String>| {
+        let payload = with_id("claude-edit.json", id);
+        let mut inputs = fix.inputs(&payload, None);
+        inputs.origin = origin;
+        dispatch(inputs).expect("dispatch")
+    };
+    let denied = |eval: Evaluation| {
+        assert!(matches!(eval.decision, HookDecision::Deny { .. }));
+        assert_eq!(eval.invoked, ["guard"]);
+    };
+    let origin = state::Origin::new(&fix.state_dir).expect("origin");
+    let nonce = origin.nonce.clone();
+    assert_eq!(nonce.len(), 64);
+    let eval = run("live", Some(nonce.clone()));
+    assert_eq!(eval.decision, HookDecision::Allow);
+    assert!(eval.invoked.is_empty());
+    drop(origin);
+    denied(run("stale", Some(nonce)));
+    denied(run("forged", Some("0".repeat(64))));
+    denied(run("malformed", Some("../proj".into())));
+    denied(run("absent", None));
+    let dead = "a".repeat(64);
+    std::fs::write(
+        fix.state_dir.join("hook-origins").join(&dead),
+        reaped_pid().to_string(),
+    )
+    .expect("record");
+    denied(run("dead", Some(dead)));
+}
+
+#[cfg(unix)]
+#[test]
+fn handler_sees_live_origin() {
+    let script = r#"test -f "$HIVE_STATE_DIR/hook-origins/$HIVE_HOOK_ORIGIN" && printf '{"decision":"allow"}'"#;
+    let eval = eval_handler("strict", true, cmd("h", script, 5));
+    assert_eq!(eval.decision, HookDecision::Allow);
+}
+
+#[test]
+fn prune_drops_entries_older_than_a_day() {
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    let hooks = state::hooks_dir(state_dir.path(), "proj", &[]).expect("hooks dir");
+    let origins = state_dir.path().join("hook-origins");
+    std::fs::create_dir(&origins).expect("mkdir");
+    let old = SystemTime::now() - Duration::from_secs(25 * 3600);
+    for dir in [hooks.join("dedup"), origins.clone()] {
+        std::fs::File::create(dir.join("old"))
+            .and_then(|f| f.set_modified(old))
+            .expect("old");
+        std::fs::File::create(dir.join("new")).expect("new");
+    }
+    state::prune(&hooks, &origins);
+    for dir in [hooks.join("dedup"), origins] {
+        assert!(!dir.join("old").exists() && dir.join("new").exists());
+    }
 }

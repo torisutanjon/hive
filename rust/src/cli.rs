@@ -291,6 +291,8 @@ fn hook_reply(adapter: &str) -> Reply {
         site: hook_site(),
         receipt: None,
         state_dir: state_dir().map_err(DomainError::Context),
+        origin: std::env::var("HIVE_HOOK_ORIGIN").ok(),
+        dedup_wait: hooks::DEDUP_WAIT,
     };
     match hooks::dispatch(inputs) {
         Ok(eval) => hooks::reply(&eval.decision),

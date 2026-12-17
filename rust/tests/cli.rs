@@ -421,3 +421,37 @@ fn hook_dispatch_fails_closed_on_bad_policy_or_payload() {
     assert_eq!(dispatch(&f, "claude", &big).0, Some(2));
     assert_eq!(dispatch(&f, "claude", "null").0, Some(2));
 }
+
+/// Dispatches claude-edit under the guard policy with `HIVE_HOOK_ORIGIN` set to `origin`.
+fn dispatch_from_origin(f: &Fixture, origin: &str, context: bool) -> (Option<i32>, String, String) {
+    let state = f.tmp.path().join("state");
+    let records = state.join("hook-origins");
+    fs::create_dir_all(&records).expect("mkdir");
+    fs::write(records.join("a".repeat(64)), std::process::id().to_string()).expect("record");
+    hook_policy(f, GUARD_POLICY);
+    let mut command = f.command(&["hook", "dispatch", "--adapter", "claude"]);
+    command
+        .env("HIVE_STATE_DIR", &state)
+        .env("HIVE_HOOK_ORIGIN", origin);
+    if !context {
+        command.env_remove("HIVE_CONTEXT_DIR");
+    }
+    let out = run(command, &hook_fixture("claude-edit.json"));
+    let text = |b: Vec<u8>| String::from_utf8(b).expect("utf8");
+    (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn hook_dispatch_live_origin_skips_without_context() {
+    let f = Fixture::new();
+    let got = dispatch_from_origin(&f, &"a".repeat(64), false);
+    assert_eq!(got, (Some(0), String::new(), String::new()));
+}
+
+#[test]
+fn hook_dispatch_forged_origin_runs_policy() {
+    let f = Fixture::new();
+    let (code, stdout, stderr) = dispatch_from_origin(&f, &"b".repeat(64), true);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    assert!(stderr.contains("the brain plans"), "{stderr}");
+}
