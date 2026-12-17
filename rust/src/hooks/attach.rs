@@ -746,7 +746,6 @@ fn read_records(dir: &Path, file: &str) -> Result<BTreeMap<String, Sidecar>, Att
 }
 
 /// Sets or, with `None`, drops the record for `target`; no records, no file.
-// ponytail: read-modify-rename can lose another worktree's concurrent update; add flock if it ever bites
 fn put_record(
     dir: &Path,
     file: &str,
@@ -754,6 +753,14 @@ fn put_record(
     record: Option<Sidecar>,
 ) -> Result<(), AttachError> {
     let path = sidecar_path(dir, file);
+    // Held until return; the lock file stays, since unlinking it would let two writers in.
+    let lock = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(dir.join(format!("{file}.attached.lock")))
+        .map_err(|_| AttachError::State)?;
+    lock.lock().map_err(|_| AttachError::State)?;
     let mut records = read_records(dir, file)?;
     let key = record_key(target);
     match record {
@@ -819,9 +826,19 @@ fn read_backup(dir: &Path, file: &str, sha: &str) -> Result<Vec<u8>, AttachError
 pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
     let t = target(i.adapter);
     let (rel, id) = (t.rel, id(i.adapter));
-    if i.adapter == Adapter::Codex && codex_toml_names_hive(&i.app_root)? {
-        return Err(AttachError::CodexToml.into());
-    }
+    let toml = match i.adapter {
+        Adapter::Codex => codex_toml_names_hive(&i.app_root),
+        Adapter::Claude => Ok(false),
+    };
+    // A config that cannot be scanned blocks attach, never detach.
+    let warning = match toml {
+        Ok(true) => return Err(AttachError::CodexToml.into()),
+        Ok(false) => None,
+        Err(e) if verb == Verb::Detach => {
+            Some(format!("warning: {e}; not scanned for a Hive hook"))
+        }
+        Err(e) => return Err(e.into()),
+    };
     let bin = i.hive_bin.to_str().ok_or(AttachError::NotUtf8)?;
     let ctx = i.ctx_root.to_str().ok_or(AttachError::NotUtf8)?;
     let (path, current) = read_target(&i.app_root, rel)?;
@@ -850,9 +867,10 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
     let owned = scan(&doc, &known_commands(i, bin, ctx, side.as_ref()), rel)?;
 
     if verb == Verb::Detach {
+        let done = |line: String| Ok(std::iter::once(line).chain(warning.clone()).collect());
         let Some(text) = text.filter(|_| !owned.is_empty()) else {
             put_record(&dir, t.file, &path, None)?;
-            return Ok(vec![format!("nothing to detach for {id}")]);
+            return done(format!("nothing to detach for {id}"));
         };
         let post = sha256(text.as_bytes());
         if let Some(s) = side.as_ref().filter(|s| s.restorable && s.post_sha == post) {
@@ -863,7 +881,7 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
                 .transpose()?;
             write_checked(&path, current.as_deref(), original.as_deref(), rel)?;
             put_record(&dir, t.file, &path, None)?;
-            return Ok(vec![format!("detached {id}: {rel}")]);
+            return done(format!("detached {id}: {rel}"));
         }
         let created = side.map(|s| s.created).unwrap_or_default();
         let (new, dropped) = edit_text(text, &owned, None, &created, rel)?;
@@ -873,7 +891,7 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
         let new = (!delete).then_some(new.as_bytes());
         write_checked(&path, current.as_deref(), new, rel)?;
         put_record(&dir, t.file, &path, None)?;
-        return Ok(vec![format!("detached {id}: {rel}")]);
+        return done(format!("detached {id}: {rel}"));
     }
 
     let provider = i
@@ -887,7 +905,13 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
         &i.home,
     );
     let support = matrix::lookup(i.adapter, version.as_deref(), "PreToolUse");
-    let block = on_failure_block(i.adapter, version.as_deref());
+    // An unreadable version must not drop a fail-closed flag that is already there.
+    let kept = i.adapter == Adapter::Claude
+        && version.is_none()
+        && owned
+            .iter()
+            .any(|o| doc["hooks"]["PreToolUse"][o.group]["hooks"][o.hook]["onFailure"] == "block");
+    let block = kept || on_failure_block(i.adapter, version.as_deref());
     let proven = matrix::live_pass(i.adapter, version.as_deref(), "PreToolUse");
     let command = command(bin, i.adapter, ctx);
     let want = group_value(i.adapter, &command, block);
@@ -900,6 +924,9 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
                 block,
                 proven,
             ))
+            .chain(kept.then(|| {
+                "Claude Code unknown: kept onFailure: block from the existing Hive entry".into()
+            }))
             .collect()
     };
     if let [only] = owned.as_slice()

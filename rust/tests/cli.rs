@@ -819,6 +819,67 @@ fn attach_version_output() {
     );
 }
 
+#[test]
+fn attach_keeps_on_failure_when_version_unreadable() {
+    let f = Fixture::new();
+    let good = fake_bin(&f, "good", "2.1.348 (Claude Code)");
+    let garbage = fake_bin(&f, "garbage", "nonsense");
+    let old = fake_bin(&f, "old", "2.1.289 (Claude Code)");
+    let file = || fs::read_to_string(target(&f, "claude")).expect("read");
+
+    ok(attach(&f, "attach", "claude", &good));
+    let out = ok(attach(&f, "attach", "claude", &garbage));
+    assert!(file().contains("onFailure"), "{}", file());
+    assert!(out.contains("kept onFailure: block"), "{out}");
+    assert!(!out.contains("fails open"), "{out}");
+
+    let out = ok(attach(&f, "attach", "claude", &old));
+    assert!(!file().contains("onFailure"), "{}", file());
+    assert!(!out.contains("kept onFailure"), "{out}");
+    // Nothing to keep once it is gone.
+    let out = ok(attach(&f, "attach", "claude", &garbage));
+    assert!(!file().contains("onFailure"), "{}", file());
+    assert!(!out.contains("kept onFailure"), "{out}");
+}
+
+#[test]
+fn detach_ignores_unscannable_codex_config() {
+    for case in ["dangling", "directory"] {
+        let f = Fixture::new();
+        let bin = fake_bin(&f, "provider", "codex-cli 0.178.0");
+        ok(attach(&f, "attach", "codex", &bin));
+        let config = f.app.join(".codex/config.toml");
+        match case {
+            "dangling" => std::os::unix::fs::symlink(f.app.join("gone"), &config).expect("symlink"),
+            _ => fs::create_dir(&config).expect("mkdir"),
+        }
+        let out = attach(&f, "attach", "codex", &bin);
+        assert!(!out.status.success(), "{case}: attach must refuse");
+
+        let out = ok(attach(&f, "detach", "codex", &bin));
+        assert!(out.contains("detached codex"), "{case}: {out}");
+        assert!(
+            out.contains("warning: .codex/config.toml") && out.contains("not scanned"),
+            "{case}: {out}"
+        );
+        assert!(!target(&f, "codex").exists(), "{case}");
+    }
+
+    let f = Fixture::new();
+    let bin = fake_bin(&f, "provider", "codex-cli 0.178.0");
+    ok(attach(&f, "attach", "codex", &bin));
+    put(
+        &f.app.join(".codex/config.toml"),
+        "command = \"hive hook dispatch --adapter codex\"\n",
+    );
+    let out = attach(&f, "detach", "codex", &bin);
+    assert!(
+        !out.status.success(),
+        "a readable Hive command still refuses"
+    );
+    assert!(target(&f, "codex").exists());
+}
+
 /// Every `*.orig` backup under `dir`.
 fn orig_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {

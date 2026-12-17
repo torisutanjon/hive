@@ -508,3 +508,32 @@ fn probe_ignores_relative_path_entries_and_bins() {
     let relative = Some(Path::new("./good"));
     assert_eq!(probe_version(relative, dir.path(), None, dir.path()), None);
 }
+
+#[test]
+fn concurrent_writers_keep_both_records() {
+    use std::os::unix::fs::PermissionsExt;
+    const ROUNDS: usize = 50;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path();
+    std::thread::scope(|s| {
+        for writer in ["a", "b"] {
+            s.spawn(move || {
+                for round in 0..ROUNDS {
+                    let target = PathBuf::from(format!("/{writer}/{round}"));
+                    let record = Sidecar {
+                        v: 1,
+                        command: writer.into(),
+                        post_sha: String::new(),
+                        original_sha: None,
+                        restorable: false,
+                        created: vec![],
+                    };
+                    put_record(state, "f", &target, Some(record)).expect("put");
+                }
+            });
+        }
+    });
+    assert_eq!(read_records(state, "f").expect("read").len(), 2 * ROUNDS);
+    let lock = fs::metadata(state.join("f.attached.lock")).expect("lock file");
+    assert_eq!(lock.permissions().mode() & 0o7777, 0o600);
+}
