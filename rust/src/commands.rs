@@ -266,6 +266,20 @@ fn signal_group(pid: u32, signal: rustix::process::Signal) {
     let _ = rustix::process::kill_process_group(pid, signal);
 }
 
+/// Non-reaping exit probe (`WNOWAIT`); a probe error counts as exited so the loop ends.
+#[cfg(unix)]
+fn leader_exited(pid: u32) -> bool {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return true;
+    };
+    let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    !matches!(waitid(WaitId::Pid(pid), opts), Ok(None))
+}
+
 #[cfg(unix)]
 pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
     use rustix::process::Signal;
@@ -301,12 +315,11 @@ pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
     .into_iter()
     .collect();
 
+    let pid = child.id();
     let deadline = Instant::now() + p.timeout;
-    let mut status = None;
     let mut forced = None;
-    while forced.is_none() && status.is_none() {
-        status = child.try_wait().ok().flatten();
-        if status.is_some() {
+    while forced.is_none() {
+        if leader_exited(pid) {
             break;
         }
         forced = match (cancel.load(Ordering::SeqCst), Instant::now() >= deadline) {
@@ -317,8 +330,8 @@ pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
         std::thread::sleep(POLL);
     }
 
-    // Group kill while the leader is still unreaped (a zombie keeps the pgid valid).
-    let pid = child.id();
+    // The leader is never reaped before this point: an exited-but-unreaped zombie keeps
+    // its pid (== pgid) from being recycled, so the group kill cannot hit a stranger.
     if forced.is_some() {
         signal_group(pid, Signal::TERM);
         std::thread::sleep(KILL_GRACE);
@@ -335,7 +348,7 @@ pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
         .unwrap_or_else(PoisonError::into_inner)
         .truncated;
 
-    let outcome = match (forced, status.or(waited)) {
+    let outcome = match (forced, waited) {
         (Some(o), _) => o,
         (None, Some(s)) => match s.code() {
             Some(0) => Outcome::Passed,

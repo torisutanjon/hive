@@ -339,3 +339,29 @@ fn no_grandchild_left() {
     }
     assert!(gone(), "grandchild survived");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_exit_with_leftover_grandchild_is_reaped() {
+    let started = Instant::now();
+    let (r, _, _d) = run_prepared(
+        "/bin/sh",
+        &["-c", "sleep 100 & echo $!"],
+        &[],
+        Duration::from_secs(10),
+        4096,
+        false,
+    );
+    assert_eq!(r.outcome, Outcome::Passed);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let pid: u32 = String::from_utf8(r.stdout).unwrap().trim().parse().unwrap();
+    let gone = || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(s) => s.contains(") Z"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !gone() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gone(), "grandchild survived");
+}
