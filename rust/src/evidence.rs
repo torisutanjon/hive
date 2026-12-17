@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::domain;
 use crate::storage::Git;
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Fingerprint {
     pub head: String,
     pub tree: String,

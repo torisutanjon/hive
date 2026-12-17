@@ -170,7 +170,7 @@ pub fn prepare(def: Def, stage: &str, app_root: &Path) -> Result<Prepared, Comma
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     Passed,
     Failed(i32),
