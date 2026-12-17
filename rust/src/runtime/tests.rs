@@ -1,0 +1,792 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::commands;
+use crate::context::tests::{copy_dir, manifest_dir};
+use crate::context::{bundle_digest, bundle_snapshot};
+use crate::evidence::fingerprint;
+use crate::machine::{Caller, RunError};
+use crate::security::TrustError;
+use crate::storage::tests::real_git;
+
+const TICKET: &str = "T-1";
+const PROJECT: &str = "proj";
+
+struct Fix {
+    _dirs: [TempDir; 3],
+    state_dir: PathBuf,
+    app_root: PathBuf,
+    ctx_root: PathBuf,
+    ctx: ContextRepo,
+    app: Git,
+    journal: Journal,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new(real_git())
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn fix() -> Fix {
+    let (ctx_dir, app_dir, state) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    );
+    let ctx_root = ctx_dir.path().to_path_buf();
+    let app_root = app_dir.path().to_path_buf();
+    copy_dir(
+        &manifest_dir().join("tests/fixtures/icm/runtime"),
+        &ctx_root,
+    );
+    git(&app_root, &["init", "-q"]);
+    std::fs::write(app_root.join("README.md"), "app\n").unwrap();
+    git(&app_root, &["add", "."]);
+    git(&app_root, &["commit", "-q", "-m", "init"]);
+    let ctx = ContextRepo::new(Git {
+        program: real_git().into_os_string(),
+        root: ctx_root.clone(),
+    })
+    .unwrap();
+    let app = Git {
+        program: real_git().into_os_string(),
+        root: app_root.clone(),
+    };
+    let state_dir = state.path().to_path_buf();
+    let journal = Journal::open(&state_dir, PROJECT, &[&ctx_root, &app_root]).unwrap();
+    Fix {
+        _dirs: [ctx_dir, app_dir, state],
+        state_dir,
+        app_root,
+        ctx_root,
+        ctx,
+        app,
+        journal,
+    }
+}
+
+fn digest(f: &Fix) -> String {
+    bundle_digest(&bundle_snapshot(&f.ctx).unwrap())
+}
+
+fn receipt_for(project: &str, bundle_hash: String) -> TrustReceipt {
+    TrustReceipt {
+        project_id: project.into(),
+        bundle_hash,
+    }
+}
+
+fn good_receipt(f: &Fix) -> TrustReceipt {
+    receipt_for(PROJECT, digest(f))
+}
+
+fn env<'a>(
+    f: &'a Fix,
+    workflow: &'a str,
+    receipt: Option<&'a TrustReceipt>,
+    now: &'a dyn Fn() -> u64,
+) -> Env<'a> {
+    Env {
+        ctx: &f.ctx,
+        app: &f.app,
+        project_id: PROJECT,
+        workflow,
+        journal: &f.journal,
+        receipt,
+        owner: "me".into(),
+        now,
+    }
+}
+
+fn now() -> u64 {
+    100
+}
+
+/// Ready ticket, started run at the workflow's first stage. Returns the run view.
+fn begin(f: &Fix, workflow: &str) -> RunView {
+    let (r, n) = (good_receipt(f), &now);
+    let e = env(f, workflow, Some(&r), n);
+    set_ticket_status(&e, TICKET, TicketStatus::Ready).unwrap();
+    start(&e, TICKET).unwrap()
+}
+
+/// Walks the `standard` run to 03-test (approving 02-plan on the way).
+fn to_gate(f: &Fix) -> RunView {
+    let v = begin(f, "standard");
+    let (r, n) = (good_receipt(f), &now);
+    let e = env(f, "standard", Some(&r), n);
+    let v = advance(&e, &v.run, 0, 1, Move::Advance("02-plan".into())).unwrap();
+    approve(&e, &v.run, v.revision).unwrap();
+    advance(&e, &v.run, v.revision, 1, Move::Advance("03-test".into())).unwrap()
+}
+
+fn verify_check(f: &Fix, run: &str) -> AttemptView {
+    let (r, n) = (good_receipt(f), &now);
+    let e = env(f, "standard", Some(&r), n);
+    verify(&e, run, 1, "check", &AtomicBool::new(false)).unwrap()
+}
+
+fn try_advance(f: &Fix, run: &str, rev: u64, to: &str) -> Result<RunView, DomainError> {
+    let (r, n) = (good_receipt(f), &now);
+    let e = env(f, "standard", Some(&r), n);
+    advance(&e, run, rev, 1, Move::Advance(to.into()))
+}
+
+fn is_run(r: &Result<RunView, DomainError>, want: RunError) -> bool {
+    matches!(r, Err(DomainError::Run(e)) if *e == want)
+}
+
+#[test]
+fn no_receipt_refused_before_any_effect() {
+    let f = fix();
+    let v = begin(&f, "mutating");
+    let (r, n) = (good_receipt(&f), &now);
+    advance(
+        &env(&f, "mutating", Some(&r), n),
+        &v.run,
+        0,
+        1,
+        Move::Advance("02-gate".into()),
+    )
+    .unwrap();
+    let before = f.journal.read().unwrap();
+    let tree_before = std::fs::read_dir(&f.app_root).unwrap().count();
+    let e = env(&f, "mutating", None, &now);
+    let cancel = AtomicBool::new(false);
+    let missing = |r: Result<(), DomainError>| {
+        matches!(
+            r,
+            Err(DomainError::Run(RunError::Trust(TrustError::Missing)))
+        )
+    };
+    assert!(missing(
+        set_ticket_status(&e, "T-2", TicketStatus::Ready).map(|_| ())
+    ));
+    assert!(missing(start(&e, "T-2").map(|_| ())));
+    assert!(missing(
+        advance(&e, &v.run, 1, 1, Move::Advance("03-end".into())).map(|_| ())
+    ));
+    assert!(missing(
+        verify(&e, &v.run, 1, "mutate", &cancel).map(|_| ())
+    ));
+    assert!(missing(approve(&e, &v.run, 1)));
+    assert!(missing(claim(&e, &v.run).map(|_| ())));
+    assert!(missing(status(&e, TICKET).map(|_| ())));
+    assert_eq!(f.journal.read().unwrap(), before);
+    // The mutating command never ran.
+    assert!(!f.app_root.join("mutated.txt").exists());
+    assert_eq!(std::fs::read_dir(&f.app_root).unwrap().count(), tree_before);
+}
+
+#[test]
+fn wrong_project_receipt_refused() {
+    let f = fix();
+    let r = receipt_for("other", digest(&f));
+    let e = env(&f, "standard", Some(&r), &now);
+    let got = set_ticket_status(&e, TICKET, TicketStatus::Ready);
+    assert!(matches!(
+        got,
+        Err(DomainError::Run(RunError::Trust(TrustError::WrongProject)))
+    ));
+    let r = receipt_for(PROJECT, "a".repeat(64));
+    let e = env(&f, "standard", Some(&r), &now);
+    assert!(matches!(
+        start(&e, TICKET),
+        Err(DomainError::Run(RunError::Trust(TrustError::Invalid)))
+    ));
+    assert_eq!(f.journal.read().unwrap(), crate::machine::State::default());
+}
+
+#[test]
+fn pass_binds_three_values_and_permits_advance() {
+    let f = fix();
+    let v = to_gate(&f);
+    assert_eq!(v.stage, "03-test");
+    let a = verify_check(&f, &v.run);
+    assert_eq!(a.outcome, Outcome::Passed);
+    let def = commands::load(&f.ctx, "check").unwrap();
+    assert_eq!(a.def_hash, commands::def_hash(&def));
+    let st = f.journal.read().unwrap();
+    let done = st.runs[&v.run].attempts[0].finished.clone().unwrap();
+    let want = fingerprint(&f.app, &f.app_root, &digest(&f)).unwrap();
+    assert_eq!(done.post, want);
+    assert_eq!(done.post.workflow, digest(&f));
+    assert_eq!(st.runs[&v.run].attempts[0].def_hash, a.def_hash);
+    let next = try_advance(&f, &v.run, v.revision, "04-done").unwrap();
+    assert_eq!(next.stage, "04-done");
+    assert_eq!(next.revision, v.revision + 1);
+}
+
+#[test]
+fn changed_head_alone_rejects_old_evidence() {
+    let f = fix();
+    let v = to_gate(&f);
+    verify_check(&f, &v.run);
+    git(
+        &f.app_root,
+        &["commit", "-q", "--allow-empty", "-m", "more"],
+    );
+    assert!(is_run(
+        &try_advance(&f, &v.run, v.revision, "04-done"),
+        RunError::StaleEvidence
+    ));
+}
+
+#[test]
+fn changed_tree_alone_rejects_old_evidence() {
+    let f = fix();
+    let v = to_gate(&f);
+    verify_check(&f, &v.run);
+    std::fs::write(f.app_root.join("README.md"), "edited\n").unwrap();
+    assert!(is_run(
+        &try_advance(&f, &v.run, v.revision, "04-done"),
+        RunError::StaleEvidence
+    ));
+}
+
+/// Editing a bundle file changes the pinned workflow digest; `decide` reports
+/// `WorkflowChanged` before it looks at evidence, so that is the observable error.
+#[test]
+fn changed_workflow_alone_rejects_old_evidence() {
+    let f = fix();
+    let v = to_gate(&f);
+    verify_check(&f, &v.run);
+    let contract = f.ctx_root.join("workflows/standard/04-done/STAGE.md");
+    std::fs::write(contract, "# Stage\n\nchanged\n").unwrap();
+    // The receipt is re-issued for the new bundle so only the pinned digest differs.
+    assert!(is_run(
+        &try_advance(&f, &v.run, v.revision, "04-done"),
+        RunError::WorkflowChanged
+    ));
+}
+
+#[test]
+fn tree_mutated_during_verify_gives_stale() {
+    let f = fix();
+    let v = begin(&f, "mutating");
+    let (r, n) = (good_receipt(&f), &now);
+    let e = env(&f, "mutating", Some(&r), n);
+    let v = advance(&e, &v.run, 0, 1, Move::Advance("02-gate".into())).unwrap();
+    let a = verify(&e, &v.run, 1, "mutate", &AtomicBool::new(false)).unwrap();
+    assert_eq!(a.outcome, Outcome::Stale);
+    assert!(f.app_root.join("mutated.txt").exists());
+    let got = advance(&e, &v.run, v.revision, 1, Move::Advance("03-end".into()));
+    assert!(is_run(&got, RunError::StaleEvidence));
+}
+
+#[test]
+fn interrupted_attempt_reads_interrupted_and_does_not_satisfy() {
+    let f = fix();
+    let v = to_gate(&f);
+    let who = Caller {
+        owner: "me".into(),
+        epoch: 1,
+    };
+    f.journal
+        .transact(|st| {
+            crate::machine::start_attempt(st, &v.run, &who, v.revision, "check", "h", 100)
+        })
+        .unwrap();
+    let (r, n) = (good_receipt(&f), &now);
+    let e = env(&f, "standard", Some(&r), n);
+    assert_eq!(status(&e, TICKET).unwrap().interrupted, ["check"]);
+    assert!(is_run(
+        &try_advance(&f, &v.run, v.revision, "04-done"),
+        RunError::StaleEvidence
+    ));
+}
+
+#[test]
+fn approval_required_stage_needs_approve() {
+    let f = fix();
+    let v = begin(&f, "standard");
+    let v = try_advance(&f, &v.run, 0, "02-plan").unwrap();
+    assert!(is_run(
+        &try_advance(&f, &v.run, v.revision, "03-test"),
+        RunError::MissingApproval
+    ));
+    let (r, n) = (good_receipt(&f), &now);
+    let e = env(&f, "standard", Some(&r), n);
+    approve(&e, &v.run, v.revision).unwrap();
+    assert_eq!(
+        try_advance(&f, &v.run, v.revision, "03-test")
+            .unwrap()
+            .stage,
+        "03-test"
+    );
+    // A stage that does not ask for approval cannot be approved.
+    let got = approve(&e, &v.run, v.revision + 1);
+    assert!(matches!(got, Err(DomainError::Run(RunError::IllegalMove))));
+}
+
+#[test]
+fn concurrent_advance_one_success() {
+    let f = fix();
+    let v = begin(&f, "standard");
+    let r = good_receipt(&f);
+    let barrier = Barrier::new(2);
+    let results: Vec<Result<RunView, DomainError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    let e = env(&f, "standard", Some(&r), &now);
+                    barrier.wait();
+                    advance(&e, &v.run, 0, 1, Move::Advance("02-plan".into()))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(results.iter().any(|r| matches!(
+        r,
+        Err(DomainError::Run(RunError::StaleRevision { current: 1 }))
+    )));
+}
+
+#[test]
+fn restart_restores_state() {
+    let f = fix();
+    let v = to_gate(&f);
+    verify_check(&f, &v.run);
+    let (r, n) = (good_receipt(&f), &now);
+    let before = status(&env(&f, "standard", Some(&r), n), TICKET).unwrap();
+    let reopened = Journal::open(&f.state_dir, PROJECT, &[&f.ctx_root, &f.app_root]).unwrap();
+    let e = Env {
+        journal: &reopened,
+        ..env(&f, "standard", Some(&r), n)
+    };
+    assert_eq!(status(&e, TICKET).unwrap(), before);
+    assert_eq!(before.stage, "03-test");
+    assert_eq!(f.journal.read().unwrap(), reopened.read().unwrap());
+}
+
+/// One tempdir holding the context copy, the app repo and the journal dir, so a second
+/// process can reopen the same three places from `base` alone.
+struct Rt {
+    _tmp: Option<TempDir>,
+    base: PathBuf,
+    app_root: PathBuf,
+    ctx_root: PathBuf,
+    ctx: ContextRepo,
+    app: Git,
+    journal: Journal,
+    workflow: &'static str,
+}
+
+impl Rt {
+    fn new(workflow: &'static str) -> Rt {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        for d in ["ctx", "app", "state"] {
+            std::fs::create_dir(base.join(d)).unwrap();
+        }
+        copy_dir(
+            &manifest_dir().join("tests/fixtures/icm/e2e"),
+            &base.join("ctx"),
+        );
+        git(&base.join("app"), &["init", "-q"]);
+        std::fs::write(base.join("app/README.md"), "app\n").unwrap();
+        git(&base.join("app"), &["add", "."]);
+        git(&base.join("app"), &["commit", "-q", "-m", "init"]);
+        Rt::at(base, Some(tmp), workflow)
+    }
+
+    fn at(base: PathBuf, tmp: Option<TempDir>, workflow: &'static str) -> Rt {
+        let (app_root, ctx_root) = (base.join("app"), base.join("ctx"));
+        let ctx = ContextRepo::new(Git {
+            program: real_git().into_os_string(),
+            root: ctx_root.clone(),
+        })
+        .unwrap();
+        let app = Git {
+            program: real_git().into_os_string(),
+            root: app_root.clone(),
+        };
+        let journal = Journal::open(&base.join("state"), PROJECT, &[&ctx_root, &app_root]).unwrap();
+        Rt {
+            _tmp: tmp,
+            base,
+            app_root,
+            ctx_root,
+            ctx,
+            app,
+            journal,
+            workflow,
+        }
+    }
+
+    /// A fresh handle on the same places, as a restarted process would have.
+    fn open(base: &Path, workflow: &'static str) -> Rt {
+        Rt::at(base.to_path_buf(), None, workflow)
+    }
+
+    /// Runs `f` with an env whose receipt matches the bundle as it is right now.
+    fn with<R>(&self, f: impl FnOnce(&Env) -> R) -> R {
+        let r = receipt_for(PROJECT, bundle_digest(&bundle_snapshot(&self.ctx).unwrap()));
+        f(&Env {
+            ctx: &self.ctx,
+            app: &self.app,
+            project_id: PROJECT,
+            workflow: self.workflow,
+            journal: &self.journal,
+            receipt: Some(&r),
+            owner: "me".into(),
+            now: &now,
+        })
+    }
+
+    fn start(&self) -> RunView {
+        self.with(|e| {
+            set_ticket_status(e, TICKET, TicketStatus::Ready).unwrap();
+            start(e, TICKET).unwrap()
+        })
+    }
+
+    fn advance(&self, run: &str, rev: u64, mv: Move) -> Result<RunView, DomainError> {
+        self.with(|e| advance(e, run, rev, 1, mv))
+    }
+
+    fn go(&self, v: &RunView, to: &str) -> RunView {
+        self.advance(&v.run, v.revision, Move::Advance(to.into()))
+            .unwrap()
+    }
+
+    fn approve(&self, v: &RunView) {
+        self.with(|e| approve(e, &v.run, v.revision)).unwrap();
+    }
+
+    fn verify(&self, run: &str, command: &str) -> AttemptView {
+        let cancel = AtomicBool::new(false);
+        self.with(|e| verify(e, run, 1, command, &cancel)).unwrap()
+    }
+
+    fn status(&self) -> RunView {
+        self.with(|e| status(e, TICKET)).unwrap()
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.app_root.join("marker.txt")
+    }
+}
+
+fn is_missing_or_stale(r: &Result<RunView, DomainError>) -> bool {
+    is_run(r, RunError::MissingEvidence) || is_run(r, RunError::StaleEvidence)
+}
+
+/// 01 -> 04: a failing probe blocks 03-test, then a created marker lets it pass.
+fn walk_to_04(rt: &Rt) -> RunView {
+    let v = rt.start();
+    let v = rt.go(&v, "02-plan");
+    rt.approve(&v);
+    let v = rt.go(&v, "03-test");
+    assert_eq!(rt.verify(&v.run, "probe").outcome, Outcome::Failed(1));
+    assert!(is_missing_or_stale(&rt.advance(
+        &v.run,
+        v.revision,
+        Move::Advance("04-implement".into())
+    )));
+    std::fs::write(rt.marker(), "x\n").unwrap();
+    assert_eq!(rt.verify(&v.run, "probe").outcome, Outcome::Passed);
+    rt.go(&v, "04-implement")
+}
+
+/// 04 -> 06 through the probe gate at 05-verify.
+fn walk_to_06(rt: &Rt, v: &RunView) -> RunView {
+    let v = rt.go(v, "05-verify");
+    assert_eq!(rt.verify(&v.run, "probe").outcome, Outcome::Passed);
+    rt.go(&v, "06-review")
+}
+
+/// 06 -> 07 and Complete.
+fn finish(rt: &Rt, v: &RunView) -> RunView {
+    rt.approve(v);
+    let v = rt.go(v, "07-handoff");
+    rt.advance(&v.run, v.revision, Move::Complete).unwrap()
+}
+
+#[test]
+fn e2e_intake_to_handoff_through_runtime_ops() {
+    let rt = Rt::new("standard");
+    let v = walk_to_04(&rt);
+    assert_eq!((v.stage.as_str(), v.revision), ("04-implement", 3));
+    // Out of order is refused and nothing moves.
+    let before = rt.journal.read().unwrap();
+    let got = rt.advance(&v.run, v.revision, Move::Advance("07-handoff".into()));
+    assert!(is_run(&got, RunError::IllegalMove));
+    assert_eq!(rt.journal.read().unwrap(), before);
+    assert_eq!(rt.status(), v);
+    let v = walk_to_06(&rt, &v);
+    let v = finish(&rt, &v);
+    assert_eq!(v.status, RunStatus::Complete);
+    assert_eq!(v.stage, "07-handoff");
+    assert_eq!(v.ticket_status, TicketStatus::InReview);
+    assert_eq!(rt.status(), v);
+}
+
+#[test]
+fn rework_edge_goes_back_ungated() {
+    let rt = Rt::new("standard");
+    let v = walk_to_04(&rt);
+    let v = walk_to_06(&rt, &v);
+    let back = rt
+        .advance(&v.run, v.revision, Move::Rework("04-implement".into()))
+        .unwrap();
+    assert_eq!(back.stage, "04-implement");
+    assert_eq!(back.revision, v.revision + 1);
+    assert_eq!(back.status, RunStatus::Active);
+    assert_eq!(back.ticket_status, TicketStatus::InProgress);
+}
+
+#[test]
+fn abandon_after_workflow_change() {
+    let rt = Rt::new("standard");
+    let v = rt.start();
+    let contract = rt.ctx_root.join("workflows/standard/04-implement/STAGE.md");
+    std::fs::write(contract, "# Stage\n\nchanged\n").unwrap();
+    let got = rt.advance(&v.run, v.revision, Move::Advance("02-plan".into()));
+    assert!(is_run(&got, RunError::WorkflowChanged));
+    let gone = rt.advance(&v.run, v.revision, Move::Abandon).unwrap();
+    assert_eq!(gone.status, RunStatus::Abandoned);
+    assert_eq!(gone.ticket_status, TicketStatus::Ready);
+}
+
+#[test]
+fn block_unblock_abandon_wrappers() {
+    let rt = Rt::new("standard");
+    let v = rt.start();
+    let b = rt.with(|e| block(e, &v.run, v.revision, 1)).unwrap();
+    assert_eq!(b.status, RunStatus::Blocked);
+    assert_eq!(b.ticket_status, TicketStatus::Blocked);
+    let u = rt.with(|e| unblock(e, &v.run, b.revision, 1)).unwrap();
+    assert_eq!(u.status, RunStatus::Active);
+    assert_eq!(u.ticket_status, TicketStatus::InProgress);
+    let a = rt.with(|e| abandon(e, &v.run, u.revision, 1)).unwrap();
+    assert_eq!(a.status, RunStatus::Abandoned);
+    assert_eq!(a.ticket_status, TicketStatus::Ready);
+}
+
+fn spawn_child(base: &Path, phase: &str) -> std::process::Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::tests::e2e_child_phase",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HIVE_E2E_DIR", base)
+        .env("HIVE_E2E_PHASE", phase)
+        .spawn()
+        .unwrap()
+}
+
+/// Waits for the child's `ready` file, then SIGKILLs it. Kills it too if it never shows.
+fn kill_when_ready(child: &mut std::process::Child, ready: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ready.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let seen = ready.exists();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(seen, "child never became ready");
+}
+
+fn dump(rt: &Rt, v: &RunView) -> String {
+    format!("{v:?}\n{:?}", rt.journal.read().unwrap().runs[&v.run])
+}
+
+/// Child half of the restart tests; a normal `cargo test` skips it (ignored, and a no-op
+/// without HIVE_E2E_DIR). Phases: a/b = commit then resume; c/d = die mid-gate, then inspect.
+#[test]
+#[ignore]
+fn e2e_child_phase() {
+    let (Ok(dir), Ok(phase)) = (
+        std::env::var("HIVE_E2E_DIR"),
+        std::env::var("HIVE_E2E_PHASE"),
+    ) else {
+        return;
+    };
+    let base = PathBuf::from(dir);
+    let expected = base.join("expected.txt");
+    match phase.as_str() {
+        "a" => {
+            let rt = Rt::open(&base, "standard");
+            let v = walk_to_04(&rt);
+            std::fs::write(&expected, dump(&rt, &v)).unwrap();
+            std::fs::write(base.join("ready"), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        "b" => {
+            let rt = Rt::open(&base, "standard");
+            let v = rt.status();
+            assert_eq!((v.stage.as_str(), v.revision), ("04-implement", 3));
+            assert_eq!(std::fs::read_to_string(&expected).unwrap(), dump(&rt, &v));
+            let v = finish(&rt, &walk_to_06(&rt, &v));
+            assert_eq!(v.status, RunStatus::Complete);
+            assert_eq!(v.ticket_status, TicketStatus::InReview);
+        }
+        "c" => {
+            let rt = Rt::open(&base, "slowgate");
+            let v = rt.start();
+            let v = rt.go(&v, "02-b");
+            let ready = base.join("ready");
+            std::thread::scope(|s| {
+                // Signals once the attempt intent is durable, while the gate command runs.
+                s.spawn(|| {
+                    while !rt.status().interrupted.contains(&"slow".to_string()) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    std::fs::write(&ready, "").unwrap();
+                });
+                rt.verify(&v.run, "slow");
+            });
+        }
+        "d" => {
+            let rt = Rt::open(&base, "slowgate");
+            let v = rt.status();
+            assert_eq!(v.stage, "02-b");
+            assert_eq!(v.interrupted, ["slow"]);
+            let got = rt.advance(&v.run, v.revision, Move::Complete);
+            assert!(is_missing_or_stale(&got), "{got:?}");
+        }
+        other => panic!("unknown phase {other}"),
+    }
+}
+
+#[test]
+fn e2e_restart_resumes_in_fresh_process() {
+    let rt = Rt::new("standard");
+    let mut a = spawn_child(&rt.base, "a");
+    kill_when_ready(&mut a, &rt.base.join("ready"));
+    let mut b = spawn_child(&rt.base, "b");
+    assert!(b.wait().unwrap().success(), "phase b failed");
+}
+
+#[test]
+fn e2e_command_killed_mid_gate_reads_interrupted_after_restart() {
+    let rt = Rt::new("slowgate");
+    let mut c = spawn_child(&rt.base, "c");
+    kill_when_ready(&mut c, &rt.base.join("ready"));
+    let mut d = spawn_child(&rt.base, "d");
+    assert!(d.wait().unwrap().success(), "phase d failed");
+}
+
+/// Ops must parse stages and commands from the snapshot `trust` hashed, never from a
+/// second read of the working tree. Source check: simple and deterministic.
+#[test]
+fn ops_never_reread_the_working_tree_for_stages_or_commands() {
+    let src = include_str!("../runtime.rs");
+    for banned in ["context::stages(", "commands::load("] {
+        assert!(!src.contains(banned), "runtime.rs calls {banned}");
+    }
+}
+
+fn expired() -> u64 {
+    100 + machine::LEASE_TTL + 1
+}
+
+fn as_owner<'a>(e: Env<'a>, owner: &str) -> Env<'a> {
+    Env {
+        owner: owner.into(),
+        ..e
+    }
+}
+
+fn run_err(r: Result<RunView, DomainError>) -> RunError {
+    match r {
+        Err(DomainError::Run(e)) => e,
+        other => panic!("expected a run error, got {other:?}"),
+    }
+}
+
+#[test]
+fn holder_renews_after_expiry_with_the_same_epoch() {
+    let f = fix();
+    let v = begin(&f, "standard");
+    let (r, late) = (good_receipt(&f), &expired);
+    let e = env(&f, "standard", Some(&r), late);
+    let to_plan = || advance(&e, &v.run, 0, 1, Move::Advance("02-plan".into()));
+    assert_eq!(run_err(to_plan()), RunError::LeaseExpired);
+    let c = claim(&e, &v.run).unwrap();
+    assert_eq!((c.epoch, c.revision), (1, 0));
+    assert_eq!(to_plan().unwrap().stage, "02-plan");
+}
+
+#[test]
+fn verify_needs_no_claim_while_the_lease_is_valid_and_fails_once_expired() {
+    let f = fix();
+    let v = to_gate(&f);
+    assert_eq!(verify_check(&f, &v.run).outcome, Outcome::Passed);
+    let r = good_receipt(&f);
+    let e = env(&f, "standard", Some(&r), &expired);
+    let got = verify(&e, &v.run, 1, "check", &AtomicBool::new(false));
+    assert!(matches!(got, Err(DomainError::Run(RunError::LeaseExpired))));
+    claim(&e, &v.run).unwrap();
+    verify(&e, &v.run, 1, "check", &AtomicBool::new(false)).unwrap();
+}
+
+#[test]
+fn another_owner_takes_over_only_after_expiry_and_fences_the_old_epoch() {
+    let f = fix();
+    let v = to_gate(&f);
+    let r = good_receipt(&f);
+    let early = as_owner(env(&f, "standard", Some(&r), &now), "other");
+    assert_eq!(run_err(claim(&early, &v.run)), RunError::NotOwner);
+    let late = as_owner(env(&f, "standard", Some(&r), &expired), "other");
+    let c = claim(&late, &v.run).unwrap();
+    assert_eq!(c.epoch, 2);
+    // The new holder with the old epoch is fenced, for advance and for verify.
+    let stale = advance(
+        &late,
+        &v.run,
+        v.revision,
+        1,
+        Move::Advance("04-done".into()),
+    );
+    assert_eq!(run_err(stale), RunError::Fenced);
+    let got = verify(&late, &v.run, 1, "check", &AtomicBool::new(false));
+    assert!(matches!(got, Err(DomainError::Run(RunError::Fenced))));
+    // The previous owner is no longer the holder at all.
+    let old = env(&f, "standard", Some(&r), &expired);
+    assert_eq!(
+        run_err(advance(
+            &old,
+            &v.run,
+            v.revision,
+            1,
+            Move::Advance("04-done".into())
+        )),
+        RunError::NotOwner
+    );
+}
+
+#[test]
+fn verify_refuses_a_changed_workflow_before_spawning() {
+    let f = fix();
+    let v = to_gate(&f);
+    let contract = f.ctx_root.join("workflows/standard/04-done/STAGE.md");
+    std::fs::write(contract, "# Stage\n\nchanged\n").unwrap();
+    // The receipt matches the edited bundle, so only the pinned digest differs.
+    let (r, n) = (good_receipt(&f), &now);
+    let e = env(&f, "standard", Some(&r), n);
+    let got = verify(&e, &v.run, 1, "check", &AtomicBool::new(false));
+    assert!(matches!(
+        got,
+        Err(DomainError::Run(RunError::WorkflowChanged))
+    ));
+    assert!(f.journal.read().unwrap().runs[&v.run].attempts.is_empty());
+}

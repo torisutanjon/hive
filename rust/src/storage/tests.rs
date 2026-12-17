@@ -1074,3 +1074,17 @@ fn push_that_cannot_spawn_keeps_the_commit() {
     assert_eq!(std::fs::read(s.local.join("notes/b.md")).unwrap(), b"new");
     assert_eq!(git(&s.origin, &["rev-parse", "main"]), origin);
 }
+
+#[test]
+fn output_bytes_returns_raw_stdout_and_errors_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    commit_file(dir.path(), "a\nb", "x", "one");
+    let g = Git {
+        program: real_git().into_os_string(),
+        root: dir.path().into(),
+    };
+    // -z keeps the newline in the name and NUL-terminates, which `output` would mangle.
+    assert_eq!(g.output_bytes(&["ls-files", "-z"]).unwrap(), b"a\nb\0");
+    assert!(g.output_bytes(&["rev-parse", "--verify", "nope"]).is_err());
+}

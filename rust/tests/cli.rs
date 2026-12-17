@@ -265,3 +265,66 @@ fn context_dir_must_be_a_git_directory() {
         assert_eq!(fails(run(command, "")), format!("{error}\n"));
     }
 }
+
+fn journal_files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|n| n == "journal.jsonl") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn run_status_without_receipt_prints_trust_error() {
+    let f = Fixture::new();
+    let state = f.tmp.path().join("state");
+    let mut command = f.command(&["run", "status", "T-1"]);
+    command.env("HIVE_STATE_DIR", &state);
+    let out = run(command, "");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).expect("utf8");
+    assert!(stderr.contains("trust receipt required"), "{stderr}");
+    assert!(journal_files(f.tmp.path()).is_empty());
+}
+
+#[test]
+fn run_claim_without_receipt_prints_trust_error() {
+    let f = Fixture::new();
+    let state = f.tmp.path().join("state");
+    let mut command = f.command(&["run", "claim", "T-1-r1"]);
+    command.env("HIVE_STATE_DIR", &state);
+    let out = run(command, "");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).expect("utf8");
+    assert!(stderr.contains("trust receipt required"), "{stderr}");
+    assert!(journal_files(f.tmp.path()).is_empty());
+}
+
+#[test]
+fn run_approve_refuses_without_tty() {
+    let f = Fixture::new();
+    // stdin is a pipe here; the run id typed into it must not be enough.
+    let stderr = fails(f.hive(&["run", "approve", "T-1-r1", "--rev", "1"], "T-1-r1\n"));
+    assert!(stderr.contains("interactive terminal"), "{stderr}");
+    assert!(!stderr.contains("trust receipt"), "{stderr}");
+    assert!(journal_files(f.tmp.path()).is_empty());
+}
+
+#[test]
+fn run_subcommands_are_hidden() {
+    let help = ok(Command::new(env!("CARGO_BIN_EXE_hive"))
+        .arg("--help")
+        .output()
+        .expect("run hive"));
+    assert!(!help.contains("run"), "{help}");
+}

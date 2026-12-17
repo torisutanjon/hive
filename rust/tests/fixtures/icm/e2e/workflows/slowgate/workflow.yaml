@@ -1,0 +1,7 @@
+id: slowgate
+title: Slow gate
+summary: Two stages; the second gates on a slow command.
+status: active
+stages:
+  - {id: 01-a, contract: workflows/slowgate/01-a/STAGE.md, next: [02-b]}
+  - {id: 02-b, contract: workflows/slowgate/02-b/STAGE.md, gates: [{command: slow, expect: pass}]}

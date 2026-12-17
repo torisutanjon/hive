@@ -108,7 +108,7 @@ fn resolve_for_write(root: &Path, rel: &Path) -> Result<(PathBuf, PathBuf), Stor
 }
 
 /// For reads: the target must exist. Returns its real path.
-fn resolve_safe(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
+pub(crate) fn resolve_safe(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
     let abs = lexical(root, rel)?;
     let real = abs.canonicalize().map_err(|e| match e.kind() {
         ErrorKind::NotFound => StorageError::NotFound,
@@ -147,6 +147,7 @@ impl Git {
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C");
         if std::env::var_os("GIT_SSH_COMMAND").is_none() {
@@ -160,6 +161,15 @@ impl Git {
 
     fn call(&self, args: &[&str]) -> Result<Output, StorageError> {
         self.run(&args.iter().map(OsStr::new).collect::<Vec<_>>())
+    }
+
+    /// Raw stdout; a non-zero exit is an error.
+    pub(crate) fn output_bytes(&self, args: &[&str]) -> Result<Vec<u8>, StorageError> {
+        let output = self.call(args)?;
+        if !output.status.success() {
+            return Err(StorageError::Git);
+        }
+        Ok(output.stdout)
     }
 
     /// Stdout without the trailing newline; a non-zero exit is an error.

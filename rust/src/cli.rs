@@ -1,15 +1,19 @@
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::domain::{
     self, Author, DeleteRequest, DomainError, Project, ReadRequest, WriteRequest, WriteResult,
 };
+use crate::journal::Journal;
+use crate::machine::{Move, TicketStatus};
+use crate::runtime::{self, Env, RunView};
+use crate::security::{TrustError, TrustReceipt};
 use crate::serve;
-use crate::storage::{ContextRepo, Git};
+use crate::storage::{self, ContextRepo, Git};
 
 #[derive(Parser)]
 #[command(name = "hive", version, about, disable_help_subcommand = true)]
@@ -43,6 +47,72 @@ enum Command {
     /// Serve the context repo over MCP
     #[command(hide = true)]
     Serve,
+    /// Durable workflow runs (refused until a trust receipt can be issued)
+    #[command(hide = true, subcommand)]
+    Run(RunCommand),
+}
+
+#[derive(Subcommand)]
+enum RunCommand {
+    Start {
+        ticket: String,
+    },
+    Status {
+        ticket: String,
+    },
+    Claim {
+        run: String,
+    },
+    #[command(group(ArgGroup::new("move").required(true).args(["to", "rework", "complete"])))]
+    Advance {
+        run: String,
+        #[arg(long)]
+        rev: u64,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        rework: Option<String>,
+        #[arg(long)]
+        complete: bool,
+    },
+    Verify {
+        run: String,
+        #[arg(long)]
+        epoch: u64,
+        command: String,
+    },
+    Approve {
+        run: String,
+        #[arg(long)]
+        rev: u64,
+    },
+    Block {
+        run: String,
+        #[arg(long)]
+        rev: u64,
+        #[arg(long)]
+        epoch: u64,
+    },
+    Unblock {
+        run: String,
+        #[arg(long)]
+        rev: u64,
+        #[arg(long)]
+        epoch: u64,
+    },
+    Abandon {
+        run: String,
+        #[arg(long)]
+        rev: u64,
+        #[arg(long)]
+        epoch: u64,
+    },
+    TicketStatus {
+        ticket: String,
+        status: String,
+    },
 }
 
 pub fn run() -> ExitCode {
@@ -51,6 +121,7 @@ pub fn run() -> ExitCode {
     };
     let result = match command {
         Command::Serve => return serve::run(),
+        Command::Run(command) => run_command(command),
         command => execute(command),
     };
     match result {
@@ -102,7 +173,7 @@ fn execute(command: Command) -> Result<(), String> {
             };
             report(domain::delete(&repo, &project, None, request).map_err(text)?)
         }
-        Command::Serve => return Ok(()), // `run` handles it
+        Command::Serve | Command::Run(_) => return Ok(()), // `run` handles them
     };
     let mut stdout = std::io::stdout();
     stdout
@@ -173,4 +244,147 @@ fn author() -> Result<Author, String> {
         name: app_git(&["config", "--get", "user.name"])?.unwrap_or_default(),
         email: app_git(&["config", "--get", "user.email"])?.unwrap_or_default(),
     })
+}
+
+/// `hive run ...`: composes `runtime::*` ops. There is no receipt loader, env var or flag
+/// (ADR 0008), so every op ends in the trust error until HIVE-030 issues receipts.
+fn run_command(command: RunCommand) -> Result<(), String> {
+    // The TTY check comes before anything else, and the refusal before the journal exists.
+    if let RunCommand::Approve { run, .. } = &command {
+        confirm_run_id(run)?;
+    }
+    let receipt: Option<TrustReceipt> = None;
+    let receipt = receipt
+        .as_ref()
+        .ok_or_else(|| text(TrustError::Missing.into()))?;
+    let ctx_root = context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))?;
+    let repo = ContextRepo::new(Git {
+        program: "git".into(),
+        root: ctx_root.clone(),
+    })
+    .map_err(|e| text(e.into()))?;
+    let app_root = storage::app_toplevel(Path::new("."))
+        .map_err(|e| text(e.into()))?
+        .ok_or("not inside a git repository")?;
+    let project = Project::locate(&app_root).map_err(text)?;
+    let project_id = domain::project_id(&project)
+        .map_err(text)?
+        .ok_or("run commands need a schema-2 project manifest")?;
+    let app = Git {
+        program: "git".into(),
+        root: app_root.clone(),
+    };
+    let journal = Journal::open(&state_dir()?, &project_id, &[&ctx_root, &app_root])
+        .map_err(|e| text(e.into()))?;
+    let author = author()?;
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    let env = Env {
+        ctx: &repo,
+        app: &app,
+        project_id: &project_id,
+        workflow: "standard",
+        journal: &journal,
+        receipt: Some(receipt),
+        owner: format!("{} <{}>", author.name, author.email),
+        now: &now,
+    };
+    let output = run_op(&env, command).map_err(text)?;
+    std::io::stdout()
+        .write_all(output.as_bytes())
+        .map_err(|_| "cannot write to stdout".into())
+}
+
+fn run_op(env: &Env, command: RunCommand) -> Result<String, DomainError> {
+    let view = match command {
+        RunCommand::Start { ticket } => runtime::start(env, &ticket)?,
+        RunCommand::Status { ticket } => runtime::status(env, &ticket)?,
+        RunCommand::Claim { run } => runtime::claim(env, &run)?,
+        RunCommand::Advance {
+            run,
+            rev,
+            epoch,
+            to,
+            rework,
+            complete,
+        } => {
+            let mv = match (to, rework, complete) {
+                (Some(stage), None, false) => Move::Advance(stage),
+                (None, Some(stage), false) => Move::Rework(stage),
+                (None, None, true) => Move::Complete,
+                _ => return Err(domain::context("choose one of --to, --rework, --complete")),
+            };
+            runtime::advance(env, &run, rev, epoch, mv)?
+        }
+        RunCommand::Verify {
+            run,
+            epoch,
+            command,
+        } => {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let attempt = runtime::verify(env, &run, epoch, &command, &cancel)?;
+            return Ok(format!(
+                "command: {}\noutcome: {:?}\n",
+                attempt.command, attempt.outcome
+            ));
+        }
+        RunCommand::Approve { run, rev } => {
+            runtime::approve(env, &run, rev)?;
+            return Ok("approved\n".into());
+        }
+        RunCommand::Block { run, rev, epoch } => runtime::block(env, &run, rev, epoch)?,
+        RunCommand::Unblock { run, rev, epoch } => runtime::unblock(env, &run, rev, epoch)?,
+        RunCommand::Abandon { run, rev, epoch } => runtime::abandon(env, &run, rev, epoch)?,
+        RunCommand::TicketStatus { ticket, status } => {
+            let to: TicketStatus = serde_json::from_value(serde_json::Value::String(status))
+                .map_err(|_| domain::context("unknown ticket status"))?;
+            let now = runtime::set_ticket_status(env, &ticket, to)?;
+            return Ok(format!("ticket_status: {now:?}\n"));
+        }
+    };
+    Ok(show(&view))
+}
+
+fn show(v: &RunView) -> String {
+    format!(
+        "run: {}\nticket: {}\nstage: {}\nstatus: {:?}\nrevision: {}\nepoch: {}\nticket_status: {:?}\ninterrupted: {}\n",
+        v.run,
+        v.ticket,
+        v.stage,
+        v.status,
+        v.revision,
+        v.epoch,
+        v.ticket_status,
+        v.interrupted.join(",")
+    )
+}
+
+/// Approval is a human act: a terminal on stdin, and the run id typed back.
+fn confirm_run_id(run: &str) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err("approve requires an interactive terminal".into());
+    }
+    eprint!("type the run id to approve: ");
+    let mut typed = String::new();
+    stdin
+        .read_line(&mut typed)
+        .map_err(|_| "cannot read stdin")?;
+    (typed.trim() == run)
+        .then_some(())
+        .ok_or_else(|| "run id does not match".into())
+}
+
+/// `HIVE_STATE_DIR`, else `$HOME/.hive/state`.
+fn state_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("HIVE_STATE_DIR").filter(|d| !d.is_empty()) {
+        return Ok(dir.into());
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".hive/state"))
+        .ok_or_else(|| "HIVE_STATE_DIR or HOME: required".into())
 }

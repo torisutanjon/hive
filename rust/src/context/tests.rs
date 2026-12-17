@@ -290,6 +290,88 @@ fn stages_standard_in_order() {
     }
 }
 
+fn stages_with(fixture_yaml: &str) -> Result<Vec<Stage>, DomainError> {
+    let (dir, repo) = bundle("seed");
+    std::fs::copy(
+        manifest_dir()
+            .join("tests/fixtures/icm/stages")
+            .join(fixture_yaml),
+        dir.path().join("workflows/standard/workflow.yaml"),
+    )
+    .unwrap();
+    stages(&repo, "standard")
+}
+
+#[test]
+fn stages_return_gates_rework_approval() {
+    let list = stages_with("full.yaml").unwrap();
+    assert_eq!(
+        list[0].gates,
+        [
+            Gate {
+                command: "lint".into(),
+                expect: crate::commands::Expect::Pass
+            },
+            Gate {
+                command: "flaky".into(),
+                expect: crate::commands::Expect::Fail
+            },
+        ]
+    );
+    assert!(list[0].approval);
+    assert!(list[1].rework == ["01-intake"] && list[1].gates.is_empty() && !list[1].approval);
+}
+
+#[test]
+fn unknown_next_target_errors() {
+    let err = stages_with("unknown-next.yaml").unwrap_err();
+    assert!(matches!(err, DomainError::Context(_)));
+    assert!(!err.to_string().contains("tmp"));
+}
+
+#[test]
+fn unknown_rework_target_errors() {
+    assert!(matches!(
+        stages_with("unknown-rework.yaml").unwrap_err(),
+        DomainError::Context(_)
+    ));
+}
+
+#[test]
+fn unknown_gate_expect_errors() {
+    assert!(matches!(
+        stages_with("unknown-expect.yaml").unwrap_err(),
+        DomainError::Context(_)
+    ));
+}
+
+fn seed_stages() -> Vec<Stage> {
+    let (_dir, repo) = bundle("seed");
+    stages(&repo, "standard").unwrap()
+}
+
+#[test]
+fn seed_rework_edges() {
+    let list = seed_stages();
+    let rework = |id: &str| list.iter().find(|s| s.id == id).unwrap().rework.clone();
+    assert_eq!(rework("05-verify"), ["04-implement"]);
+    assert_eq!(
+        rework("06-review"),
+        ["02-plan", "04-implement", "05-verify"]
+    );
+    assert!(rework("01-intake").is_empty());
+}
+
+#[test]
+fn seed_approval_on_02_and_06() {
+    let approved: Vec<String> = seed_stages()
+        .into_iter()
+        .filter(|s| s.approval)
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(approved, ["02-plan", "06-review"]);
+}
+
 #[test]
 fn stages_missing_contract_named() {
     let (dir, repo) = bundle("seed");
@@ -299,6 +381,18 @@ fn stages_missing_contract_named() {
         err.to_string()
             .contains("workflows/standard/03-test/STAGE.md")
     );
+}
+
+#[test]
+fn stages_in_reads_the_snapshot_not_the_disk() {
+    let (dir, repo) = bundle("seed");
+    let snapshot = bundle_snapshot(&repo).unwrap();
+    let before = stages(&repo, "standard").unwrap();
+    let wf = dir.path().join("workflows/standard/workflow.yaml");
+    let text = std::fs::read_to_string(&wf).unwrap();
+    std::fs::write(&wf, text.replace("approval: true", "approval: false")).unwrap();
+    assert_ne!(stages(&repo, "standard").unwrap(), before);
+    assert_eq!(stages_in(&snapshot, "standard").unwrap(), before);
 }
 
 #[test]
@@ -524,7 +618,7 @@ fn active_run_refuses() {
             WALK_ID,
             "WALK-055",
             "runs/run-0001/run.md",
-            "bundle_digest: 8",
+            "bundle_digest: 2",
             "bundle_digest: Z",
             "invalid bundle_digest",
         ),

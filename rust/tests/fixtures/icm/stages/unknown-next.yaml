@@ -1,0 +1,10 @@
+id: standard
+title: Stage fixture
+summary: Stage graph case.
+status: active
+stages:
+  - id: 01-intake
+    contract: workflows/standard/01-intake/STAGE.md
+    next: [99-nope]
+  - id: 02-plan
+    contract: workflows/standard/02-plan/STAGE.md

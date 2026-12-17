@@ -9,6 +9,7 @@ stages:
   - id: 02-plan
     contract: workflows/standard/02-plan/STAGE.md
     next: [03-test]
+    approval: true
   - id: 03-test
     contract: workflows/standard/03-test/STAGE.md
     next: [04-implement]
@@ -18,8 +19,11 @@ stages:
   - id: 05-verify
     contract: workflows/standard/05-verify/STAGE.md
     next: [06-review]
+    rework: [04-implement]
   - id: 06-review
     contract: workflows/standard/06-review/STAGE.md
     next: [07-handoff]
+    rework: [02-plan, 04-implement, 05-verify]
+    approval: true
   - id: 07-handoff
     contract: workflows/standard/07-handoff/STAGE.md

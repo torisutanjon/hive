@@ -44,7 +44,7 @@ Phased: (a) 2.0 reads and writes schema 1 behind the compatibility layer; (b) op
 ## Unresolved blockers
 
 - Exact schema 2 manifest fields (stage contracts, `ticket_key` location).
-- Whether SQLite is needed at all; if so, `bundled` versus system library. This decision lives here, in ADR 0004 (ADR 0002 only verifies the crate; risk R-10).
+- Closed: whether SQLite is needed at all; if so, `bundled` versus system library. Decided in [ADR 0008](0008-durable-workflow-runtime.md): the runtime uses a local append-only journal, not SQLite (ADR 0002 only verifies the crate; risk R-10).
 - Excluding v1 writers: either the manual stop-all-v1 runbook step, or a v1 change (schema-version check that refuses a newer schema, or a lock file), recorded as a fix-ledger candidate.
 - Multi-user migration coordination on a shared origin.
 - HIVE-035 for retiring the TypeScript code. (The 90-day support window in ADR 0007 is decided.)
