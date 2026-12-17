@@ -1,0 +1,357 @@
+//! Runtime ops: trust check, then journal, evidence and runner composed into run operations.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+
+use crate::commands::{self, CommandError, Outcome};
+use crate::context::{self, Stage, bundle_digest, bundle_snapshot};
+use crate::domain::DomainError;
+use crate::evidence::{self, EvidenceError, Fingerprint};
+use crate::journal::Journal;
+use crate::machine::RunStatus;
+use crate::machine::{
+    self, Approval, Caller, Event, Live, Move, RunError, RunState, State, TicketStatus,
+};
+use crate::security::{self, TrustContext, TrustReceipt};
+use crate::storage::{ContextRepo, Git};
+
+pub struct Env<'a> {
+    pub ctx: &'a ContextRepo,
+    /// Rooted at the app repo; the app root is `app.root`.
+    pub app: &'a Git,
+    pub project_id: &'a str,
+    pub workflow: &'a str,
+    pub journal: &'a Journal,
+    pub receipt: Option<&'a TrustReceipt>,
+    pub owner: String,
+    pub now: &'a dyn Fn() -> u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunView {
+    pub run: String,
+    pub ticket: String,
+    pub stage: String,
+    pub status: RunStatus,
+    pub revision: u64,
+    pub epoch: u64,
+    pub ticket_status: TicketStatus,
+    /// Gate commands whose latest attempt is unfinished.
+    pub interrupted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttemptView {
+    pub command: String,
+    pub outcome: Outcome,
+    pub def_hash: String,
+    pub truncated: bool,
+}
+
+fn cmd_err(e: CommandError) -> DomainError {
+    DomainError::Context(e.to_string())
+}
+
+fn evidence_err(e: EvidenceError) -> DomainError {
+    DomainError::Context(e.to_string())
+}
+
+fn valid_ticket(ticket: &str) -> Result<(), DomainError> {
+    let ok = (1..=128).contains(&ticket.len())
+        && !ticket.starts_with('.')
+        && ticket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    ok.then_some(())
+        .ok_or_else(|| DomainError::Context("invalid ticket id".into()))
+}
+
+/// The bundle as `trust` hashed it. Stages and command definitions are parsed from these
+/// bytes, never from a second read of the working tree, so they match the digest.
+struct Bundle {
+    snapshot: Vec<(String, Vec<u8>)>,
+    digest: String,
+}
+
+impl Bundle {
+    fn stages(&self, env: &Env) -> Result<Vec<Stage>, DomainError> {
+        context::stages_in(&self.snapshot, env.workflow)
+    }
+
+    fn def(&self, command: &str) -> Result<commands::Def, DomainError> {
+        commands::load_in(&self.snapshot, command).map_err(cmd_err)
+    }
+}
+
+/// First step of every op: the receipt must match this project and the current bundle.
+fn trust(env: &Env) -> Result<Bundle, DomainError> {
+    let snapshot = bundle_snapshot(env.ctx)?;
+    let digest = bundle_digest(&snapshot);
+    let expected = TrustContext {
+        project_id: env.project_id.into(),
+        bundle_hash: digest.clone(),
+    };
+    security::check(env.receipt, &expected).map_err(RunError::Trust)?;
+    Ok(Bundle { snapshot, digest })
+}
+
+fn observe(env: &Env, digest: &str) -> Result<Fingerprint, DomainError> {
+    evidence::fingerprint(env.app, &env.app.root, digest).map_err(evidence_err)
+}
+
+fn latest_attempt_open(run: &RunState, command: &str) -> bool {
+    run.attempts
+        .iter()
+        .rev()
+        .find(|a| a.command == command)
+        .is_some_and(|a| a.finished.is_none())
+}
+
+fn view(state: &State, run: &RunState, stages: &[Stage]) -> RunView {
+    let interrupted = stages
+        .iter()
+        .find(|s| s.id == run.stage)
+        .map(|s| {
+            s.gates
+                .iter()
+                .filter(|g| latest_attempt_open(run, &g.command))
+                .map(|g| g.command.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    RunView {
+        run: run.id.clone(),
+        ticket: run.ticket.clone(),
+        stage: run.stage.clone(),
+        status: run.status,
+        revision: run.revision,
+        epoch: run.lease.epoch,
+        ticket_status: state.ticket_status(&run.ticket),
+        interrupted,
+    }
+}
+
+fn view_of(state: &State, run: &str, stages: &[Stage]) -> Result<RunView, DomainError> {
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    Ok(view(state, r, stages))
+}
+
+pub fn set_ticket_status(
+    env: &Env,
+    ticket: &str,
+    to: TicketStatus,
+) -> Result<TicketStatus, DomainError> {
+    trust(env)?;
+    valid_ticket(ticket)?;
+    let state = env
+        .journal
+        .transact(|st| machine::ticket_move(st, ticket, to))?;
+    Ok(state.ticket_status(ticket))
+}
+
+pub fn start(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
+    let bundle = trust(env)?;
+    valid_ticket(ticket)?;
+    let stages = bundle.stages(env)?;
+    let first = stages.first().ok_or(DomainError::Internal)?.id.clone();
+    let expires = (env.now)() + machine::LEASE_TTL;
+    let mut started = String::new();
+    let state = env.journal.transact(|st| {
+        if st.ticket_status(ticket) != TicketStatus::Ready {
+            return Err(RunError::IllegalStatus);
+        }
+        if st.active_run_of(ticket).is_some() {
+            return Err(RunError::ActiveRunExists);
+        }
+        let n = st.runs.values().filter(|r| r.ticket == ticket).count() + 1;
+        started = format!("{ticket}-r{n}");
+        Ok(vec![Event::RunStarted {
+            run: started.clone(),
+            ticket: ticket.into(),
+            stage: first.clone(),
+            workflow: bundle.digest.clone(),
+            owner: env.owner.clone(),
+            expires,
+        }])
+    })?;
+    view_of(&state, &started, &stages)
+}
+
+pub fn advance(
+    env: &Env,
+    run: &str,
+    rev: u64,
+    epoch: u64,
+    mv: Move,
+) -> Result<RunView, DomainError> {
+    let bundle = trust(env)?;
+    let stages = bundle.stages(env)?;
+    let current = env.journal.read()?;
+    let mut def_hashes = BTreeMap::new();
+    let gates = current
+        .runs
+        .get(run)
+        .and_then(|r| stages.iter().find(|s| s.id == r.stage))
+        .map(|s| s.gates.as_slice())
+        .unwrap_or_default();
+    for g in gates {
+        let def = bundle.def(&g.command)?;
+        def_hashes.insert(g.command.clone(), commands::def_hash(&def));
+    }
+    let live = Live {
+        fingerprint: observe(env, &bundle.digest)?,
+        def_hashes,
+        subjects: BTreeMap::new(),
+        now: (env.now)(),
+    };
+    let caller = Caller {
+        owner: env.owner.clone(),
+        epoch,
+    };
+    let state = env
+        .journal
+        .transact(|st| machine::decide(st, &stages, run, rev, &caller, &mv, &live))?;
+    view_of(&state, run, &stages)
+}
+
+/// Renews the caller's own lease, or takes an expired one over with a bumped epoch.
+pub fn claim(env: &Env, run: &str) -> Result<RunView, DomainError> {
+    let bundle = trust(env)?;
+    let stages = bundle.stages(env)?;
+    let now = (env.now)();
+    let state = env
+        .journal
+        .transact(|st| machine::take_lease(st, run, &env.owner, now))?;
+    view_of(&state, run, &stages)
+}
+
+pub fn block(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
+    advance(env, run, rev, epoch, Move::Block)
+}
+
+pub fn unblock(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
+    advance(env, run, rev, epoch, Move::Unblock)
+}
+
+pub fn abandon(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
+    advance(env, run, rev, epoch, Move::Abandon)
+}
+
+pub fn verify(
+    env: &Env,
+    run: &str,
+    epoch: u64,
+    command: &str,
+    cancel: &AtomicBool,
+) -> Result<AttemptView, DomainError> {
+    let bundle = trust(env)?;
+    let stages = bundle.stages(env)?;
+    let current = env.journal.read()?;
+    let r = current.runs.get(run).ok_or(RunError::UnknownRun)?;
+    if bundle.digest != r.workflow {
+        return Err(RunError::WorkflowChanged.into());
+    }
+    let rev = r.revision;
+    let stage = stages
+        .iter()
+        .find(|s| s.id == r.stage)
+        .ok_or(RunError::Corrupt)?;
+    if !stage.gates.iter().any(|g| g.command == command) {
+        return Err(RunError::IllegalMove.into());
+    }
+    let def = bundle.def(command)?;
+    let prepared = commands::prepare(def, &stage.id, &env.app.root).map_err(cmd_err)?;
+    let pre = observe(env, &bundle.digest)?;
+    let caller = Caller {
+        owner: env.owner.clone(),
+        epoch,
+    };
+    let now = (env.now)();
+    // The intent is durable before anything is spawned.
+    let started = env.journal.transact(|st| {
+        machine::start_attempt(st, run, &caller, rev, command, &prepared.def_hash, now)
+    })?;
+    // The transaction applied our event last, so the newest attempt is ours.
+    let attempt = started
+        .runs
+        .get(run)
+        .and_then(|r| r.attempts.len().checked_sub(1))
+        .ok_or(RunError::Corrupt)? as u64;
+    let result = commands::execute(&prepared, cancel);
+    let post = observe(env, &bundle_digest(&bundle_snapshot(env.ctx)?))?;
+    let outcome = if post == pre {
+        result.outcome
+    } else {
+        Outcome::Stale
+    };
+    let state = env.journal.transact(|_| {
+        Ok(vec![Event::AttemptFinished {
+            run: run.into(),
+            attempt,
+            command: command.into(),
+            epoch,
+            outcome: outcome.clone(),
+            post: post.clone(),
+        }])
+    })?;
+    // A holder fenced out meanwhile has its result dropped by the journal.
+    let fenced = state.runs.get(run).is_none_or(|r| r.lease.epoch != epoch);
+    Ok(AttemptView {
+        command: command.into(),
+        outcome: if fenced { Outcome::Stale } else { outcome },
+        def_hash: prepared.def_hash,
+        truncated: result.truncated,
+    })
+}
+
+pub fn approve(env: &Env, run: &str, rev: u64) -> Result<(), DomainError> {
+    let bundle = trust(env)?;
+    let stages = bundle.stages(env)?;
+    env.journal.transact(|st| {
+        let r = st.runs.get(run).ok_or(RunError::UnknownRun)?;
+        if r.status != RunStatus::Active {
+            return Err(RunError::NotActive);
+        }
+        if rev != r.revision {
+            return Err(RunError::StaleRevision {
+                current: r.revision,
+            });
+        }
+        if bundle.digest != r.workflow {
+            return Err(RunError::WorkflowChanged);
+        }
+        let stage = stages
+            .iter()
+            .find(|s| s.id == r.stage)
+            .ok_or(RunError::Corrupt)?;
+        if !stage.approval {
+            return Err(RunError::IllegalMove);
+        }
+        Ok(vec![Event::Approved {
+            run: run.into(),
+            approval: Approval {
+                stage: stage.id.clone(),
+                revision: r.revision,
+                workflow: r.workflow.clone(),
+                subject: None,
+            },
+        }])
+    })?;
+    Ok(())
+}
+
+/// The ticket's live run, else its most recent one.
+pub fn status(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
+    let bundle = trust(env)?;
+    valid_ticket(ticket)?;
+    let stages = bundle.stages(env)?;
+    let state = env.journal.read()?;
+    let run = state
+        .active_run_of(ticket)
+        .or_else(|| state.latest_run_of(ticket));
+    let run = run.ok_or(RunError::UnknownRun)?;
+    Ok(view(&state, run, &stages))
+}
+
+#[cfg(test)]
+mod tests;

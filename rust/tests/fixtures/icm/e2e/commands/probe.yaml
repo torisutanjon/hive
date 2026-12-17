@@ -1,0 +1,9 @@
+schema_version: 1
+id: probe
+executable: /usr/bin/test
+argv: ["-e", "marker.txt"]
+cwd: "."
+env: []
+timeout_seconds: 5
+max_output_bytes: 1024
+allowed_stages: [03-test, 05-verify]

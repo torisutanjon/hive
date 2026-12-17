@@ -1,8 +1,13 @@
 mod cli;
+mod commands;
 mod config;
 mod context;
 mod domain;
+mod evidence;
+mod journal;
+mod machine;
 mod mcp;
+mod runtime;
 mod security;
 mod serve;
 mod storage;

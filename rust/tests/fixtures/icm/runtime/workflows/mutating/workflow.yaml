@@ -1,0 +1,8 @@
+id: mutating
+title: Mutating
+summary: Runtime fixture whose gate command changes the app tree while it runs.
+status: active
+stages:
+  - {id: 01-start, contract: workflows/mutating/01-start/STAGE.md, next: [02-gate]}
+  - {id: 02-gate, contract: workflows/mutating/02-gate/STAGE.md, next: [03-end], gates: [{command: mutate, expect: pass}]}
+  - {id: 03-end, contract: workflows/mutating/03-end/STAGE.md}

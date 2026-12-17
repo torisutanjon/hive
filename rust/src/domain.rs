@@ -83,6 +83,8 @@ pub enum DomainError {
     Context(String),
     #[error(transparent)]
     Trust(#[from] TrustError),
+    #[error(transparent)]
+    Run(#[from] crate::machine::RunError),
     #[error("internal error")]
     Internal,
 }
