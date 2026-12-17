@@ -221,3 +221,33 @@ fn mode_change_changes_tree() {
     assert_ne!(before.tree, after.tree);
     assert_eq!(before.head, after.head);
 }
+
+#[test]
+fn moved_submodule_commit_errors() {
+    let dir = repo();
+    let sub = tempfile::tempdir().unwrap();
+    git(sub.path(), &["init", "-q"]);
+    commit_file(sub.path(), "s.txt", "s\n", "sub");
+    let url = sub.path().to_str().unwrap();
+    git(
+        dir.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            url,
+            "sub",
+        ],
+    );
+    git(dir.path(), &["commit", "-qm", "add sub"]);
+    fp(dir.path());
+    git(
+        &dir.path().join("sub"),
+        &["commit", "-q", "--allow-empty", "-m", "x"],
+    );
+    assert!(matches!(
+        fp_with(dir.path(), "w"),
+        Err(EvidenceError::DirtySubmodule)
+    ));
+}

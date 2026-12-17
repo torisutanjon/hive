@@ -82,7 +82,7 @@ pub fn fingerprint(
     })
 }
 
-/// A porcelain v2 entry whose submodule field is `S<c><m><u>` with `m` or `u` set.
+/// A porcelain v2 entry whose submodule field is `S<c><m><u>` with `c`, `m` or `u` set.
 fn dirty_submodule(entry: &[u8]) -> bool {
     let mut fields = entry.splitn(4, |b| *b == b' ');
     let (Some(kind), Some(_xy), Some(sub)) = (fields.next(), fields.next(), fields.next()) else {
@@ -91,7 +91,7 @@ fn dirty_submodule(entry: &[u8]) -> bool {
     matches!(kind, b"1" | b"u")
         && sub.len() == 4
         && sub[0] == b'S'
-        && (sub[2] == b'M' || sub[3] == b'U')
+        && (sub[1] == b'C' || sub[2] == b'M' || sub[3] == b'U')
 }
 
 /// lstat-based: file bytes, symlink target text (never followed), "missing" when gone.
