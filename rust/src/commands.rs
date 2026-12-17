@@ -67,7 +67,7 @@ const MAX_TIMEOUT_SECONDS: u64 = 3600;
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const DENIED_ENV_PREFIXES: [&str; 3] = ["HIVE_", "LD_", "DYLD_"];
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id

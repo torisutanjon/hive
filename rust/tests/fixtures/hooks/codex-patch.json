@@ -1,0 +1,1 @@
+{"session_id":"s2","turn_id":"u1","transcript_path":null,"cwd":"/p","hook_event_name":"PreToolUse","model":"gpt-6.1-terra","permission_mode":"default","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** End Patch\n"},"tool_use_id":"call_02"}

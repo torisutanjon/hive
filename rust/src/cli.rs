@@ -8,6 +8,7 @@ use clap::{ArgGroup, Parser, Subcommand};
 use crate::domain::{
     self, Author, DeleteRequest, DomainError, Project, ReadRequest, WriteRequest, WriteResult,
 };
+use crate::hooks::{self, Reply};
 use crate::journal::Journal;
 use crate::machine::{Move, TicketStatus};
 use crate::runtime::{self, Env, RunView};
@@ -50,6 +51,17 @@ enum Command {
     /// Durable workflow runs (refused until a trust receipt can be issued)
     #[command(hide = true, subcommand)]
     Run(RunCommand),
+    /// Provider hook entry point; attach (HIVE-044) wires providers to it
+    #[command(hide = true, subcommand)]
+    Hook(HookCommand),
+}
+
+#[derive(Subcommand)]
+enum HookCommand {
+    Dispatch {
+        #[arg(long)]
+        adapter: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -122,6 +134,7 @@ pub fn run() -> ExitCode {
     let result = match command {
         Command::Serve => return serve::run(),
         Command::Run(command) => run_command(command),
+        Command::Hook(HookCommand::Dispatch { adapter }) => return hook_dispatch(&adapter),
         command => execute(command),
     };
     match result {
@@ -173,7 +186,7 @@ fn execute(command: Command) -> Result<(), String> {
             };
             report(domain::delete(&repo, &project, None, request).map_err(text)?)
         }
-        Command::Serve | Command::Run(_) => return Ok(()), // `run` handles them
+        Command::Serve | Command::Run(_) | Command::Hook(_) => return Ok(()), // `run` handles them
     };
     let mut stdout = std::io::stdout();
     stdout
@@ -243,6 +256,62 @@ fn author() -> Result<Author, String> {
     Ok(Author {
         name: app_git(&["config", "--get", "user.name"])?.unwrap_or_default(),
         email: app_git(&["config", "--get", "user.email"])?.unwrap_or_default(),
+    })
+}
+
+/// `hive hook dispatch`: payload on stdin, reply on stdout and stderr, exit code from the decision.
+fn hook_dispatch(adapter: &str) -> ExitCode {
+    let reply = hook_reply(adapter);
+    let _ = std::io::stdout().write_all(reply.stdout.as_bytes());
+    let _ = std::io::stderr().write_all(reply.stderr.as_bytes());
+    ExitCode::from(reply.exit)
+}
+
+fn hook_reply(adapter: &str) -> Reply {
+    let failed = |stderr: String| Reply {
+        exit: 2,
+        stdout: String::new(),
+        stderr,
+    };
+    let adapter = match hooks::Adapter::parse(adapter) {
+        Ok(adapter) => adapter,
+        Err(e) => return failed(format!("{e}\n")),
+    };
+    let mut payload = Vec::new();
+    let read = std::io::stdin()
+        .take(hooks::MAX_PAYLOAD as u64 + 1)
+        .read_to_end(&mut payload);
+    if read.is_err() {
+        return failed("cannot read stdin\n".into());
+    }
+    // ADR 0008: no receipt loader until HIVE-030
+    let inputs = hooks::Inputs {
+        adapter,
+        payload: &payload,
+        site: hook_site(),
+        receipt: None,
+    };
+    match hooks::dispatch(inputs) {
+        Ok(eval) => hooks::reply(&eval.decision),
+        Err(e) => failed(format!("{e}\n")),
+    }
+}
+
+fn hook_site() -> Result<hooks::Site, DomainError> {
+    let ctx_root = context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))
+        .map_err(|e| DomainError::Context(e.into()))?;
+    let ctx = ContextRepo::new(Git {
+        program: "git".into(),
+        root: ctx_root.clone(),
+    })?;
+    let app_root = storage::app_toplevel(Path::new("."))?
+        .ok_or_else(|| domain::context("not inside a git repository"))?;
+    let project_id = domain::project_id(&Project::locate(&app_root)?)?;
+    Ok(hooks::Site {
+        ctx,
+        ctx_root,
+        app_root,
+        project_id,
     })
 }
 

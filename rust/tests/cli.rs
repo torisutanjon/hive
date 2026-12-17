@@ -328,3 +328,96 @@ fn run_subcommands_are_hidden() {
         .expect("run hive"));
     assert!(!help.contains("run"), "{help}");
 }
+
+const GUARD_POLICY: &str = "version: 1\nmode: strict\nhands: [\"hands-careful\", \"hands-mechanical\"]\nhandlers:\n  - id: \"guard\"\n    builtin: \"guard_tool\"\n    blocking: true\n";
+const ADVISORY_POLICY: &str = "version: 1\nmode: advisory\nhands: []\nhandlers:\n  - id: \"lint\"\n    command: \"lint\"\n    blocking: true\n";
+
+fn hook_policy(f: &Fixture, text: &str) {
+    fs::create_dir_all(f.context.join("hooks")).expect("mkdir hooks");
+    fs::write(f.context.join("hooks/policy.yaml"), text).expect("policy");
+}
+
+fn hook_fixture(name: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks");
+    fs::read_to_string(dir.join(name)).expect("hook fixture")
+}
+
+fn dispatch(f: &Fixture, adapter: &str, stdin: &str) -> (Option<i32>, String, String) {
+    let out = f.hive(&["hook", "dispatch", "--adapter", adapter], stdin);
+    let text = |b: Vec<u8>| String::from_utf8(b).expect("utf8");
+    (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn hook_dispatch_replies_match_goldens_per_adapter() {
+    let golden: serde_json::Value =
+        serde_json::from_str(&hook_fixture("replies.json")).expect("golden");
+    for adapter in ["claude", "codex"] {
+        for decision in ["allow", "deny", "observe"] {
+            let want = &golden[adapter][decision];
+            let f = Fixture::new();
+            let policy = match want["policy"].as_str() {
+                Some("advisory") => ADVISORY_POLICY,
+                _ => GUARD_POLICY,
+            };
+            hook_policy(&f, policy);
+            let payload = hook_fixture(want["payload"].as_str().expect("payload"));
+            let (code, stdout, stderr) = dispatch(&f, adapter, &payload);
+            let at = format!("{adapter} {decision}");
+            assert_eq!(code.map(i64::from), want["exit"].as_i64(), "{at}: {stderr}");
+            assert_eq!(stdout, want["stdout"].as_str().expect("stdout"), "{at}");
+            assert_eq!(stderr, want["stderr"].as_str().expect("stderr"), "{at}");
+        }
+    }
+}
+
+#[test]
+fn hook_dispatch_unknown_adapter_is_an_explicit_error() {
+    let f = Fixture::new();
+    let (code, stdout, stderr) = dispatch(&f, "gemini", &hook_fixture("claude-read.json"));
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(2), "", "unknown hook adapter\n")
+    );
+}
+
+#[test]
+fn hook_dispatch_keeps_v1_guard_exit_codes() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../migration/fixtures/hook");
+    let f = Fixture::new();
+    hook_policy(&f, GUARD_POLICY);
+    for entry in fs::read_dir(&dir).expect("hook fixtures") {
+        let text = fs::read_to_string(entry.expect("entry").path()).expect("read");
+        let case: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let step = &case["steps"][0];
+        assert_eq!(
+            step["argv"][3], "hands-careful,hands-mechanical",
+            "{}",
+            case["id"]
+        );
+        let adapter = step["argv"][2].as_str().expect("adapter");
+        let (code, _, stderr) = dispatch(&f, adapter, step["stdin"].as_str().expect("stdin"));
+        assert_eq!(
+            code.map(i64::from),
+            case["expect"]["exit"].as_i64(),
+            "{}: {stderr}",
+            case["id"]
+        );
+    }
+}
+
+#[test]
+fn hook_dispatch_fails_closed_on_bad_policy_or_payload() {
+    let f = Fixture::new();
+    hook_policy(&f, "version: 1\nmode: strict\nhandlers: []\nextra: 1\n");
+    let (code, stdout, stderr) = dispatch(&f, "claude", &hook_fixture("claude-read.json"));
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    assert!(stderr.contains("hooks/policy.yaml"), "{stderr}");
+    hook_policy(&f, GUARD_POLICY);
+    let big = format!(
+        "{{\"tool_name\":\"Read\",\"pad\":\"{}\"}}",
+        "x".repeat(1 << 20)
+    );
+    assert_eq!(dispatch(&f, "claude", &big).0, Some(2));
+    assert_eq!(dispatch(&f, "claude", "null").0, Some(2));
+}
