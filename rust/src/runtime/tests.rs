@@ -773,3 +773,20 @@ fn another_owner_takes_over_only_after_expiry_and_fences_the_old_epoch() {
         RunError::NotOwner
     );
 }
+
+#[test]
+fn verify_refuses_a_changed_workflow_before_spawning() {
+    let f = fix();
+    let v = to_gate(&f);
+    let contract = f.ctx_root.join("workflows/standard/04-done/STAGE.md");
+    std::fs::write(contract, "# Stage\n\nchanged\n").unwrap();
+    // The receipt matches the edited bundle, so only the pinned digest differs.
+    let (r, n) = (good_receipt(&f), &now);
+    let e = env(&f, "standard", Some(&r), n);
+    let got = verify(&e, &v.run, 1, "check", &AtomicBool::new(false));
+    assert!(matches!(
+        got,
+        Err(DomainError::Run(RunError::WorkflowChanged))
+    ));
+    assert!(f.journal.read().unwrap().runs[&v.run].attempts.is_empty());
+}

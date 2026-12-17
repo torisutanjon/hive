@@ -248,6 +248,9 @@ pub fn verify(
     let stages = bundle.stages(env)?;
     let current = env.journal.read()?;
     let r = current.runs.get(run).ok_or(RunError::UnknownRun)?;
+    if bundle.digest != r.workflow {
+        return Err(RunError::WorkflowChanged.into());
+    }
     let rev = r.revision;
     let stage = stages
         .iter()
