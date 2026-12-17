@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use super::*;
-use crate::storage::tests::{INSIDE_GIT, OUTSIDE, git, real_git};
+pub(crate) use crate::storage::tests::git;
+use crate::storage::tests::{INSIDE_GIT, OUTSIDE, real_git};
 use crate::storage::{ContextRepo, Git};
 use sha2::{Digest, Sha256};
 
@@ -13,12 +14,12 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn manifest_dir() -> &'static Path {
+pub(crate) fn manifest_dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
 /// Recursive copy, files and dirs only.
-fn copy_dir(from: &Path, to: &Path) {
+pub(crate) fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -456,4 +457,144 @@ fn digest_known_answer() {
     buf.extend_from_slice(sha(b"x").as_bytes());
     buf.push(b'\n');
     assert_eq!(bundle_digest(&[("a".into(), b"x".to_vec())]), sha(&buf));
+}
+
+const WALK_ID: &str = "8caa9d62-963a-4d9b-8f13-16b7f10c7b80";
+
+/// seed + walk overlay, committed, opened as a ContextRepo.
+pub(crate) fn walk_bundle() -> (tempfile::TempDir, ContextRepo) {
+    let (dir, repo) = bundle("seed");
+    copy_dir(&manifest_dir().join("tests/fixtures/icm/walk"), dir.path());
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "walk"]);
+    (dir, repo)
+}
+
+#[test] // AC3
+fn active_run_reads_fixture() {
+    let (dir, repo) = walk_bundle();
+    let head = git(dir.path(), &["rev-parse", "HEAD"]);
+    let on_disk = std::fs::read_to_string(dir.path().join("runs/run-0001/run.md")).unwrap();
+    let digest = on_disk
+        .lines()
+        .find_map(|l| l.strip_prefix("bundle_digest: "))
+        .unwrap();
+    let run = active_run(&repo, WALK_ID, "WALK-055").unwrap();
+    assert_eq!(run.id, "run-0001");
+    assert_eq!(run.ticket, "WALK-055");
+    assert_eq!(run.workflow, "standard");
+    assert_eq!(run.current_stage, "03-test");
+    assert_eq!(run.contract, "workflows/standard/03-test/STAGE.md");
+    assert_eq!(run.bundle_digest, digest);
+    assert_eq!(git(dir.path(), &["status", "--porcelain"]), "");
+    assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn active_run_refuses() {
+    let other = "00000000-0000-4000-8000-000000000000";
+    // (project, ticket, file to edit, from, to, expected message fragment)
+    let cases: [(&str, &str, &str, &str, &str, &str); 9] = [
+        (other, "WALK-055", "", "", "", "belongs to another project"),
+        (
+            WALK_ID,
+            "WALK-055",
+            "runs/run-0001/run.md",
+            "ticket: WALK-055",
+            "ticket: WALK-001",
+            "belongs to another ticket",
+        ),
+        (
+            WALK_ID,
+            "WALK-055",
+            "runs/run-0001/run.md",
+            "id: run-0001",
+            "id: run-0002",
+            "id does not match",
+        ),
+        (
+            WALK_ID,
+            "WALK-055",
+            "runs/run-0001/run.md",
+            "current_stage: 03-test",
+            "current_stage: 99-nope",
+            "unknown stage 99-nope",
+        ),
+        (
+            WALK_ID,
+            "WALK-055",
+            "runs/run-0001/run.md",
+            "bundle_digest: 0",
+            "bundle_digest: Z",
+            "invalid bundle_digest",
+        ),
+        (
+            WALK_ID,
+            "WALK-055",
+            "tickets/WALK-055.md",
+            "active_run: run-0001",
+            "active_run: run-0009",
+            "runs/run-0009/run.md: not found",
+        ),
+        (
+            WALK_ID,
+            "WALK-055",
+            "tickets/WALK-055.md",
+            "active_run: run-0001\n",
+            "",
+            "no active run",
+        ),
+        (
+            WALK_ID,
+            "WALK-055",
+            "tickets/WALK-055.md",
+            "active_run: run-0001",
+            "active_run: ../x",
+            "invalid active_run",
+        ),
+        (
+            WALK_ID,
+            "WALK-055",
+            "runs/run-0001/run.md",
+            "id: run-0001",
+            "id: [",
+            "run.md",
+        ),
+    ];
+    for (project, ticket, file, from, to, want) in cases {
+        let (dir, repo) = walk_bundle();
+        if !file.is_empty() {
+            let path = dir.path().join(file);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{file}: fixture lacks {from:?}");
+            std::fs::write(&path, text.replacen(from, to, 1)).unwrap();
+        }
+        let err = active_run(&repo, project, ticket).unwrap_err().to_string();
+        assert!(err.contains(want), "{want}: got {err}");
+        assert!(!err.contains(dir.path().to_str().unwrap()), "{err}");
+    }
+    let (_dir, repo) = walk_bundle();
+    for bad in ["", "../x", ".hidden", "a/b", "WALK 055"] {
+        let err = active_run(&repo, WALK_ID, bad).unwrap_err().to_string();
+        assert!(err.contains("invalid ticket id"), "{bad}: {err}");
+    }
+}
+
+#[test] // AC4
+fn run_keeps_old_digest() {
+    let (dir, repo) = walk_bundle();
+    let d = bundle_digest(&bundle_snapshot(&repo).unwrap());
+    let run = active_run(&repo, WALK_ID, "WALK-055").unwrap();
+    assert_eq!(run.bundle_digest, d, "set walk run.md bundle_digest to {d}");
+    let path = dir.path().join("policy/PROJECT.md");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    assert_ne!(bundle_digest(&bundle_snapshot(&repo).unwrap()), d);
+    assert_eq!(
+        active_run(&repo, WALK_ID, "WALK-055")
+            .unwrap()
+            .bundle_digest,
+        d
+    );
 }

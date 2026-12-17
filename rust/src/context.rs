@@ -595,5 +595,34 @@ pub fn approx_tokens(bytes: &[u8]) -> usize {
     bytes.len().div_ceil(4)
 }
 
+/// Read-only: tickets/<ticket>.md → active_run → runs/<id>/run.md. Never writes.
+#[derive(Debug, PartialEq)]
+pub struct Run {
+    pub id: String,
+    pub ticket: String,
+    pub workflow: String,
+    pub current_stage: String,
+    pub contract: String,
+    pub bundle_digest: String,
+}
+#[derive(Deserialize)]
+struct TicketRun {
+    id: String,
+    #[serde(default)]
+    active_run: Option<String>,
+}
+#[derive(Deserialize)]
+struct RunMeta {
+    id: String,
+    project_id: String,
+    ticket: String,
+    workflow: String,
+    current_stage: String,
+    bundle_digest: String,
+}
+pub fn active_run(repo: &ContextRepo, project_id: &str, ticket: &str) -> Result<Run, DomainError> {
+    todo!("HIVE-042")
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

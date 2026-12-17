@@ -131,6 +131,11 @@ fn gate(project: &Project) -> Result<Option<TrustContext>, DomainError> {
     }))
 }
 
+/// The manifest's project id; None = schema 1. Same read as the write gate.
+pub fn project_id(project: &Project) -> Result<Option<String>, DomainError> {
+    todo!("HIVE-042")
+}
+
 fn authorize(project: &Project, receipt: Option<&TrustReceipt>) -> Result<(), DomainError> {
     if let Some(expected) = gate(project)? {
         security::check(receipt, &expected)?;

@@ -20,3 +20,11 @@ Each catalog page lists at most 50 records, sorted by id. When more remain, the 
 ## Workflow
 
 `workflows/standard/workflow.yaml` lists the stages in order; each stage's contract is its `STAGE.md`.
+
+## Runs
+
+An in-progress ticket names its run in `active_run: <run-id>`. Read `runs/<run-id>/run.md`: `current_stage` is the stage to work in, within the workflow named by `workflow`; that stage's contract is its `STAGE.md` (see the workflow's `workflow.yaml`). Reading never changes a run.
+
+## Reading
+
+Paths are relative to this file. Over MCP, read each one as a resource under the same `hive://<project-id>/` prefix as this file. Without resources, `hive_read` reads records, but not the generated `INDEX.md` pages.
