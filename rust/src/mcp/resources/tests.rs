@@ -106,6 +106,7 @@ fn same_uri_after_restart_and_second_checkout() {
     let b = state(clone.path(), app_b.path());
     let mut uris: Vec<String> = list(&s).unwrap().into_iter().map(|r| r.uri).collect();
     uris.push(uri("tickets/WALK-055.md"));
+    uris.push(uri("skills/triage/SKILL.md"));
     for u in &uris {
         let first = read(&s, u).unwrap();
         for other in [&rebuilt, &b] {
@@ -143,6 +144,9 @@ fn uri_rejects() {
         uri("AGENTS\u{7}.md"),
         uri("policy/PROJECT.md?cursor=abc"),
         uri("tickets/INDEX.md?x=1"),
+        uri("runs/INDEX.md?cursor=ab"),
+        uri("skills/INDEX.md?cursor="),
+        uri("skills/INDEX.md?cursor=AB"),
         long,
     ];
     for u in &bad {

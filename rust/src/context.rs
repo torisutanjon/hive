@@ -1,5 +1,5 @@
 //! ICM context bundle (schema 2): catalogs, bounded reads, the standard workflow, validation, digest.
-#![cfg_attr(not(test), allow(dead_code))] // wired by HIVE-042
+#![cfg_attr(not(test), allow(dead_code))] // wired by HIVE-027 (active_run/validate/stages have no non-test caller until then)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;

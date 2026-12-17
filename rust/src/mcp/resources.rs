@@ -50,10 +50,7 @@ pub(crate) fn parse<'a>(uri: &'a str, project_id: &str) -> Result<&'a str, Domai
     let index = path
         .strip_suffix("/INDEX.md")
         .is_some_and(|shelf| SHELVES.contains(&shelf));
-    match hex && index {
-        true => Ok(rel),
-        false => Err(invalid()),
-    }
+    (hex && index).then_some(rel).ok_or_else(invalid)
 }
 
 /// AGENTS.md + the eight shelf catalogs, one page, never per-record.
