@@ -303,6 +303,31 @@ struct Sidecar {
     original_sha: Option<String>,
     restorable: bool,
     created: Vec<Created>,
+    /// The record this one replaced: it still holds if the config write never happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Box<Sidecar>>,
+}
+
+impl Sidecar {
+    /// The record that describes the config as it is now.
+    fn settled(mut self, sha: &str, doc: &Value) -> Sidecar {
+        let written = self.post_sha == sha || names(doc, &self.command);
+        match self.previous.take() {
+            Some(previous) if previous.post_sha == sha || !written => *previous,
+            _ => self,
+        }
+    }
+}
+
+/// Whether any PreToolUse hook runs `command`.
+fn names(doc: &Value, command: &str) -> bool {
+    doc["hooks"]["PreToolUse"].as_array().is_some_and(|groups| {
+        groups
+            .iter()
+            .filter_map(|group| group["hooks"].as_array())
+            .flatten()
+            .any(|hook| hook["command"] == command)
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -317,10 +342,13 @@ const MARKERS: [&str; 2] = ["hook dispatch", ".hive/bin/guard.mjs"];
 const LEGACY_GUARD: &str = ".hive/bin/guard.mjs";
 const CODEX_CONFIG: &str = ".codex/config.toml";
 
+#[derive(Clone, Copy)]
 struct Owned {
     group: usize,
     hook: usize,
     alone: bool,
+    /// The group is as Hive writes it (`matcher` and `hooks` only), so it may go whole.
+    whole: bool,
 }
 
 fn known_commands(
@@ -343,11 +371,17 @@ fn known_commands(
     .into_iter()
     .chain(legacy)
     .chain(sidecar.map(|s| s.command.clone()))
+    .chain(sidecar.and_then(|s| Some(s.previous.as_ref()?.command.clone())))
     .collect()
 }
 
 /// Hive's hooks under PreToolUse. A Hive-looking command that is not one of them refuses.
-fn scan(doc: &Value, known: &[String], rel: &'static str) -> Result<Vec<Owned>, AttachError> {
+fn scan(
+    doc: &Value,
+    known: &[String],
+    matcher: &str,
+    rel: &'static str,
+) -> Result<Vec<Owned>, AttachError> {
     let Some(hooks) = doc.get("hooks") else {
         return Ok(vec![]);
     };
@@ -371,7 +405,14 @@ fn scan(doc: &Value, known: &[String], rel: &'static str) -> Result<Vec<Owned>, 
                 };
                 if ours && known.iter().any(|k| k == command) {
                     let alone = list.len() == 1;
-                    owned.push(Owned { group, hook, alone });
+                    let whole = entry.as_object().is_some_and(|o| o.len() == 2)
+                        && entry["matcher"] == matcher;
+                    owned.push(Owned {
+                        group,
+                        hook,
+                        alone,
+                        whole,
+                    });
                     continue;
                 }
                 if MARKERS.iter().any(|m| command.contains(m)) {
@@ -536,6 +577,16 @@ fn drop_empty(text: &str, object: splice::Span, key: &str) -> Option<String> {
     Some(splice::remove(text, &spans, i))
 }
 
+/// Swaps the hook element at `at` for `hook`, leaving the rest of its group as it is.
+fn replace_hook(text: &str, at: &Owned, hook: &str) -> Option<String> {
+    let (_, hooks) = group_spans(text, at.group)?;
+    let span = *hooks.get(at.hook)?;
+    let indent = splice::indent_at(text, span.start);
+    let hook = hook.replace('\n', &format!("{}{indent}", splice::eol(text)));
+    let (head, tail) = (text.get(..span.start)?, text.get(span.end..)?);
+    Some(format!("{head}{hook}{tail}"))
+}
+
 /// Removes `owned`, then appends `add`, then drops the emptied containers in `drop_created`.
 /// The list returned holds what was created (with `add`) or dropped.
 fn edit_text(
@@ -548,13 +599,13 @@ fn edit_text(
     let failed = || AttachError::SelfCheck(rel);
     let mut new = text.to_owned();
     let mut changed = Vec::new();
-    let mut order: Vec<(usize, usize)> = owned.iter().map(|o| (o.group, o.hook)).collect();
+    let mut order: Vec<_> = owned.iter().map(|o| (o.group, o.hook, o.whole)).collect();
     order.sort_unstable_by(|a, b| b.cmp(a));
-    for (group, hook) in order {
+    for (group, hook, whole) in order {
         let (groups, hooks) = group_spans(&new, group).ok_or_else(failed)?;
         // Counted now: two owned hooks in one group empty it.
         new = match hooks.len() {
-            1 => splice::remove(&new, &groups, group),
+            1 if whole => splice::remove(&new, &groups, group),
             _ => splice::remove(&new, &hooks, hook),
         };
     }
@@ -584,13 +635,13 @@ fn edit_text(
 /// The same edit as `edit_text`, on a `Value`.
 fn semantic(doc: &Value, owned: &[Owned], add: Option<&Value>, dropped: &[Created]) -> Value {
     let mut doc = doc.clone();
-    let mut order: Vec<(usize, usize)> = owned.iter().map(|o| (o.group, o.hook)).collect();
+    let mut order: Vec<_> = owned.iter().map(|o| (o.group, o.hook, o.whole)).collect();
     order.sort_unstable_by(|a, b| b.cmp(a));
     let groups = doc
         .pointer_mut("/hooks/PreToolUse")
         .and_then(Value::as_array_mut);
     if let Some(groups) = groups {
-        for (group, hook) in order {
+        for (group, hook, whole) in order {
             let Some(list) = groups
                 .get_mut(group)
                 .and_then(|g| g.get_mut("hooks"))
@@ -599,7 +650,7 @@ fn semantic(doc: &Value, owned: &[Owned], add: Option<&Value>, dropped: &[Create
                 continue;
             };
             match list.len() {
-                1 => drop(groups.remove(group)),
+                1 if whole => drop(groups.remove(group)),
                 n if hook < n => drop(list.remove(hook)),
                 _ => {}
             }
@@ -864,7 +915,10 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
     };
     let dir = agent_dir(i)?;
     let side = read_records(&dir, t.file)?.remove(&record_key(&path));
-    let owned = scan(&doc, &known_commands(i, bin, ctx, side.as_ref()), rel)?;
+    let known = known_commands(i, bin, ctx, side.as_ref());
+    let owned = scan(&doc, &known, t.matcher, rel)?;
+    let before = sha256(current.as_deref().unwrap_or_default());
+    let side = side.map(|s| s.settled(&before, &doc));
 
     if verb == Verb::Detach {
         let done = |line: String| Ok(std::iter::once(line).chain(warning.clone()).collect());
@@ -931,32 +985,49 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
     };
     if let [only] = owned.as_slice()
         && only.alone
-        && doc["hooks"]["PreToolUse"][only.group] == want
+        && doc["hooks"]["PreToolUse"][only.group]["hooks"][0] == want["hooks"][0]
     {
         return Ok(lines(format!("already attached {id}: {rel}")));
     }
-    let (new, created) = match text {
-        None => (
+    // A group the user changed keeps its bytes: only Hive's hook element is swapped.
+    let keep = owned.iter().position(|o| o.alone && !o.whole);
+    let (new, created, expected) = match (text, keep) {
+        (None, _) => (
             new_file(i.adapter, &command, block),
             vec![Created::File, Created::Hooks, Created::PreToolUse],
+            semantic(&doc, &owned, Some(&want), &[]),
         ),
-        Some(text) => {
+        (Some(text), None) => {
             let group = group_text(i.adapter, &command, block, "", "\n");
-            edit_text(text, &owned, Some(&group), &[], rel)?
+            let (new, created) = edit_text(text, &owned, Some(&group), &[], rel)?;
+            (new, created, semantic(&doc, &owned, Some(&want), &[]))
+        }
+        (Some(text), Some(at)) => {
+            let failed = || AttachError::SelfCheck(rel);
+            let mut rest = owned.iter().collect::<Vec<_>>();
+            let at = rest.remove(at);
+            // Strings and integers only, so serialization cannot fail.
+            let hook = serde_json::to_string_pretty(&group(i.adapter, &command, block).hooks[0])
+                .unwrap_or_default();
+            let swapped = replace_hook(text, at, &hook).ok_or_else(failed)?;
+            let mut swapped_doc = doc.clone();
+            swapped_doc["hooks"]["PreToolUse"][at.group]["hooks"][at.hook] =
+                want["hooks"][0].clone();
+            let rest: Vec<Owned> = rest.into_iter().copied().collect();
+            let (new, created) = edit_text(&swapped, &rest, None, &[], rel)?;
+            (new, created, semantic(&swapped_doc, &rest, None, &[]))
         }
     };
-    self_check(&new, &semantic(&doc, &owned, Some(&want), &[]), rel)?;
+    self_check(&new, &expected, rel)?;
     let saved = current
         .as_deref()
         .map(|bytes| backup(&dir, t.file, bytes))
         .transpose()?;
-    let before = sha256(current.as_deref().unwrap_or_default());
     // An untouched earlier attach keeps its restore point and what it created.
-    let (original_sha, restorable, created) = match side.filter(|s| s.post_sha == before) {
-        Some(s) => (s.original_sha, s.restorable, s.created),
+    let (original_sha, restorable, created) = match side.as_ref().filter(|s| s.post_sha == before) {
+        Some(s) => (s.original_sha.clone(), s.restorable, s.created.clone()),
         None => (current.as_ref().map(|_| before), owned.is_empty(), created),
     };
-    write_checked(&path, current.as_deref(), Some(new.as_bytes()), rel)?;
     let sidecar = Sidecar {
         v: 1,
         command,
@@ -964,8 +1035,11 @@ pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
         original_sha,
         restorable,
         created,
+        previous: side.map(Box::new),
     };
+    // Record first: a config Hive cannot account for could not be detached.
     put_record(&dir, t.file, &path, Some(sidecar))?;
+    write_checked(&path, current.as_deref(), Some(new.as_bytes()), rel)?;
     let mut out: Vec<String> = lines(format!("attached {id}: {rel}"));
     if let Some(name) = saved {
         let key = super::state::project_key(i.project_id.as_deref(), &i.ctx_root);

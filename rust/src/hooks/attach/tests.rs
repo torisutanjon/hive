@@ -279,14 +279,15 @@ fn cmd(c: &str) -> Value {
 #[test]
 fn scan_classifies() {
     let known = ["mine".to_owned()];
-    let found = |doc: &Value| scan(doc, &known, "f");
+    let found = |doc: &Value| scan(doc, &known, "Bash", "f");
     let owned = found(&pre(&[cmd("mine")])).expect("owned");
     assert!(matches!(
         owned[..],
         [Owned {
             group: 0,
             hook: 0,
-            alone: true
+            alone: true,
+            whole: true
         }]
     ));
     let shared = found(&pre(&[cmd("lint"), cmd("mine")])).expect("shared");
@@ -327,13 +328,13 @@ fn edit_and_semantic_agree() {
     ];
     for text in texts {
         let doc: Value = serde_json::from_str(&text).expect("json");
-        let owned = scan(&doc, &known, "f").expect("scan");
+        let owned = scan(&doc, &known, "Bash", "f").expect("scan");
         let (new, created) = edit_text(&text, &owned, Some(&add), &[], "f").expect("add");
         self_check(&new, &semantic(&doc, &owned, Some(&want), &[]), "f").expect(&text);
         assert!(!new.contains("\"mine\""), "{new}");
 
         let doc: Value = serde_json::from_str(&new).expect("json");
-        let owned = scan(&doc, &["new".to_owned()], "f").expect("scan");
+        let owned = scan(&doc, &["new".to_owned()], CLAUDE_MATCHER, "f").expect("scan");
         let (back, dropped) = edit_text(&new, &owned, None, &created, "f").expect("drop");
         self_check(&back, &semantic(&doc, &owned, None, &dropped), "f").expect(&text);
         assert_eq!(dropped.len(), created.len(), "{back}");
@@ -527,6 +528,7 @@ fn concurrent_writers_keep_both_records() {
                         original_sha: None,
                         restorable: false,
                         created: vec![],
+                        previous: None,
                     };
                     put_record(state, "f", &target, Some(record)).expect("put");
                 }
@@ -536,4 +538,59 @@ fn concurrent_writers_keep_both_records() {
     assert_eq!(read_records(state, "f").expect("read").len(), 2 * ROUNDS);
     let lock = fs::metadata(state.join("f.attached.lock")).expect("lock file");
     assert_eq!(lock.permissions().mode() & 0o7777, 0o600);
+}
+
+#[test]
+fn user_edited_group_keeps_its_bytes() {
+    for (from, to) in [
+        (r#""matcher": "Edit|"#, r#""matcher": "Read|Edit|"#),
+        (r#""matcher":"#, r#""note": "mine", "matcher":"#),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut i = attach_inputs(dir.path(), "/old/hive");
+        let path = i.app_root.join(".claude/settings.local.json");
+        run(&i, Verb::Attach).expect("attach");
+        let edited = fs::read_to_string(&path).expect("read").replace(from, to);
+        fs::write(&path, &edited).expect("edit");
+        run(&i, Verb::Attach).expect("attach again");
+        assert_eq!(fs::read_to_string(&path).expect("read"), edited);
+
+        i.hive_bin = PathBuf::from("/new/hive");
+        run(&i, Verb::Attach).expect("attach from new bin");
+        let moved = edited.replace("/old/hive", "/new/hive");
+        assert_eq!(fs::read_to_string(&path).expect("read"), moved);
+
+        run(&i, Verb::Detach).expect("detach");
+        let left = fs::read_to_string(&path).expect("read");
+        assert!(
+            left.contains(to) && !left.contains("hook dispatch"),
+            "{left}"
+        );
+    }
+}
+
+#[test]
+fn failed_attach_is_recorded_and_can_be_detached() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut i = attach_inputs(dir.path(), "/old/hive");
+    let config = i.app_root.join(".claude");
+    let path = config.join("settings.local.json");
+    run(&i, Verb::Attach).expect("attach");
+    let before = fs::read(&path).expect("read");
+    let mode = |m| fs::set_permissions(&config, fs::Permissions::from_mode(m)).expect("chmod");
+    for bin in ["/new/hive", "/newer/hive"] {
+        i.hive_bin = PathBuf::from(bin);
+        mode(0o500);
+        let failed = run(&i, Verb::Attach);
+        mode(0o700);
+        assert!(failed.is_err(), "config write should fail");
+        assert_eq!(fs::read(&path).expect("read"), before);
+        let agent = i.state_dir.join("attach/proj/claude");
+        let records = read_records(&agent, "settings.local.json").expect("records");
+        let record = records.values().next().expect("record");
+        assert!(record.command.contains(bin), "{}", record.command);
+    }
+    run(&i, Verb::Detach).expect("detach");
+    assert!(!path.exists(), "Hive-created file left behind");
 }
