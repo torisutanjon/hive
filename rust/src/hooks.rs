@@ -1,6 +1,7 @@
 //! Provider hook dispatch: payload to `HookEvent`, policy handlers to `HookDecision`.
 
 mod guard;
+mod matrix;
 mod state;
 #[cfg(test)]
 mod tests;
