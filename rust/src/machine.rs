@@ -209,46 +209,358 @@ impl State {
         })
     }
 
-    pub fn apply(&mut self, _e: &Event) -> Result<(), RunError> {
-        todo!()
+    /// Applies one journaled event, re-validating it: a violation is `Corrupt`.
+    /// Stage-graph legality (next/rework/gates/approval) is NOT re-checked here: it
+    /// depends on the workflow files and was enforced by `decide` at write time.
+    pub fn apply(&mut self, e: &Event) -> Result<(), RunError> {
+        match e {
+            Event::TicketMoved { ticket, to } => {
+                let from = self.ticket_status(ticket);
+                guard(ticket_edge(from, *to))?;
+                self.tickets.insert(ticket.clone(), *to);
+            }
+            Event::RunStarted {
+                run,
+                ticket,
+                stage,
+                workflow,
+                owner,
+                expires,
+            } => {
+                guard(!self.runs.contains_key(run))?;
+                if self.active_run_of(ticket).is_some() {
+                    return Err(RunError::ActiveRunExists);
+                }
+                if self.ticket_status(ticket) != TicketStatus::Ready {
+                    return Err(RunError::IllegalStatus);
+                }
+                self.tickets
+                    .insert(ticket.clone(), TicketStatus::InProgress);
+                self.runs.insert(
+                    run.clone(),
+                    RunState {
+                        id: run.clone(),
+                        ticket: ticket.clone(),
+                        stage: stage.clone(),
+                        status: RunStatus::Active,
+                        revision: 0,
+                        workflow: workflow.clone(),
+                        lease: Lease {
+                            owner: owner.clone(),
+                            epoch: 1,
+                            expires: *expires,
+                        },
+                        attempts: Vec::new(),
+                        approvals: Vec::new(),
+                    },
+                );
+            }
+            Event::Transition {
+                run,
+                rev,
+                to_stage,
+                run_status,
+            } => {
+                let r = self.run_mut(run)?;
+                guard(*rev == r.revision + 1)?;
+                guard(run_move(r.status, *run_status))?;
+                r.revision = *rev;
+                r.stage = to_stage.clone();
+                r.status = *run_status;
+            }
+            Event::LeaseRenewed { run, expires } => {
+                self.run_mut(run)?.lease.expires = *expires;
+            }
+            Event::LeaseTaken {
+                run,
+                owner,
+                epoch,
+                expires,
+            } => {
+                let r = self.run_mut(run)?;
+                guard(*epoch == r.lease.epoch + 1)?;
+                r.lease = Lease {
+                    owner: owner.clone(),
+                    epoch: *epoch,
+                    expires: *expires,
+                };
+            }
+            Event::AttemptStarted {
+                run,
+                command,
+                revision,
+                epoch,
+                def_hash,
+            } => {
+                let r = self.run_mut(run)?;
+                guard(*revision == r.revision && *epoch == r.lease.epoch)?;
+                r.attempts.push(Attempt {
+                    command: command.clone(),
+                    revision: *revision,
+                    epoch: *epoch,
+                    def_hash: def_hash.clone(),
+                    finished: None,
+                });
+            }
+            Event::AttemptFinished {
+                run,
+                command,
+                epoch,
+                outcome,
+                post,
+            } => {
+                let r = self.run_mut(run)?;
+                // A result from a fenced-out holder is dropped, not an error.
+                if *epoch != r.lease.epoch {
+                    return Ok(());
+                }
+                let open = r
+                    .attempts
+                    .iter_mut()
+                    .rev()
+                    .find(|a| a.command == *command && a.epoch == *epoch && a.finished.is_none())
+                    .ok_or(RunError::Corrupt)?;
+                open.finished = Some(Finished {
+                    outcome: outcome.clone(),
+                    post: post.clone(),
+                });
+            }
+            Event::Approved { run, approval } => {
+                let r = self.run_mut(run)?;
+                guard(r.status == RunStatus::Active)?;
+                guard(approval.stage == r.stage && approval.revision == r.revision)?;
+                guard(approval.workflow == r.workflow)?;
+                r.approvals.push(approval.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn run_mut(&mut self, run: &str) -> Result<&mut RunState, RunError> {
+        self.runs.get_mut(run).ok_or(RunError::Corrupt)
     }
 }
 
-pub fn ticket_edge(_from: TicketStatus, _to: TicketStatus) -> bool {
-    todo!()
+fn guard(ok: bool) -> Result<(), RunError> {
+    ok.then_some(()).ok_or(RunError::Corrupt)
 }
 
-pub fn run_edge(_from: RunStatus, _to: RunStatus) -> bool {
-    todo!()
+pub fn ticket_edge(from: TicketStatus, to: TicketStatus) -> bool {
+    use TicketStatus::*;
+    matches!(
+        (from, to),
+        (Draft, Ready | Cancelled)
+            | (Ready, Draft | Cancelled | InProgress)
+            | (InProgress, Blocked | InReview | Ready)
+            | (Blocked, InProgress | Ready | Cancelled)
+            | (InReview, Done | InProgress)
+    )
 }
 
+pub fn run_edge(from: RunStatus, to: RunStatus) -> bool {
+    use RunStatus::*;
+    matches!(
+        (from, to),
+        (Active, Blocked | Complete | Abandoned) | (Blocked, Active | Abandoned)
+    )
+}
+
+/// A transition either stays active (advance/rework) or follows a run edge.
+fn run_move(from: RunStatus, to: RunStatus) -> bool {
+    (from == RunStatus::Active && to == RunStatus::Active) || run_edge(from, to)
+}
+
+fn status_allows(status: RunStatus, mv: &Move) -> Result<(), RunError> {
+    let ok = match mv {
+        Move::Unblock => status == RunStatus::Blocked,
+        Move::Abandon => matches!(status, RunStatus::Active | RunStatus::Blocked),
+        _ => status == RunStatus::Active,
+    };
+    ok.then_some(()).ok_or(RunError::NotActive)
+}
+
+fn check_lease(lease: &Lease, who: &Caller, now: u64) -> Result<(), RunError> {
+    if lease.owner != who.owner {
+        return Err(RunError::NotOwner);
+    }
+    if lease.epoch != who.epoch {
+        return Err(RunError::Fenced);
+    }
+    (now < lease.expires)
+        .then_some(())
+        .ok_or(RunError::LeaseExpired)
+}
+
+fn current_stage<'a>(stages: &'a [Stage], run: &RunState) -> Result<&'a Stage, RunError> {
+    stages
+        .iter()
+        .find(|s| s.id == run.stage)
+        .ok_or(RunError::Corrupt)
+}
+
+/// Every gate needs its latest finished attempt from this visit and lease, still valid now.
+fn check_evidence(run: &RunState, stage: &Stage, live: &Live) -> Result<(), RunError> {
+    for gate in &stage.gates {
+        let attempt = run
+            .attempts
+            .iter()
+            .rev()
+            .find(|a| a.command == gate.command && a.finished.is_some())
+            .ok_or(RunError::MissingEvidence)?;
+        let done = attempt.finished.as_ref().ok_or(RunError::MissingEvidence)?;
+        let fresh = attempt.revision == run.revision
+            && attempt.epoch == run.lease.epoch
+            && done.outcome.satisfies(gate.expect)
+            && done.post == live.fingerprint
+            && live.def_hashes.get(&gate.command) == Some(&attempt.def_hash);
+        fresh.then_some(()).ok_or(RunError::StaleEvidence)?;
+    }
+    Ok(())
+}
+
+fn check_approval(run: &RunState, stage: &Stage, live: &Live) -> Result<(), RunError> {
+    let subject = live.subjects.get(&stage.id);
+    let approved = !stage.approval
+        || run.approvals.iter().any(|a| {
+            a.stage == stage.id
+                && a.revision == run.revision
+                && a.workflow == live.fingerprint.workflow
+                && a.subject.as_ref() == subject
+        });
+    approved.then_some(()).ok_or(RunError::MissingApproval)
+}
+
+fn check_exit(run: &RunState, stage: &Stage, live: &Live) -> Result<(), RunError> {
+    check_evidence(run, stage, live)?;
+    check_approval(run, stage, live)
+}
+
+/// Decides a run move. Pure: the caller supplies the observed `live` facts and the time.
 pub fn decide(
-    _state: &State,
-    _stages: &[Stage],
-    _run: &str,
-    _rev: u64,
-    _who: &Caller,
-    _mv: &Move,
-    _live: &Live,
+    state: &State,
+    stages: &[Stage],
+    run: &str,
+    rev: u64,
+    who: &Caller,
+    mv: &Move,
+    live: &Live,
 ) -> Result<Vec<Event>, RunError> {
-    todo!()
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    status_allows(r.status, mv)?;
+    if rev != r.revision {
+        return Err(RunError::StaleRevision {
+            current: r.revision,
+        });
+    }
+    check_lease(&r.lease, who, live.now)?;
+    // Abandon stays possible after the workflow changed ("abandon and restart").
+    if *mv != Move::Abandon && live.fingerprint.workflow != r.workflow {
+        return Err(RunError::WorkflowChanged);
+    }
+    let (to_stage, run_status, ticket_to) = match mv {
+        Move::Advance(t) => {
+            let s = current_stage(stages, r)?;
+            if !s.next.contains(t) {
+                return Err(RunError::IllegalMove);
+            }
+            check_exit(r, s, live)?;
+            (t.clone(), RunStatus::Active, None)
+        }
+        Move::Rework(t) => {
+            let s = current_stage(stages, r)?;
+            if !s.rework.contains(t) {
+                return Err(RunError::IllegalMove);
+            }
+            (t.clone(), RunStatus::Active, None)
+        }
+        Move::Complete => {
+            let s = current_stage(stages, r)?;
+            if !s.next.is_empty() {
+                return Err(RunError::IllegalMove);
+            }
+            check_exit(r, s, live)?;
+            (
+                r.stage.clone(),
+                RunStatus::Complete,
+                Some(TicketStatus::InReview),
+            )
+        }
+        Move::Block => (
+            r.stage.clone(),
+            RunStatus::Blocked,
+            Some(TicketStatus::Blocked),
+        ),
+        Move::Unblock => (
+            r.stage.clone(),
+            RunStatus::Active,
+            Some(TicketStatus::InProgress),
+        ),
+        Move::Abandon => (
+            r.stage.clone(),
+            RunStatus::Abandoned,
+            Some(TicketStatus::Ready),
+        ),
+    };
+    let edges_ok = run_move(r.status, run_status)
+        && ticket_to.is_none_or(|to| ticket_edge(state.ticket_status(&r.ticket), to));
+    if !edges_ok {
+        return Err(RunError::IllegalStatus);
+    }
+    let mut events = vec![Event::Transition {
+        run: run.to_string(),
+        rev: rev + 1,
+        to_stage,
+        run_status,
+    }];
+    events.extend(ticket_to.map(|to| Event::TicketMoved {
+        ticket: r.ticket.clone(),
+        to,
+    }));
+    events.push(Event::LeaseRenewed {
+        run: run.to_string(),
+        expires: live.now + LEASE_TTL,
+    });
+    Ok(events)
 }
 
+/// The holder renews; anyone else may take over only after expiry, which bumps the epoch.
 pub fn take_lease(
-    _state: &State,
-    _run: &str,
-    _who_owner: &str,
-    _now: u64,
+    state: &State,
+    run: &str,
+    who_owner: &str,
+    now: u64,
 ) -> Result<Vec<Event>, RunError> {
-    todo!()
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    let expires = now + LEASE_TTL;
+    if r.lease.owner == who_owner {
+        return Ok(vec![Event::LeaseRenewed {
+            run: run.to_string(),
+            expires,
+        }]);
+    }
+    if now < r.lease.expires {
+        return Err(RunError::NotOwner);
+    }
+    Ok(vec![Event::LeaseTaken {
+        run: run.to_string(),
+        owner: who_owner.to_string(),
+        epoch: r.lease.epoch + 1,
+        expires,
+    }])
 }
 
-pub fn ticket_move(
-    _state: &State,
-    _ticket: &str,
-    _to: TicketStatus,
-) -> Result<Vec<Event>, RunError> {
-    todo!()
+/// Moves a ticket with no live run; a ticket with one moves through run moves instead.
+pub fn ticket_move(state: &State, ticket: &str, to: TicketStatus) -> Result<Vec<Event>, RunError> {
+    if !ticket_edge(state.ticket_status(ticket), to) {
+        return Err(RunError::IllegalStatus);
+    }
+    if state.active_run_of(ticket).is_some() {
+        return Err(RunError::ActiveRunExists);
+    }
+    Ok(vec![Event::TicketMoved {
+        ticket: ticket.to_string(),
+        to,
+    }])
 }
 
 #[cfg(test)]

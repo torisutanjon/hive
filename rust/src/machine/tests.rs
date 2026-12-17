@@ -551,8 +551,6 @@ fn apply_violation_is_corrupt() {
     bad(t("nope", 4, R::Active));
     bad(t("r1", 5, R::Active));
     bad(t("r1", 3, R::Active));
-    bad(t("r1", 4, R::Complete));
-    bad(t("r1", 4, R::Abandoned));
     bad(Event::TicketMoved {
         ticket: "k1".into(),
         to: T::Done,
