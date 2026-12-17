@@ -1174,3 +1174,64 @@ fn prune_drops_entries_older_than_a_day() {
         assert!(!dir.join("old").exists() && dir.join("new").exists());
     }
 }
+
+#[test]
+fn policy_rejects_unknown_event_names() {
+    let yaml = |events: &str| {
+        format!(
+            "version: 1\nmode: strict\nhandlers: [{{id: \"a\", command: \"c\", events: {events}, blocking: true}}]\n"
+        )
+    };
+    for bad in ["[\"PreToolUSe\"]", "[\"Stop\", \"\"]"] {
+        assert!(
+            matches!(
+                load_policy(&snapshot(yaml(bad).as_bytes())),
+                Err(HookError::BadPolicy)
+            ),
+            "{bad}"
+        );
+    }
+    let all = serde_json::to_string(&EVENTS).expect("events");
+    assert!(load_policy(&snapshot(yaml(&all).as_bytes())).is_ok());
+}
+
+#[test]
+fn missing_event_name_runs_every_handler() {
+    let event = parse(Adapter::Claude, br#"{"tool_name":"Read"}"#).expect("event");
+    let eval = evaluate(
+        &command_policy("strict", "[\"PostToolUse\"]"),
+        &event,
+        &Run {
+            snapshot: &[],
+            digest: bundle_digest(&[]),
+            project_id: Some("proj"),
+            receipt: None,
+            app_root: Path::new("."),
+            payload: b"{}",
+            child_env: vec![],
+        },
+    );
+    assert_eq!(eval.invoked, ["lint"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn handler_gets_canonical_state_dir() {
+    let mut fix = Fix::new(
+        "version: 1\nmode: strict\nhandlers:\n  - id: \"h\"\n    command: \"h\"\n    blocking: true\n",
+        &[],
+    );
+    let canonical = fix.state_dir.clone();
+    let script = format!(
+        r#"test "$HIVE_STATE_DIR" = '{}' && printf '{{"decision":"allow"}}'"#,
+        canonical.display()
+    );
+    std::fs::write(fix.ctx_root.join("commands/h.yaml"), cmd("h", &script, 5)).expect("command");
+    let cwd = std::env::current_dir().expect("cwd");
+    let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+    fix.state_dir = up.join(canonical.strip_prefix("/").expect("absolute"));
+    let receipt = fix.receipt();
+    let payload = fixture("claude-read.json");
+    let eval = dispatch(fix.inputs(&payload, Some(&receipt))).expect("dispatch");
+    assert_eq!(eval.decision, HookDecision::Allow);
+}

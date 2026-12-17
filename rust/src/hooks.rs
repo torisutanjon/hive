@@ -23,6 +23,22 @@ pub use state::DEDUP_WAIT;
 
 pub const MAX_PAYLOAD: usize = 1 << 20;
 
+/// Provider hook event names a policy may filter on.
+const EVENTS: [&str; 12] = [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionRequest",
+    "UserPromptSubmit",
+    "Stop",
+    "SubagentStart",
+    "SubagentStop",
+    "SessionStart",
+    "SessionEnd",
+    "Notification",
+    "PreCompact",
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum HookError {
     #[error("unknown hook adapter")]
@@ -298,6 +314,7 @@ pub fn load_policy(snapshot: &[(String, Vec<u8>)]) -> Result<Policy, HookError> 
             && ids.insert(h.id.as_str())
             && h.builtin.is_some() != h.command.is_some()
             && h.command.as_deref().is_none_or(valid_id)
+            && h.events.iter().all(|e| EVENTS.contains(&e.as_str()))
     });
     if policy.version != 1 || !handlers_ok {
         return Err(HookError::BadPolicy);
@@ -375,9 +392,13 @@ pub fn dispatch(i: Inputs) -> Result<Evaluation, DomainError> {
         None => vec![],
         Some(origin) => vec![
             ("HIVE_HOOK_ORIGIN".to_owned(), origin.nonce.clone()),
+            // Handlers run in the app root, so a relative state dir would miss.
             (
                 "HIVE_STATE_DIR".to_owned(),
-                state_dir.to_str().ok_or(HookError::State)?.to_owned(),
+                std::fs::canonicalize(&state_dir)
+                    .ok()
+                    .and_then(|dir| dir.into_os_string().into_string().ok())
+                    .ok_or(HookError::State)?,
             ),
         ],
     };
@@ -440,10 +461,10 @@ enum Verdict {
 pub(crate) fn evaluate(policy: &Policy, event: &HookEvent, run: &Run) -> Evaluation {
     let mut invoked = Vec::new();
     let mut gaps = Vec::new();
-    let matching = policy
-        .handlers
-        .iter()
-        .filter(|h| h.events.is_empty() || h.events.contains(&event.event));
+    // A payload without an event name cannot be filtered, so nothing is skipped.
+    let matching = policy.handlers.iter().filter(|h| {
+        h.events.is_empty() || event.event.is_empty() || h.events.contains(&event.event)
+    });
     for h in matching {
         invoked.push(h.id.clone());
         let verdict = match (h.builtin, &h.command) {
