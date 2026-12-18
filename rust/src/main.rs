@@ -1,3 +1,4 @@
+mod agents;
 mod cli;
 mod commands;
 mod config;
@@ -6,6 +7,7 @@ mod domain;
 mod evidence;
 mod hooks;
 mod journal;
+mod loops;
 mod machine;
 mod mcp;
 mod runtime;

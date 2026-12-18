@@ -7,8 +7,8 @@ use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use regex::Regex;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::config;
 use crate::domain::{self, DomainError, ReadResult, context};
@@ -306,6 +306,93 @@ pub fn read(repo: &ContextRepo, rel: &str) -> Result<ReadResult, DomainError> {
         content,
     })
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnExhaustion {
+    RequireHuman,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Roles {
+    pub planner: String,
+    pub executor: String,
+    pub verifier: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoopPolicy {
+    pub max_iterations: u32,
+    pub max_duration_seconds: u64,
+    pub max_agent_invocations: u32,
+    pub no_progress_limit: u32,
+    pub on_exhaustion: OnExhaustion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopConfig {
+    pub roles: Roles,
+    pub budgets: LoopPolicy,
+}
+
+#[derive(Deserialize)]
+struct LoopFile {
+    #[serde(default)]
+    roles: Option<Roles>,
+    #[serde(default, rename = "loop")]
+    loop_policy: Option<LoopPolicy>,
+}
+
+impl Roles {
+    pub fn adapter(&self, role: crate::agents::Role) -> &str {
+        match role {
+            crate::agents::Role::Planner => &self.planner,
+            crate::agents::Role::Executor => &self.executor,
+            crate::agents::Role::Verifier => &self.verifier,
+        }
+    }
+}
+
+/// The workflow's `roles` and `loop`, both required; ranges checked. Parsed from snapshot bytes.
+pub fn loop_config_in(
+    snapshot: &[(String, Vec<u8>)],
+    workflow: &str,
+) -> Result<LoopConfig, DomainError> {
+    let rel = workflow_rel(workflow)?;
+    let yaml = metadata_yaml(&rel, snapshot_file(snapshot, &rel)?)?.ok_or(DomainError::Internal)?;
+    let file: LoopFile = parse(&rel, &yaml)?;
+    let invalid = |message: &str| DomainError::Context(format!("{rel}: {message}"));
+    let (Some(roles), Some(budgets)) = (file.roles, file.loop_policy) else {
+        return Err(invalid("no loop policy"));
+    };
+    if ![&roles.planner, &roles.executor, &roles.verifier]
+        .iter()
+        .all(|id| crate::commands::valid_id(id))
+    {
+        return Err(invalid("invalid role adapter"));
+    }
+    let in_range = (1..=50).contains(&budgets.max_iterations)
+        && (1..=14_400).contains(&budgets.max_duration_seconds)
+        && (1..=150).contains(&budgets.max_agent_invocations)
+        && (1..=50).contains(&budgets.no_progress_limit);
+    if !in_range {
+        return Err(invalid("loop limit out of range"));
+    }
+    Ok(LoopConfig { roles, budgets })
+}
+
+fn workflow_rel(workflow: &str) -> Result<String, DomainError> {
+    if workflow.is_empty()
+        || !workflow
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(context("invalid workflow name"));
+    }
+    Ok(format!("workflows/{workflow}/workflow.yaml"))
+}
+
 #[derive(Deserialize)]
 struct WorkflowFile {
     stages: Vec<StageDef>,
@@ -346,14 +433,7 @@ pub fn stages_in(
     snapshot: &[(String, Vec<u8>)],
     workflow: &str,
 ) -> Result<Vec<Stage>, DomainError> {
-    if workflow.is_empty()
-        || !workflow
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(context("invalid workflow name"));
-    }
-    let rel = format!("workflows/{workflow}/workflow.yaml");
+    let rel = workflow_rel(workflow)?;
     let yaml = metadata_yaml(&rel, snapshot_file(snapshot, &rel)?)?.ok_or(DomainError::Internal)?;
     let wf: WorkflowFile = parse(&rel, &yaml)?;
     if wf.stages.is_empty() {

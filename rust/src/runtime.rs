@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
+use crate::agents;
 use crate::commands::{self, CommandError, Outcome};
 use crate::context::{self, Stage, bundle_digest, bundle_snapshot};
 use crate::domain::DomainError;
@@ -68,13 +70,13 @@ fn valid_ticket(ticket: &str) -> Result<(), DomainError> {
 
 /// The bundle as `trust` hashed it. Stages and command definitions are parsed from these
 /// bytes, never from a second read of the working tree, so they match the digest.
-struct Bundle {
-    snapshot: Vec<(String, Vec<u8>)>,
-    digest: String,
+pub(crate) struct Bundle {
+    pub(crate) snapshot: Vec<(String, Vec<u8>)>,
+    pub(crate) digest: String,
 }
 
 impl Bundle {
-    fn stages(&self, env: &Env) -> Result<Vec<Stage>, DomainError> {
+    pub(crate) fn stages(&self, env: &Env) -> Result<Vec<Stage>, DomainError> {
         context::stages_in(&self.snapshot, env.workflow)
     }
 
@@ -84,7 +86,7 @@ impl Bundle {
 }
 
 /// First step of every op: the receipt must match this project and the current bundle.
-fn trust(env: &Env) -> Result<Bundle, DomainError> {
+pub(crate) fn trust(env: &Env) -> Result<Bundle, DomainError> {
     let snapshot = bundle_snapshot(env.ctx)?;
     let digest = bundle_digest(&snapshot);
     let expected = TrustContext {
@@ -95,7 +97,7 @@ fn trust(env: &Env) -> Result<Bundle, DomainError> {
     Ok(Bundle { snapshot, digest })
 }
 
-fn observe(env: &Env, digest: &str) -> Result<Fingerprint, DomainError> {
+pub(crate) fn observe(env: &Env, digest: &str) -> Result<Fingerprint, DomainError> {
     evidence::fingerprint(env.app, &env.app.root, digest).map_err(evidence_err)
 }
 
@@ -219,10 +221,25 @@ pub fn claim(env: &Env, run: &str) -> Result<RunView, DomainError> {
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
     let now = (env.now)();
-    let state = env
-        .journal
-        .transact(|st| machine::take_lease(st, run, &env.owner, now))?;
+    let state = env.journal.transact(|st| {
+        if prior_child_alive(st, run, &env.owner) {
+            return Err(RunError::ChildAlive);
+        }
+        machine::take_lease(st, run, &env.owner, now)
+    })?;
     view_of(&state, run, &stages)
+}
+
+/// A takeover never kills the prior owner's dispatch group; it refuses while that group lives.
+fn prior_child_alive(state: &State, run: &str, owner: &str) -> bool {
+    state.runs.get(run).is_some_and(|r| {
+        r.lease.owner != owner
+            && r.loop_state
+                .as_ref()
+                .and_then(|ls| ls.open())
+                .and_then(|d| d.pgid)
+                .is_some_and(agents::group_alive)
+    })
 }
 
 pub fn block(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
@@ -244,6 +261,18 @@ pub fn verify(
     command: &str,
     cancel: &AtomicBool,
 ) -> Result<AttemptView, DomainError> {
+    verify_within(env, run, epoch, command, cancel, Duration::MAX)
+}
+
+/// `verify` with the command's timeout also capped at `cap`.
+pub(crate) fn verify_within(
+    env: &Env,
+    run: &str,
+    epoch: u64,
+    command: &str,
+    cancel: &AtomicBool,
+    cap: Duration,
+) -> Result<AttemptView, DomainError> {
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
     let current = env.journal.read()?;
@@ -260,7 +289,8 @@ pub fn verify(
         return Err(RunError::IllegalMove.into());
     }
     let def = bundle.def(command)?;
-    let prepared = commands::prepare(def, &stage.id, &env.app.root).map_err(cmd_err)?;
+    let mut prepared = commands::prepare(def, &stage.id, &env.app.root).map_err(cmd_err)?;
+    prepared.timeout = prepared.timeout.min(cap);
     let pre = observe(env, &bundle.digest)?;
     let caller = Caller {
         owner: env.owner.clone(),
@@ -354,4 +384,4 @@ pub fn status(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
