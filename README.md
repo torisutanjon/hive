@@ -156,6 +156,51 @@ Everyone else runs the same command in their own project with the same URL. The 
 
 Each developer runs their own Hive. Hive pulls before every change and pushes after it. Reads pull at most every 30 s. If origin is unreachable (10 s connect timeout), writes are refused. Hive uses your own git SSH key and stores no GitHub credentials. At startup it exits if origin can't be reached.
 
+## Hive 2.0 onboarding (preview)
+
+The sections above describe v1. Hive 2.0 is a single binary, published as a pre-release for Linux x86_64 only. It needs `git` and `sh`; the installer also needs `curl` and `sha256sum`.
+
+### Install
+
+Download `install.sh` to a file, read it, then run it:
+
+```sh
+curl -fsSLO https://github.com/torisutanjon/hive/releases/download/<tag>/install.sh
+less install.sh
+sh install.sh --version <tag>
+```
+
+Never pipe `curl` into `sh`: the script redirects stdin to `/dev/null`, so in some shells (bash as `sh`, for example) a piped script stops there, exits 0 and silently installs nothing.
+
+It checks the binary against the release's `SHA256SUMS` and installs it to `~/.local/bin` (override with `HIVE_BIN_DIR`). To update, run it again with a newer tag. `sh install.sh --rollback` undoes the last update.
+
+### Maintainer
+
+In the app repo (an empty context repo is seeded):
+
+```sh
+hive init --project-key <KEY> --context-remote git@github.com:your-org/your-context.git
+git add .hive/project.yaml && git commit -m "add Hive project manifest"
+```
+
+`--branch` sets the context branch (default `main`).
+
+### Contributor
+
+In a clone of the app repo:
+
+```sh
+hive setup --dry-run                 # show the plan, change nothing
+hive setup                           # clone the context, then type yes to approve its bundle
+hive attach --agent claude-code      # or codex
+hive doctor                          # check prerequisites, trust and attach state
+hive detach                          # remove what attach added
+```
+
+`hive setup` asks for approval on the terminal and asks again when the bundle changes. Codex users trust the guard once with `/hooks` inside Codex. No MCP server is registered; agents read context with `hive read`.
+
+Hive never updates itself and installs no global hooks.
+
 ## Development
 
 To work on Hive itself, or to run it without the installer, set it up by hand. This needs yarn 1.
