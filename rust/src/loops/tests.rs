@@ -495,3 +495,42 @@ fn g6_stop_classes_never_retry() {
     assert_eq!(view.stopped, Some(stop));
     assert_eq!(view.invocations, 3);
 }
+
+#[test]
+fn g7_cancel_kills_tree_and_stops() {
+    let f = fix();
+    let v = begin(&f, "looping");
+    let executor = ["/bin/sh", "-c", "sleep 100 & echo $! > gc.pid; sleep 100"]
+        .map(String::from)
+        .to_vec();
+    let b = bind(&f, &say(PASS), &executor, &say(PASS)).unwrap();
+    let cancel = AtomicBool::new(false);
+    let pid_file = f.app_root.join("gc.pid");
+    let view = std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..500 {
+                let ready = std::fs::read_to_string(&pid_file)
+                    .is_ok_and(|t| t.trim().parse::<u32>().is_ok());
+                if ready {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        go(&f, &v.run, &b, &cancel).unwrap()
+    });
+    assert_eq!(view.stopped, Some(StopReason::Cancelled));
+    let ls = loop_state(&f, &v.run).unwrap();
+    assert_eq!(ls.dispatches.len(), 2, "no verifier after cancel");
+    let pgid = ls.dispatches[1].pgid.expect("executor pgid recorded");
+    let grandchild: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!agents::group_alive(pgid), "executor group survived");
+    assert!(gone(grandchild), "grandchild survived");
+    assert_eq!(go(&f, &v.run, &b, &cancel).unwrap(), view);
+    assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 2);
+}

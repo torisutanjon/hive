@@ -6,7 +6,7 @@ mod tests;
 
 use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::agents::{self, AgentReply, AgentRequest, Bindings, FailureClass, Role, Verdict};
@@ -83,6 +83,10 @@ impl Driver<'_> {
             limit,
             action: self.budgets.on_exhaustion,
         }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
     }
 
     /// The allowance that forbids one more dispatch, if any.
@@ -202,6 +206,9 @@ impl Driver<'_> {
             let iteration = ls.iterations + 1;
             let previous = last_failing_gates(&ls);
             for role in [Role::Planner, Role::Executor] {
+                if self.cancelled() {
+                    return self.stop(StopReason::Cancelled);
+                }
                 if let Some(limit) = self.spent(&ls) {
                     let reason = self.exhausted(limit);
                     return self.stop(reason);
@@ -219,6 +226,9 @@ impl Driver<'_> {
                 ls = loop_of(&state, self.run)?;
             }
 
+            if self.cancelled() {
+                return self.stop(StopReason::Cancelled);
+            }
             let mut failed = Vec::new();
             for gate in &self.stage.gates {
                 let attempt = runtime::verify(
@@ -228,11 +238,17 @@ impl Driver<'_> {
                     &gate.command,
                     self.cancel,
                 )?;
+                if attempt.outcome == Outcome::Cancelled {
+                    return self.stop(StopReason::Cancelled);
+                }
                 if !attempt.outcome.satisfies(gate.expect) {
                     failed.push(gate.command.clone());
                 }
             }
 
+            if self.cancelled() {
+                return self.stop(StopReason::Cancelled);
+            }
             if let Some(limit) = self.spent(&ls) {
                 let reason = self.exhausted(limit);
                 return self.stop(reason);
@@ -307,6 +323,9 @@ fn classify(role: Role, d: &Dispatched) -> Step {
     let ambiguous = Step::Stop(StopReason::Failure {
         class: FailureClass::Ambiguous,
     });
+    if d.outcome == Outcome::Cancelled {
+        return Step::Stop(StopReason::Cancelled);
+    }
     if d.outcome == Outcome::TimedOut && d.by_budget {
         return Step::Stop(StopReason::Exhausted {
             limit: Limit::MaxDurationSeconds,
