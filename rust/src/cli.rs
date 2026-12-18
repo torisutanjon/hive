@@ -1,10 +1,12 @@
 use std::ffi::OsString;
-use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::fs::File;
+use std::io::{BufReader, ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 
 use clap::{ArgGroup, Parser, Subcommand};
 
+use crate::config;
 use crate::domain::{
     self, Author, DeleteRequest, DomainError, Project, ReadRequest, WriteRequest, WriteResult,
 };
@@ -12,7 +14,7 @@ use crate::hooks::attach::{self, AttachInputs, Verb};
 use crate::hooks::{self, Reply};
 use crate::journal::Journal;
 use crate::machine::{Move, TicketStatus};
-use crate::onboard::{self, InitArgs};
+use crate::onboard::{self, InitArgs, Tty};
 use crate::runtime::{self, Env, RunView};
 use crate::security::{TrustError, TrustReceipt};
 use crate::serve;
@@ -180,7 +182,8 @@ pub fn run() -> ExitCode {
             context_remote,
             branch,
         }),
-        Command::Setup { .. } | Command::Doctor => Err("not available yet".into()),
+        Command::Setup { dry_run } => setup_cli(dry_run),
+        Command::Doctor => Err("not available yet".into()),
         command => execute(command),
     };
     match result {
@@ -293,10 +296,72 @@ pub(crate) fn context_dir(raw: Option<OsString>) -> Result<PathBuf, &'static str
         .map_err(|_| "HIVE_CONTEXT_DIR: cannot access directory")
 }
 
+/// `HIVE_CONTEXT_DIR`, else `~/.hive/contexts/<project_id>`; not checked.
+fn context_path(project_id: Option<&str>) -> Result<PathBuf, String> {
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(dir) = var("HIVE_CONTEXT_DIR") {
+        return Ok(dir.into());
+    }
+    project_id
+        .zip(var("HOME"))
+        .map(|(id, home)| onboard::default_ctx(Path::new(&home), id))
+        .ok_or_else(|| "HIVE_CONTEXT_DIR: required".into())
+}
+
+/// The checked root for commands that need an existing clone.
+fn ctx_root() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("HIVE_CONTEXT_DIR").filter(|d| !d.is_empty()) {
+        return Ok(context_dir(Some(dir))?);
+    }
+    let id = app_manifest().ok().map(|(_, m)| m.project_id);
+    let path = context_path(id.as_deref())?;
+    if !path.is_dir() {
+        return Err("no context clone; run hive setup".into());
+    }
+    Ok(context_dir(Some(path.into_os_string()))?)
+}
+
+fn app_manifest() -> Result<(PathBuf, config::Manifest), String> {
+    let root = storage::app_toplevel(Path::new("."))
+        .map_err(|e| text(e.into()))?
+        .ok_or("not inside a git repository")?;
+    let manifest = config::load(&root.join(".hive/project.yaml"))
+        .map_err(|e| e.strip_root(&root).to_string())?;
+    Ok((root, manifest))
+}
+
+/// The controlling terminal, the only place an approval is read from.
+fn open_tty() -> Option<(BufReader<File>, File)> {
+    let tty = File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let out = tty.try_clone().ok()?;
+    Some((BufReader::new(tty), out))
+}
+
+fn setup_cli(dry_run: bool) -> Result<(), String> {
+    let (app_root, manifest) = app_manifest()?;
+    let site = onboard::Site {
+        app_root,
+        ctx_path: context_path(Some(&manifest.project_id))?,
+        state_dir: state_dir()?,
+    };
+    let mut tty = if dry_run { None } else { open_tty() };
+    let tty = tty.as_mut().map(|(input, output)| Tty { input, output });
+    let lines = onboard::setup(&site, &manifest, dry_run, tty).map_err(text)?;
+    let mut stdout = std::io::stdout();
+    lines
+        .iter()
+        .try_for_each(|line| writeln!(stdout, "{line}"))
+        .map_err(|_| "cannot write to stdout".into())
+}
+
 fn context_repo() -> Result<ContextRepo, String> {
     let git = Git {
         program: "git".into(),
-        root: context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))?,
+        root: ctx_root()?,
     };
     ContextRepo::new(git).map_err(|e| text(e.into()))
 }
@@ -369,12 +434,11 @@ fn hook_reply(adapter: &str, context: Option<PathBuf>) -> Reply {
 }
 
 fn hook_site(context: Option<PathBuf>) -> Result<hooks::Site, DomainError> {
-    let ctx_root = context_dir(
-        context
-            .map(PathBuf::into_os_string)
-            .or_else(|| std::env::var_os("HIVE_CONTEXT_DIR")),
-    )
-    .map_err(|e| DomainError::Context(e.into()))?;
+    let ctx_root = match context {
+        Some(dir) => context_dir(Some(dir.into_os_string())).map_err(String::from),
+        None => ctx_root(),
+    }
+    .map_err(DomainError::Context)?;
     let ctx = ContextRepo::new(Git {
         program: "git".into(),
         root: ctx_root.clone(),
@@ -409,7 +473,7 @@ fn attach_cli(agent: Option<&str>, verb: Verb) -> Result<(), String> {
 }
 
 fn attach_inputs(adapter: hooks::Adapter) -> Result<AttachInputs, String> {
-    let ctx_root = context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))?;
+    let ctx_root = ctx_root()?;
     let app_root = storage::app_toplevel(Path::new("."))
         .map_err(|e| text(e.into()))?
         .ok_or("not inside a git repository")?;
@@ -441,7 +505,7 @@ fn run_command(command: RunCommand) -> Result<(), String> {
     let receipt = receipt
         .as_ref()
         .ok_or_else(|| text(TrustError::Missing.into()))?;
-    let ctx_root = context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))?;
+    let ctx_root = ctx_root()?;
     let repo = ContextRepo::new(Git {
         program: "git".into(),
         root: ctx_root.clone(),

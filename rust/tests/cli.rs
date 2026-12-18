@@ -5,6 +5,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::SystemTime;
 
 const ID: &str = "8caa9d62-963a-4d9b-8f13-16b7f10c7b80";
+const REMOTE: &str = "git@github.com:example/app-context.git";
+const MANIFEST: &str = "schema_version: 2\nproject_id: 8caa9d62-963a-4d9b-8f13-16b7f10c7b80\nproject_key: APP\ncontext:\n  remote: git@github.com:example/app-context.git\n  branch: main\nruntime:\n  minimum_version: 2.0.0\nworkflow:\n  profile: standard\n  policy_ref: policy/PROJECT.md\n";
 
 /// Keeps the developer's own git config and environment out of every child.
 fn isolated(command: &mut Command, home: &Path) {
@@ -73,6 +75,14 @@ impl Fixture {
     fn manifest(&self, text: &str) {
         fs::create_dir_all(self.app.join(".hive")).expect("mkdir");
         fs::write(self.app.join(".hive/project.yaml"), text).expect("manifest");
+    }
+
+    /// Maps REMOTE to the local bare origin, and points the context's origin at REMOTE.
+    fn ssh_origin(&self) {
+        let origin = self.tmp.path().join("origin.git");
+        let mapping = format!("url.{}.insteadOf", origin.display());
+        self.git(self.tmp.path(), &["config", "--global", &mapping, REMOTE]);
+        self.git(&self.context, &["remote", "set-url", "origin", REMOTE]);
     }
 
     /// Both heads and the worktree status.
@@ -214,6 +224,25 @@ fn g2_init_then_commit_and_load() {
     }
     let err = fails(run(init(), ""));
     assert!(err.contains(".hive already exists"), "{err}");
+}
+
+#[test]
+fn g3_setup_without_tty_refuses() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    f.ssh_origin();
+    let state = f.tmp.path().join("state");
+    let mut command = Command::new("/usr/bin/setsid");
+    command
+        .args(["-w", env!("CARGO_BIN_EXE_hive"), "setup"])
+        .current_dir(&f.app);
+    isolated(&mut command, f.tmp.path());
+    command
+        .env("HIVE_CONTEXT_DIR", &f.context)
+        .env("HIVE_STATE_DIR", &state);
+    let err = fails(run(command, ""));
+    assert!(err.contains("approval needs a terminal"), "{err}");
+    assert!(!state.join("trust").exists());
 }
 
 #[test]

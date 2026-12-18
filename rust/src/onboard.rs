@@ -1,12 +1,16 @@
 //! `hive init`, `hive setup`, `hive doctor` (HIVE-030).
 
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::config;
+use crate::commands;
+use crate::config::{self, Manifest};
+use crate::context::{bundle_digest, bundle_snapshot};
 use crate::domain::{DomainError, context};
-use crate::storage::Git;
+use crate::hooks::{self, Builtin, Mode};
+use crate::security::{self, Receipt};
+use crate::storage::{ContextRepo, Git};
 
 const SEED: [(&str, &[u8]); 10] = [
     ("AGENTS.md", include_bytes!("../seed/AGENTS.md")),
@@ -152,6 +156,189 @@ pub fn init(
         .map_err(|_| DomainError::Internal)?;
     lines.push("wrote .hive/project.yaml".into());
     lines.push("next: git add .hive/project.yaml && git commit".into());
+    Ok(lines)
+}
+
+pub struct Site {
+    /// Read by the clone and exclude steps (Goal 5).
+    #[allow(dead_code)]
+    pub app_root: PathBuf,
+    pub ctx_path: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+pub struct Tty<'a> {
+    pub input: &'a mut dyn BufRead,
+    pub output: &'a mut dyn Write,
+}
+
+pub struct Bundle {
+    pub hash: String,
+    pub commands: Vec<String>,
+    pub hooks: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Trust {
+    Reused,
+    Approved,
+}
+
+pub fn inspect(ctx: &ContextRepo) -> Result<Bundle, DomainError> {
+    let snapshot = bundle_snapshot(ctx)?;
+    let hash = bundle_digest(&snapshot);
+    let commands = snapshot
+        .iter()
+        .filter_map(|(path, _)| path.strip_prefix("commands/")?.strip_suffix(".yaml"))
+        .map(|id| match commands::load_in(&snapshot, id) {
+            Ok(d) => format!("{id}: {} {}", d.executable, d.argv.join(" ")),
+            Err(_) => format!("{id}: invalid"),
+        })
+        .collect();
+    let policy = hooks::load_policy(&snapshot).map_err(|e| DomainError::Context(e.to_string()))?;
+    let mode = match policy.mode {
+        Mode::Strict => "mode strict",
+        Mode::Advisory => "mode advisory",
+    };
+    let mut handlers = vec![mode.to_string()];
+    for h in policy.handlers {
+        let action = match (h.builtin, h.command) {
+            (Some(Builtin::GuardTool), _) => "builtin guard_tool".to_string(),
+            (None, command) => format!("command {}", command.unwrap_or_default()),
+        };
+        let blocking = if h.blocking { " (blocking)" } else { "" };
+        handlers.push(format!("{}: {action}{blocking}", h.id));
+    }
+    Ok(Bundle {
+        hash,
+        commands,
+        hooks: handlers,
+    })
+}
+
+/// Context text must not move the cursor or reorder what the approver reads.
+fn printable(line: &str) -> String {
+    line.chars()
+        .map(|c| match c {
+            ' '..='~' => c.to_string(),
+            _ => c.escape_default().to_string(),
+        })
+        .collect()
+}
+
+pub fn show(m: &Manifest, b: &Bundle) -> Vec<String> {
+    let remote = &m.context.remote;
+    let mut lines = vec![
+        format!("project: {} {}", m.project_key, m.project_id),
+        format!("context: {remote} ({})", m.context.branch),
+        format!("bundle: {}", b.hash),
+    ];
+    if b.commands.is_empty() {
+        lines.push("commands: none".into());
+    }
+    lines.extend(b.commands.iter().map(|c| format!("command {c}")));
+    lines.extend(b.hooks.iter().map(|h| format!("hook {h}")));
+    lines.push(format!(
+        "endpoints: context {remote}; no MCP server is registered"
+    ));
+    lines.push("global hooks: none proposed".into());
+    lines.iter().map(|line| printable(line)).collect()
+}
+
+fn receipt_of(m: &Manifest, b: &Bundle) -> Receipt {
+    Receipt {
+        project_id: m.project_id.clone(),
+        context_remote: m.context.remote.clone(),
+        context_branch: m.context.branch.clone(),
+        bundle_hash: b.hash.clone(),
+    }
+}
+
+/// A matching receipt is reused; anything else needs a `yes` typed on the terminal.
+pub fn trust(
+    state_dir: &Path,
+    m: &Manifest,
+    b: &Bundle,
+    tty: Option<Tty>,
+) -> Result<Trust, DomainError> {
+    let want = receipt_of(m, b);
+    if security::load_receipt(state_dir, &m.project_id)?.as_ref() == Some(&want) {
+        return Ok(Trust::Reused);
+    }
+    let tty = tty.ok_or_else(|| context("approval needs a terminal; run hive setup in one"))?;
+    for line in show(m, b) {
+        writeln!(tty.output, "{line}").map_err(|_| DomainError::Internal)?;
+    }
+    write!(tty.output, "approve this bundle? type yes: ")
+        .and_then(|()| tty.output.flush())
+        .map_err(|_| DomainError::Internal)?;
+    let mut answer = String::new();
+    let read = tty.input.take(64).read_line(&mut answer);
+    if read.is_err() || answer.trim() != "yes" {
+        return Err(context("not approved; nothing was trusted"));
+    }
+    security::save_receipt(state_dir, &want)?;
+    Ok(Trust::Approved)
+}
+
+/// How the clone differs from what the manifest names.
+fn conflicts(git: &Git, m: &Manifest) -> Result<Vec<String>, DomainError> {
+    let mut found = Vec::new();
+    // The configured value: `remote get-url` would apply insteadOf.
+    let origin = git.call(&["config", "--get", "remote.origin.url"])?;
+    if origin.stdout.strip_suffix(b"\n") != Some(m.context.remote.as_bytes()) {
+        found.push("context origin is not the manifest's remote".into());
+    }
+    let head = git.call(&["symbolic-ref", "--short", "HEAD"])?;
+    if head.stdout.strip_suffix(b"\n") != Some(m.context.branch.as_bytes()) {
+        found.push(printable(&format!(
+            "context branch is not {}",
+            m.context.branch
+        )));
+    }
+    Ok(found)
+}
+
+pub fn setup(
+    site: &Site,
+    m: &Manifest,
+    dry_run: bool,
+    tty: Option<Tty>,
+) -> Result<Vec<String>, DomainError> {
+    let mut lines = Vec::new();
+    if !site.ctx_path.join(".git").exists() {
+        return Err(context("no context clone; run hive setup"));
+    }
+    let git = || Git {
+        program: "git".into(),
+        root: site.ctx_path.clone(),
+    };
+    let ctx = ContextRepo::new(git())?;
+    for conflict in conflicts(&git(), m)? {
+        if !dry_run {
+            return Err(DomainError::Context(format!(
+                "{conflict}; fix it, then retry"
+            )));
+        }
+        lines.push(format!("conflict: {conflict}"));
+    }
+    let bundle = inspect(&ctx)?;
+    if dry_run {
+        lines.extend(show(m, &bundle));
+        let matches =
+            security::load_receipt(&site.state_dir, &m.project_id)? == Some(receipt_of(m, &bundle));
+        lines.push(if matches {
+            "trust: receipt matches; would reuse".into()
+        } else {
+            "trust: would ask for approval".into()
+        });
+        return Ok(lines);
+    }
+    lines.push(match trust(&site.state_dir, m, &bundle, tty)? {
+        Trust::Reused => "trust: reused".into(),
+        Trust::Approved => "trust: approved".into(),
+    });
+    lines.push("next: hive attach --agent claude-code (or codex)".into());
     Ok(lines)
 }
 

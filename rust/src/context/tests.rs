@@ -222,6 +222,26 @@ fn bounds_record_limit() {
 }
 
 #[test]
+fn g3_read_record_fifo_is_not_a_file() {
+    let (dir, repo) = fixture("valid");
+    std::fs::create_dir_all(dir.path().join("specs")).unwrap();
+    let fifo = dir.path().join("specs/f.md");
+    let status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read(&repo, "specs/f.md").map(|_| ()));
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("read must not block on a FIFO");
+    assert_eq!(result.unwrap_err().to_string(), "not a file");
+}
+
+#[test]
 fn bounds_page_limit() {
     let (dir, repo) = fixture("valid");
     fifty_one(dir.path());
