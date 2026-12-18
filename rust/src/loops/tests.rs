@@ -1,9 +1,11 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use super::*;
 use crate::agents::{ADAPTERS_FILE, AgentError, load_bindings};
-use crate::machine::LoopState;
+use crate::context::OnExhaustion;
+use crate::machine::{Limit, LoopState};
 use crate::runtime::tests::{Fix, begin, env, fix, good_receipt, now};
 
 const PASS: &str = r#"{"schema_version":1,"verdict":"pass"}"#;
@@ -140,4 +142,72 @@ fn g2_mock_run_succeeds_on_second_iteration() {
 
     assert_eq!(go(&f, &v.run, &b, &cancel).unwrap(), view);
     assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 6);
+}
+
+const LOOP_LINE: &str = "loop: {max_iterations: 3, max_duration_seconds: 60, max_agent_invocations: 9, no_progress_limit: 3, on_exhaustion: require_human}";
+
+/// Runs the looping workflow with `policy` (verifier always FAIL) and the given executor.
+fn limited(policy: &str, executor: &[String]) -> (Fix, String, Result<LoopView, DomainError>) {
+    let f = fix();
+    let path = f.ctx_root.join("workflows/looping/workflow.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    assert!(yaml.contains(LOOP_LINE));
+    let loop_line = format!("loop: {{{policy}, on_exhaustion: require_human}}");
+    std::fs::write(&path, yaml.replace(LOOP_LINE, &loop_line)).unwrap();
+    let v = begin(&f, "looping");
+    let b = bind(&f, &say(PASS), executor, &say(FAIL)).unwrap();
+    let r = go(&f, &v.run, &b, &AtomicBool::new(false));
+    (f, v.run, r)
+}
+
+fn gone(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(s) => s.contains(") Z"),
+    }
+}
+
+#[test]
+fn g3_each_limit_records_require_human() {
+    let exhausted = |limit| StopReason::Exhausted {
+        limit,
+        action: OnExhaustion::RequireHuman,
+    };
+
+    let (_, _, r) = limited(
+        "max_iterations: 2, max_duration_seconds: 60, max_agent_invocations: 150, no_progress_limit: 50",
+        &say(PASS),
+    );
+    let view = r.unwrap();
+    assert_eq!(view.stopped, Some(exhausted(Limit::MaxIterations)));
+    assert_eq!((view.iterations, view.invocations), (2, 6));
+
+    let (_, _, r) = limited(
+        "max_iterations: 3, max_duration_seconds: 60, max_agent_invocations: 4, no_progress_limit: 3",
+        &say(PASS),
+    );
+    let view = r.unwrap();
+    assert_eq!(view.stopped, Some(exhausted(Limit::MaxAgentInvocations)));
+    assert_eq!(view.invocations, 4);
+
+    let sleeper = ["/bin/sh", "-c", "sleep 100 & echo $! > gc.pid; sleep 100"].map(String::from);
+    let started = Instant::now();
+    let (f, run, r) = limited(
+        "max_iterations: 3, max_duration_seconds: 1, max_agent_invocations: 9, no_progress_limit: 3",
+        &sleeper,
+    );
+    let view = r.unwrap();
+    assert_eq!(view.stopped, Some(exhausted(Limit::MaxDurationSeconds)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let pgid = loop_state(&f, &run).unwrap().dispatches[1].pgid.unwrap();
+    let pid: u32 = std::fs::read_to_string(f.app_root.join("gc.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(gone(pgid) && gone(pid)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gone(pgid) && gone(pid), "executor group survived");
 }

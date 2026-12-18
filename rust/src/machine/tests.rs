@@ -1037,3 +1037,66 @@ fn g2_loop_guard_and_admit() {
     assert_eq!(guarded(&s, &me(), 10), Err(RunError::NotActive));
     assert_eq!(admit(&s, &me(), 10), Err(RunError::NotActive));
 }
+
+#[test]
+fn g3_apply_refuses_intent_beyond_allowance() {
+    let policy = |max_iterations, max_agent_invocations| LoopPolicy {
+        max_iterations,
+        max_duration_seconds: 60,
+        max_agent_invocations,
+        no_progress_limit: 2,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let started = |budgets| Event::LoopStarted {
+        run: "r1".into(),
+        epoch: 2,
+        budgets,
+        worktree: "w".into(),
+    };
+    let intent = |inv, role, iteration| Event::DispatchIntent {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        role,
+        iteration,
+        binding_hash: "h".into(),
+    };
+    let launched = |inv| Event::DispatchLaunched {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        pgid: 7,
+    };
+    let finish = |inv| Event::DispatchFinished {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        outcome: Outcome::Passed,
+        class: None,
+        failing_gates: vec![],
+        elapsed_ms: 5,
+        fingerprint: None,
+    };
+
+    let (mut s, _) = fixture("04-implement");
+    s.apply(&started(policy(3, 1))).unwrap();
+    s.apply(&intent(0, Role::Planner, 1)).unwrap();
+    s.apply(&launched(0)).unwrap();
+    s.apply(&finish(0)).unwrap();
+    assert_eq!(
+        s.apply(&intent(1, Role::Executor, 1)),
+        Err(RunError::Corrupt)
+    );
+
+    let (mut s, _) = fixture("04-implement");
+    s.apply(&started(policy(1, 12))).unwrap();
+    for (inv, role) in [(0, Role::Planner), (1, Role::Executor), (2, Role::Verifier)] {
+        s.apply(&intent(inv, role, 1)).unwrap();
+        s.apply(&launched(inv)).unwrap();
+        s.apply(&finish(inv)).unwrap();
+    }
+    assert_eq!(
+        s.apply(&intent(3, Role::Planner, 2)),
+        Err(RunError::Corrupt)
+    );
+}

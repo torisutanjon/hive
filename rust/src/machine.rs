@@ -493,8 +493,10 @@ impl State {
             } => {
                 let ls = self.loop_mut(run, *epoch)?;
                 guard(ls.stopped.is_none() && ls.open().is_none() && *inv == ls.invocations())?;
+                guard(ls.invocations() < u64::from(ls.budgets.max_agent_invocations))?;
                 match role {
                     Role::Planner => {
+                        guard(ls.iterations < ls.budgets.max_iterations)?;
                         guard(ls.iterations.checked_add(1) == Some(*iteration))?;
                         ls.iterations = *iteration;
                     }

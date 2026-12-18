@@ -7,13 +7,13 @@ mod tests;
 use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::agents::{self, AgentReply, AgentRequest, Bindings, FailureClass, Role, Verdict};
 use crate::commands::{self, Outcome, Prepared};
-use crate::context::{self, LoopPolicy, Stage};
+use crate::context::{self, LoopPolicy, OnExhaustion, Stage};
 use crate::domain::{self, DomainError};
-use crate::machine::{self, Caller, Event, LoopState, RunError, State, StopReason};
+use crate::machine::{self, Caller, Event, Limit, LoopState, RunError, State, StopReason};
 use crate::runtime::{self, Env};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +76,21 @@ impl Driver<'_> {
             .saturating_sub(used)
     }
 
+    fn exhausted(&self, limit: Limit) -> StopReason {
+        StopReason::Exhausted {
+            limit,
+            action: self.budgets.on_exhaustion,
+        }
+    }
+
+    /// The allowance that forbids one more dispatch, if any.
+    fn spent(&self, ls: &LoopState) -> Option<Limit> {
+        if ls.invocations() >= u64::from(self.budgets.max_agent_invocations) {
+            return Some(Limit::MaxAgentInvocations);
+        }
+        (self.remaining_ms(ls) == 0).then_some(Limit::MaxDurationSeconds)
+    }
+
     fn stop(&mut self, reason: StopReason) -> Result<LoopView, DomainError> {
         let event = Event::LoopStopped {
             run: self.run.into(),
@@ -118,6 +133,9 @@ impl Driver<'_> {
             failing_gates: gates,
         };
         binding.stdin = Some(serde_json::to_vec(&request).map_err(|_| DomainError::Internal)?);
+        let remaining = Duration::from_millis(self.remaining_ms(ls));
+        let by_budget = remaining < binding.timeout;
+        binding.timeout = binding.timeout.min(remaining);
         let result = commands::execute_with(&binding, self.cancel, &mut |pgid| {
             let launched = Event::DispatchLaunched {
                 run: self.run.into(),
@@ -140,7 +158,7 @@ impl Driver<'_> {
             inv,
             outcome: result.outcome,
             reply,
-            by_budget: false,
+            by_budget,
         })
     }
 
@@ -167,9 +185,17 @@ impl Driver<'_> {
     /// Runs iterations until a stop is recorded.
     fn drive(&mut self, mut ls: LoopState) -> Result<LoopView, DomainError> {
         loop {
+            if ls.iterations >= self.budgets.max_iterations {
+                let reason = self.exhausted(Limit::MaxIterations);
+                return self.stop(reason);
+            }
             let iteration = ls.iterations + 1;
             let previous = last_failing_gates(&ls);
             for role in [Role::Planner, Role::Executor] {
+                if let Some(limit) = self.spent(&ls) {
+                    let reason = self.exhausted(limit);
+                    return self.stop(reason);
+                }
                 let d = self.dispatch(&ls, role, iteration, &previous)?;
                 let (class, reason) = match classify(role, &d) {
                     Step::Continue => (None, None),
@@ -197,6 +223,10 @@ impl Driver<'_> {
                 }
             }
 
+            if let Some(limit) = self.spent(&ls) {
+                let reason = self.exhausted(limit);
+                return self.stop(reason);
+            }
             let d = self.dispatch(&ls, Role::Verifier, iteration, &failed)?;
             let step = classify(Role::Verifier, &d);
             let reply_ids = d.reply.iter().flat_map(|r| &r.failing_gates);
@@ -248,6 +278,12 @@ fn classify(role: Role, d: &Dispatched) -> Step {
     let ambiguous = Step::Stop(StopReason::Failure {
         class: FailureClass::Ambiguous,
     });
+    if d.outcome == Outcome::TimedOut && d.by_budget {
+        return Step::Stop(StopReason::Exhausted {
+            limit: Limit::MaxDurationSeconds,
+            action: OnExhaustion::RequireHuman,
+        });
+    }
     let Some(reply) = d.reply.as_ref().filter(|_| d.outcome == Outcome::Passed) else {
         return ambiguous;
     };
