@@ -875,3 +875,102 @@ fn start_attempt_refuses_a_stale_revision() {
         );
     }
 }
+
+#[test]
+fn g2_apply_loop_events() {
+    let budgets = LoopPolicy {
+        max_iterations: 3,
+        max_duration_seconds: 60,
+        max_agent_invocations: 12,
+        no_progress_limit: 2,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let started = |run: &str, epoch| Event::LoopStarted {
+        run: run.into(),
+        epoch,
+        budgets,
+        worktree: "w".into(),
+    };
+    let intent = |inv, role, iteration| Event::DispatchIntent {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        role,
+        iteration,
+        binding_hash: "h".into(),
+    };
+    let launched = |inv| Event::DispatchLaunched {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        pgid: 7,
+    };
+    let finish = |inv| Event::DispatchFinished {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        outcome: Outcome::Passed,
+        class: None,
+        failing_gates: vec![],
+        elapsed_ms: 5,
+        fingerprint: None,
+    };
+    let stop = |reason| Event::LoopStopped {
+        run: "r1".into(),
+        epoch: 2,
+        reason,
+        elapsed_ms: 3,
+    };
+    let bad = |s: &State, e: Event| {
+        let mut after = s.clone();
+        assert_eq!(after.apply(&e), Err(RunError::Corrupt), "{e:?}");
+        assert_eq!(&after, s, "{e:?}");
+    };
+    let ok = |s: &mut State, e: Event| assert_eq!(s.apply(&e), Ok(()), "{e:?}");
+
+    let (mut s, _) = fixture("04-implement");
+    bad(&s, started("nope", 2));
+    bad(&s, started("r1", 1));
+    bad(&s, intent(0, Role::Planner, 1));
+    bad(&s, stop(StopReason::Cancelled));
+    let mut blocked = s.clone();
+    run_mut(&mut blocked).status = R::Blocked;
+    bad(&blocked, started("r1", 2));
+
+    ok(&mut s, started("r1", 2));
+    bad(&s, started("r1", 2));
+    bad(&s, intent(1, Role::Planner, 1));
+    bad(&s, intent(0, Role::Planner, 2));
+    bad(&s, intent(0, Role::Executor, 1));
+    bad(&s, intent(0, Role::Verifier, 0));
+    bad(&s, launched(0));
+    bad(&s, finish(0));
+
+    ok(&mut s, intent(0, Role::Planner, 1));
+    bad(&s, intent(1, Role::Executor, 1));
+    bad(&s, launched(1));
+    bad(&s, finish(1));
+    bad(&s, stop(StopReason::Cancelled));
+    bad(&s, stop(StopReason::Unresolved { inv: 1 }));
+    ok(&mut s, launched(0));
+    bad(&s, launched(0));
+    ok(&mut s, finish(0));
+    bad(&s, finish(0));
+    bad(&s, stop(StopReason::Unresolved { inv: 0 }));
+    bad(&s, intent(1, Role::Executor, 2));
+    ok(&mut s, intent(1, Role::Executor, 1));
+
+    let mut unresolved = s.clone();
+    ok(&mut unresolved, stop(StopReason::Unresolved { inv: 1 }));
+
+    ok(&mut s, finish(1));
+    ok(&mut s, stop(StopReason::Succeeded));
+    bad(&s, stop(StopReason::Succeeded));
+    bad(&s, intent(2, Role::Verifier, 1));
+
+    let ls = run_mut(&mut s).loop_state.clone().unwrap();
+    assert_eq!((ls.iterations, ls.invocations(), ls.active_ms), (1, 2, 13));
+    assert_eq!(ls.dispatches[0].pgid, Some(7));
+    assert!(ls.open().is_none());
+    assert_eq!(ls.stopped, Some(StopReason::Succeeded));
+}

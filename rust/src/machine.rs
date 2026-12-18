@@ -464,12 +464,98 @@ impl State {
                 guard(approval.workflow == r.workflow)?;
                 r.approvals.push(approval.clone());
             }
-            // Refused until the apply rules land (HIVE-029 task 2.2).
-            Event::LoopStarted { .. }
-            | Event::DispatchIntent { .. }
-            | Event::DispatchLaunched { .. }
-            | Event::DispatchFinished { .. }
-            | Event::LoopStopped { .. } => return Err(RunError::Corrupt),
+            Event::LoopStarted {
+                run,
+                epoch,
+                budgets,
+                worktree,
+            } => {
+                let r = self.loop_run(run, *epoch)?;
+                guard(r.loop_state.is_none())?;
+                r.loop_state = Some(LoopState {
+                    budgets: *budgets,
+                    worktree: worktree.clone(),
+                    iterations: 0,
+                    active_ms: 0,
+                    streak: 0,
+                    last_fingerprint: None,
+                    dispatches: Vec::new(),
+                    stopped: None,
+                });
+            }
+            Event::DispatchIntent {
+                run,
+                epoch,
+                inv,
+                role,
+                iteration,
+                binding_hash,
+            } => {
+                let ls = self.loop_mut(run, *epoch)?;
+                guard(ls.stopped.is_none() && ls.open().is_none() && *inv == ls.invocations())?;
+                match role {
+                    Role::Planner => {
+                        guard(ls.iterations.checked_add(1) == Some(*iteration))?;
+                        ls.iterations = *iteration;
+                    }
+                    Role::Executor | Role::Verifier => {
+                        guard(ls.iterations >= 1 && *iteration == ls.iterations)?;
+                    }
+                }
+                ls.dispatches.push(Dispatch {
+                    inv: *inv,
+                    role: *role,
+                    iteration: *iteration,
+                    binding_hash: binding_hash.clone(),
+                    pgid: None,
+                    finished: None,
+                });
+            }
+            Event::DispatchLaunched {
+                run,
+                epoch,
+                inv,
+                pgid,
+            } => {
+                let d = open_mut(self.loop_mut(run, *epoch)?, *inv)?;
+                guard(d.pgid.is_none())?;
+                d.pgid = Some(*pgid);
+            }
+            Event::DispatchFinished {
+                run,
+                epoch,
+                inv,
+                outcome,
+                class,
+                failing_gates,
+                elapsed_ms,
+                fingerprint: _, // streak lands with HIVE-029 Goal 4
+            } => {
+                let ls = self.loop_mut(run, *epoch)?;
+                open_mut(ls, *inv)?.finished = Some(DispatchEnd {
+                    outcome: outcome.clone(),
+                    class: *class,
+                    failing_gates: failing_gates.clone(),
+                    elapsed_ms: *elapsed_ms,
+                });
+                ls.active_ms = ls.active_ms.saturating_add(*elapsed_ms);
+            }
+            Event::LoopStopped {
+                run,
+                epoch,
+                reason,
+                elapsed_ms,
+            } => {
+                let ls = self.loop_mut(run, *epoch)?;
+                guard(ls.stopped.is_none())?;
+                let open = ls.open().map(|d| d.inv);
+                match reason {
+                    StopReason::Unresolved { inv } => guard(open == Some(*inv))?,
+                    _ => guard(open.is_none())?,
+                }
+                ls.active_ms = ls.active_ms.saturating_add(*elapsed_ms);
+                ls.stopped = Some(reason.clone());
+            }
         }
         Ok(())
     }
@@ -477,6 +563,26 @@ impl State {
     fn run_mut(&mut self, run: &str) -> Result<&mut RunState, RunError> {
         self.runs.get_mut(run).ok_or(RunError::Corrupt)
     }
+
+    /// The run a loop event may touch: active, at the event's lease epoch.
+    fn loop_run(&mut self, run: &str, epoch: u64) -> Result<&mut RunState, RunError> {
+        let r = self.run_mut(run)?;
+        guard(r.status == RunStatus::Active && epoch == r.lease.epoch)?;
+        Ok(r)
+    }
+
+    fn loop_mut(&mut self, run: &str, epoch: u64) -> Result<&mut LoopState, RunError> {
+        let r = self.loop_run(run, epoch)?;
+        r.loop_state.as_mut().ok_or(RunError::Corrupt)
+    }
+}
+
+/// The unfinished last dispatch, if it is `inv`.
+fn open_mut(ls: &mut LoopState, inv: u64) -> Result<&mut Dispatch, RunError> {
+    ls.dispatches
+        .last_mut()
+        .filter(|d| d.finished.is_none() && d.inv == inv)
+        .ok_or(RunError::Corrupt)
 }
 
 fn guard(ok: bool) -> Result<(), RunError> {
