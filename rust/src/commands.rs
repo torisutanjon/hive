@@ -277,8 +277,16 @@ fn result(
     }
 }
 
+pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
+    execute_with(p, cancel, &mut |_| true)
+}
+
 #[cfg(not(unix))]
-pub fn execute(p: &Prepared, _cancel: &AtomicBool) -> RunResult {
+pub fn execute_with(
+    p: &Prepared,
+    _cancel: &AtomicBool,
+    _on_spawn: &mut dyn FnMut(u32) -> bool,
+) -> RunResult {
     result(p, Outcome::SpawnFailed, Vec::new(), Vec::new(), false)
 }
 
@@ -308,8 +316,13 @@ fn leader_exited(pid: u32) -> bool {
     !matches!(waitid(WaitId::Pid(pid), opts), Ok(None))
 }
 
+/// `on_spawn(pid)` runs once right after spawn (pid == pgid); `false` stops the group like `cancel`.
 #[cfg(unix)]
-pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
+pub fn execute_with(
+    p: &Prepared,
+    cancel: &AtomicBool,
+    on_spawn: &mut dyn FnMut(u32) -> bool,
+) -> RunResult {
     use rustix::process::Signal;
     use std::io::Write;
     use std::os::unix::process::CommandExt;
@@ -358,13 +371,17 @@ pub fn execute(p: &Prepared, cancel: &AtomicBool) -> RunResult {
     }
 
     let pid = child.id();
+    let keep = on_spawn(pid);
     let deadline = Instant::now() + p.timeout;
     let mut forced = None;
     while forced.is_none() {
         if leader_exited(pid) {
             break;
         }
-        forced = match (cancel.load(Ordering::SeqCst), Instant::now() >= deadline) {
+        forced = match (
+            cancel.load(Ordering::SeqCst) || !keep,
+            Instant::now() >= deadline,
+        ) {
             (true, _) => Some(Outcome::Cancelled),
             (false, true) => Some(Outcome::TimedOut),
             (false, false) => None,
