@@ -1100,3 +1100,63 @@ fn g3_apply_refuses_intent_beyond_allowance() {
         Err(RunError::Corrupt)
     );
 }
+
+#[test]
+fn g4_streak_resets_on_change() {
+    let budgets = LoopPolicy {
+        max_iterations: 9,
+        max_duration_seconds: 60,
+        max_agent_invocations: 150,
+        no_progress_limit: 9,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let (mut s, _) = fixture("04-implement");
+    s.apply(&Event::LoopStarted {
+        run: "r1".into(),
+        epoch: 2,
+        budgets,
+        worktree: "w".into(),
+    })
+    .unwrap();
+    let mut inv = 0;
+    let mut round = |s: &mut State, iteration: u32, fp: &str| {
+        for role in [Role::Planner, Role::Executor, Role::Verifier] {
+            let fingerprint = (role == Role::Verifier).then(|| fp.to_string());
+            let events = [
+                Event::DispatchIntent {
+                    run: "r1".into(),
+                    epoch: 2,
+                    inv,
+                    role,
+                    iteration,
+                    binding_hash: "h".into(),
+                },
+                Event::DispatchLaunched {
+                    run: "r1".into(),
+                    epoch: 2,
+                    inv,
+                    pgid: 7,
+                },
+                Event::DispatchFinished {
+                    run: "r1".into(),
+                    epoch: 2,
+                    inv,
+                    outcome: Outcome::Passed,
+                    class: None,
+                    failing_gates: vec![],
+                    elapsed_ms: 1,
+                    fingerprint,
+                },
+            ];
+            for e in &events {
+                s.apply(e).unwrap();
+            }
+            inv += 1;
+        }
+        s.runs["r1"].loop_state.as_ref().unwrap().streak
+    };
+    assert_eq!(round(&mut s, 1, "A"), 1);
+    assert_eq!(round(&mut s, 2, "A"), 2);
+    assert_eq!(round(&mut s, 3, "B"), 1);
+    assert_eq!(round(&mut s, 4, "A"), 1);
+}

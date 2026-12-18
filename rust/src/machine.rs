@@ -531,7 +531,7 @@ impl State {
                 class,
                 failing_gates,
                 elapsed_ms,
-                fingerprint: _, // streak lands with HIVE-029 Goal 4
+                fingerprint,
             } => {
                 let ls = self.loop_mut(run, *epoch)?;
                 open_mut(ls, *inv)?.finished = Some(DispatchEnd {
@@ -541,6 +541,14 @@ impl State {
                     elapsed_ms: *elapsed_ms,
                 });
                 ls.active_ms = ls.active_ms.saturating_add(*elapsed_ms);
+                if let Some(fp) = fingerprint {
+                    ls.streak = if ls.last_fingerprint.as_ref() == Some(fp) {
+                        ls.streak.saturating_add(1)
+                    } else {
+                        1
+                    };
+                    ls.last_fingerprint = Some(fp.clone());
+                }
             }
             Event::LoopStopped {
                 run,

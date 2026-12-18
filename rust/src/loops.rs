@@ -34,6 +34,7 @@ struct Driver<'a> {
     stage: &'a Stage,
     roles: [(Role, Option<Prepared>); 3],
     budgets: LoopPolicy,
+    digest: &'a str,
     last: Instant,
 }
 
@@ -249,8 +250,14 @@ impl Driver<'_> {
                 Step::Continue => FailureClass::GateFailed,
                 Step::Fail(class, _) => class,
             };
-            let state = self.finish(&d, Some(class), ids, None)?;
+            let tree = runtime::observe(self.env, self.digest)?.tree;
+            let fp = loop_fingerprint(&tree, &ids, class);
+            let state = self.finish(&d, Some(class), ids, Some(fp))?;
             ls = loop_of(&state, self.run)?;
+            if ls.streak >= self.budgets.no_progress_limit {
+                let reason = self.exhausted(Limit::NoProgressLimit);
+                return self.stop(reason);
+            }
         }
     }
 }
@@ -264,6 +271,19 @@ fn last_failing_gates(ls: &LoopState) -> Vec<String> {
         .and_then(|d| d.finished.as_ref())
         .map(|f| f.failing_gates.clone())
         .unwrap_or_default()
+}
+
+/// sha256("hive-loop-fp-v1\0" + tree + "\0" + each sorted deduplicated id + "\0" + "\0" + class.name())
+pub fn loop_fingerprint(tree: &str, gates: &[String], class: FailureClass) -> String {
+    let ids: BTreeSet<&str> = gates.iter().map(String::as_str).collect();
+    let mut bytes = format!("hive-loop-fp-v1\0{tree}\0").into_bytes();
+    for id in ids {
+        bytes.extend_from_slice(id.as_bytes());
+        bytes.push(0);
+    }
+    bytes.push(0);
+    bytes.extend_from_slice(class.name().as_bytes());
+    domain::sha256(&bytes)
 }
 
 fn failure_class(reason: &StopReason) -> Option<FailureClass> {
@@ -377,6 +397,7 @@ pub fn run_loop(
         stage,
         roles,
         budgets: ls.budgets,
+        digest: &bundle.digest,
         last: Instant::now(),
     };
     driver.drive(ls)

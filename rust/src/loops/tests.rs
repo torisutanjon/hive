@@ -146,8 +146,12 @@ fn g2_mock_run_succeeds_on_second_iteration() {
 
 const LOOP_LINE: &str = "loop: {max_iterations: 3, max_duration_seconds: 60, max_agent_invocations: 9, no_progress_limit: 3, on_exhaustion: require_human}";
 
-/// Runs the looping workflow with `policy` (verifier always FAIL) and the given executor.
-fn limited(policy: &str, executor: &[String]) -> (Fix, String, Result<LoopView, DomainError>) {
+/// Runs the looping workflow with `policy` and the given executor and verifier.
+fn limited(
+    policy: &str,
+    executor: &[String],
+    verifier: &[String],
+) -> (Fix, String, Result<LoopView, DomainError>) {
     let f = fix();
     let path = f.ctx_root.join("workflows/looping/workflow.yaml");
     let yaml = std::fs::read_to_string(&path).unwrap();
@@ -155,7 +159,7 @@ fn limited(policy: &str, executor: &[String]) -> (Fix, String, Result<LoopView, 
     let loop_line = format!("loop: {{{policy}, on_exhaustion: require_human}}");
     std::fs::write(&path, yaml.replace(LOOP_LINE, &loop_line)).unwrap();
     let v = begin(&f, "looping");
-    let b = bind(&f, &say(PASS), executor, &say(FAIL)).unwrap();
+    let b = bind(&f, &say(PASS), executor, verifier).unwrap();
     let r = go(&f, &v.run, &b, &AtomicBool::new(false));
     (f, v.run, r)
 }
@@ -177,6 +181,7 @@ fn g3_each_limit_records_require_human() {
     let (_, _, r) = limited(
         "max_iterations: 2, max_duration_seconds: 60, max_agent_invocations: 150, no_progress_limit: 50",
         &say(PASS),
+        &say(FAIL),
     );
     let view = r.unwrap();
     assert_eq!(view.stopped, Some(exhausted(Limit::MaxIterations)));
@@ -185,6 +190,7 @@ fn g3_each_limit_records_require_human() {
     let (_, _, r) = limited(
         "max_iterations: 3, max_duration_seconds: 60, max_agent_invocations: 4, no_progress_limit: 3",
         &say(PASS),
+        &say(FAIL),
     );
     let view = r.unwrap();
     assert_eq!(view.stopped, Some(exhausted(Limit::MaxAgentInvocations)));
@@ -195,6 +201,7 @@ fn g3_each_limit_records_require_human() {
     let (f, run, r) = limited(
         "max_iterations: 3, max_duration_seconds: 1, max_agent_invocations: 9, no_progress_limit: 3",
         &sleeper,
+        &say(FAIL),
     );
     let view = r.unwrap();
     assert_eq!(view.stopped, Some(exhausted(Limit::MaxDurationSeconds)));
@@ -210,4 +217,60 @@ fn g3_each_limit_records_require_human() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(gone(pgid) && gone(pid), "executor group survived");
+}
+
+#[test]
+fn g4_unchanged_failure_hits_no_progress_limit() {
+    let repeated =
+        say(r#"{"schema_version":1,"verdict":"fail","failing_gates":["check","check"]}"#);
+    let (_, _, r) = limited(
+        "max_iterations: 10, max_duration_seconds: 60, max_agent_invocations: 150, no_progress_limit: 2",
+        &say(PASS),
+        &repeated,
+    );
+    let view = r.unwrap();
+    let stopped = StopReason::Exhausted {
+        limit: Limit::NoProgressLimit,
+        action: OnExhaustion::RequireHuman,
+    };
+    assert_eq!(view.stopped, Some(stopped));
+    assert_eq!((view.iterations, view.streak), (2, 2));
+
+    let changing = [
+        "/bin/sh",
+        "-c",
+        r#"date +%s%N >> progress.txt; printf %s "$0""#,
+        FAIL,
+    ]
+    .map(String::from);
+    let (_, _, r) = limited(
+        "max_iterations: 3, max_duration_seconds: 60, max_agent_invocations: 150, no_progress_limit: 2",
+        &say(PASS),
+        &changing,
+    );
+    let view = r.unwrap();
+    let exhausted = StopReason::Exhausted {
+        limit: Limit::MaxIterations,
+        action: OnExhaustion::RequireHuman,
+    };
+    assert_eq!(view.stopped, Some(exhausted));
+    assert_eq!(view.iterations, 3);
+}
+
+#[test]
+fn g4_fingerprint_order_and_components() {
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let base = loop_fingerprint("t", &ids(&["check", "b"]), FailureClass::GateFailed);
+    let same = loop_fingerprint(
+        "t",
+        &ids(&["b", "check", "check"]),
+        FailureClass::GateFailed,
+    );
+    assert_eq!(base, same);
+    let tree = loop_fingerprint("u", &ids(&["check", "b"]), FailureClass::GateFailed);
+    assert_ne!(base, tree);
+    let gates = loop_fingerprint("t", &ids(&["check"]), FailureClass::GateFailed);
+    assert_ne!(base, gates);
+    let class = loop_fingerprint("t", &ids(&["check", "b"]), FailureClass::VerifierRejected);
+    assert_ne!(base, class);
 }
