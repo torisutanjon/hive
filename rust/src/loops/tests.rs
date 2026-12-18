@@ -1,4 +1,6 @@
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::sync::Barrier;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -6,7 +8,7 @@ use super::*;
 use crate::agents::{ADAPTERS_FILE, AgentError, load_bindings};
 use crate::context::OnExhaustion;
 use crate::journal::Journal;
-use crate::machine::{Limit, LoopState};
+use crate::machine::{Limit, LoopState, TicketStatus};
 use crate::runtime::tests::{Fix, PROJECT, begin, env, fix, good_receipt, now};
 
 const PASS: &str = r#"{"schema_version":1,"verdict":"pass"}"#;
@@ -533,4 +535,110 @@ fn g7_cancel_kills_tree_and_stops() {
     assert!(gone(grandchild), "grandchild survived");
     assert_eq!(go(&f, &v.run, &b, &cancel).unwrap(), view);
     assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 2);
+}
+
+#[test]
+fn g8_one_mutator_and_fenced_takeover() {
+    const LOOP_BUDGETS: LoopPolicy = LoopPolicy {
+        max_iterations: 3,
+        max_duration_seconds: 60,
+        max_agent_invocations: 9,
+        no_progress_limit: 3,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    // (a) two runs in one worktree: exactly one loop is admitted.
+    let f = fix();
+    let (r, n) = (good_receipt(&f), &now);
+    let e = env(&f, "looping", Some(&r), n);
+    let v1 = begin(&f, "looping");
+    runtime::set_ticket_status(&e, "T-2", TicketStatus::Ready).unwrap();
+    let v2 = runtime::start(&e, "T-2").unwrap();
+    let planner = ["/bin/sh", "-c", r#"sleep 1; printf %s "$0""#, PASS].map(String::from);
+    let b = bind(&f, &planner, &say(PASS), &say(PASS)).unwrap();
+    let barrier = Barrier::new(2);
+    let attempt = |run: &str| {
+        let e = env(&f, "looping", Some(&r), &now);
+        barrier.wait();
+        run_loop(&e, &b, run, 1, &AtomicBool::new(false))
+    };
+    let (ra, rb) = std::thread::scope(|s| {
+        let ha = s.spawn(|| attempt(&v1.run));
+        let hb = s.spawn(|| attempt(&v2.run));
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    let outcomes = [(v1.run.clone(), ra), (v2.run.clone(), rb)];
+    let (wins, losses): (Vec<_>, Vec<_>) = outcomes.into_iter().partition(|(_, o)| o.is_ok());
+    assert_eq!(wins.len(), 1, "exactly one mutator");
+    assert_eq!(
+        wins[0].1.as_ref().unwrap().stopped,
+        Some(StopReason::Succeeded)
+    );
+    let (lost_run, lost) = &losses[0];
+    assert_eq!(
+        lost.as_ref().unwrap_err().to_string(),
+        "another run is mutating this working tree"
+    );
+    assert!(loop_state(&f, lost_run).is_none());
+
+    // (b) a prior owner whose dispatch group is alive cannot be taken over, and is never replayed.
+    let f = fix();
+    let v = begin(&f, "looping");
+    let r = good_receipt(&f);
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = child.id();
+    f.journal
+        .transact(|_| {
+            Ok(vec![
+                Event::LoopStarted {
+                    run: v.run.clone(),
+                    epoch: 1,
+                    budgets: LOOP_BUDGETS,
+                    worktree: "w".into(),
+                },
+                Event::DispatchIntent {
+                    run: v.run.clone(),
+                    epoch: 1,
+                    inv: 0,
+                    role: Role::Planner,
+                    iteration: 1,
+                    binding_hash: "h".into(),
+                },
+                Event::DispatchLaunched {
+                    run: v.run.clone(),
+                    epoch: 1,
+                    inv: 0,
+                    pgid,
+                },
+            ])
+        })
+        .unwrap();
+    let late = || 100 + machine::LEASE_TTL + 1;
+    let other = Env {
+        owner: "other".into(),
+        ..env(&f, "looping", Some(&r), &late)
+    };
+    let err = runtime::claim(&other, &v.run).unwrap_err();
+    assert_eq!(err.to_string(), "a prior dispatch is still running");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(runtime::claim(&other, &v.run).unwrap().epoch, 2);
+
+    let mock_b = mocks(&f).unwrap();
+    let fenced = run_loop(
+        &env(&f, "looping", Some(&r), &late),
+        &mock_b,
+        &v.run,
+        1,
+        &AtomicBool::new(false),
+    );
+    assert!(fenced.is_err());
+    assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 1);
+
+    let view = run_loop(&other, &mock_b, &v.run, 2, &AtomicBool::new(false)).unwrap();
+    assert_eq!(view.stopped, Some(StopReason::Unresolved { inv: 0 }));
+    assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 1);
 }

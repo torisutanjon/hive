@@ -1160,3 +1160,41 @@ fn g4_streak_resets_on_change() {
     assert_eq!(round(&mut s, 3, "B"), 1);
     assert_eq!(round(&mut s, 4, "A"), 1);
 }
+
+#[test]
+fn g8_admit_refuses_busy_worktree() {
+    let budgets = LoopPolicy {
+        max_iterations: 3,
+        max_duration_seconds: 60,
+        max_agent_invocations: 12,
+        no_progress_limit: 2,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let (mut s, _) = fixture("04-implement");
+    let mut other = s.runs["r1"].clone();
+    other.id = "r2".into();
+    other.loop_state = None;
+    s.runs.insert("r2".into(), other);
+    let admit = |s: &State, run: &str, wt: &str| loop_admit(s, run, &me(), 10, &budgets, wt);
+    let started = |run: &str, wt: &str| Event::LoopStarted {
+        run: run.into(),
+        epoch: 2,
+        budgets,
+        worktree: wt.into(),
+    };
+    s.apply(&started("r1", "w")).unwrap();
+
+    assert_eq!(admit(&s, "r2", "w"), Err(RunError::WorktreeBusy));
+    assert!(admit(&s, "r2", "x").is_ok(), "another worktree is free");
+    assert_eq!(s.clone().apply(&started("r2", "w")), Err(RunError::Corrupt));
+
+    run_mut(&mut s).status = R::Blocked;
+    assert_eq!(admit(&s, "r2", "w"), Err(RunError::WorktreeBusy));
+
+    run_mut(&mut s).loop_state.as_mut().unwrap().stopped = Some(StopReason::Cancelled);
+    assert!(
+        admit(&s, "r2", "w").is_ok(),
+        "a stopped loop releases the worktree"
+    );
+    assert!(s.clone().apply(&started("r2", "w")).is_ok());
+}

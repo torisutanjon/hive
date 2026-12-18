@@ -470,6 +470,7 @@ impl State {
                 budgets,
                 worktree,
             } => {
+                guard(!worktree_busy(self, run, worktree))?;
                 let r = self.loop_run(run, *epoch)?;
                 guard(r.loop_state.is_none())?;
                 r.loop_state = Some(LoopState {
@@ -585,6 +586,17 @@ impl State {
         let r = self.loop_run(run, epoch)?;
         r.loop_state.as_mut().ok_or(RunError::Corrupt)
     }
+}
+
+/// Another run in the same worktree holds a loop that has not stopped.
+fn worktree_busy(state: &State, run: &str, worktree: &str) -> bool {
+    state.runs.iter().any(|(id, o)| {
+        id != run
+            && matches!(o.status, RunStatus::Active | RunStatus::Blocked)
+            && o.loop_state
+                .as_ref()
+                .is_some_and(|ls| ls.stopped.is_none() && ls.worktree == worktree)
+    })
 }
 
 /// The unfinished last dispatch, if it is `inv`.
@@ -874,6 +886,9 @@ pub fn loop_admit(
     };
     if r.loop_state.is_some() {
         return Ok(vec![renewed]);
+    }
+    if worktree_busy(state, run, worktree) {
+        return Err(RunError::WorktreeBusy);
     }
     Ok(vec![
         Event::LoopStarted {

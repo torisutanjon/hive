@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
+use crate::agents;
 use crate::commands::{self, CommandError, Outcome};
 use crate::context::{self, Stage, bundle_digest, bundle_snapshot};
 use crate::domain::DomainError;
@@ -219,10 +220,25 @@ pub fn claim(env: &Env, run: &str) -> Result<RunView, DomainError> {
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
     let now = (env.now)();
-    let state = env
-        .journal
-        .transact(|st| machine::take_lease(st, run, &env.owner, now))?;
+    let state = env.journal.transact(|st| {
+        if prior_child_alive(st, run, &env.owner) {
+            return Err(RunError::ChildAlive);
+        }
+        machine::take_lease(st, run, &env.owner, now)
+    })?;
     view_of(&state, run, &stages)
+}
+
+/// A takeover never kills the prior owner's dispatch group; it refuses while that group lives.
+fn prior_child_alive(state: &State, run: &str, owner: &str) -> bool {
+    state.runs.get(run).is_some_and(|r| {
+        r.lease.owner != owner
+            && r.loop_state
+                .as_ref()
+                .and_then(|ls| ls.open())
+                .and_then(|d| d.pgid)
+                .is_some_and(agents::group_alive)
+    })
 }
 
 pub fn block(env: &Env, run: &str, rev: u64, epoch: u64) -> Result<RunView, DomainError> {
