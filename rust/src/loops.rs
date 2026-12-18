@@ -185,6 +185,14 @@ impl Driver<'_> {
 
     /// Runs iterations until a stop is recorded.
     fn drive(&mut self, mut ls: LoopState) -> Result<LoopView, DomainError> {
+        // A resumed unresolved dispatch is never replayed.
+        if let Some(d) = ls.open() {
+            let (inv, pgid) = (d.inv, d.pgid);
+            if pgid.is_some_and(agents::group_alive) {
+                return Err(RunError::ChildAlive.into());
+            }
+            return self.stop(StopReason::Unresolved { inv });
+        }
         loop {
             if ls.iterations >= self.budgets.max_iterations {
                 let reason = self.exhausted(Limit::MaxIterations);

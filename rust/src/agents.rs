@@ -10,6 +10,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use rustix::fs::OFlags;
+use rustix::io::Errno;
+use rustix::process::{Pid, test_kill_process_group};
 
 use serde::{Deserialize, Serialize};
 
@@ -196,4 +198,16 @@ pub fn parse_reply(stdout: &[u8], declared: &[&str]) -> Option<AgentReply> {
             .iter()
             .all(|gate| declared.contains(&gate.as_str()));
     gates_ok.then_some(reply)
+}
+
+/// Signal-0 probe of a process group; EPERM counts as alive.
+pub fn group_alive(pgid: u32) -> bool {
+    let Some(pid) = i32::try_from(pgid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    match test_kill_process_group(pid) {
+        Ok(()) => true,
+        Err(Errno::PERM) => true,
+        Err(_) => false,
+    }
 }

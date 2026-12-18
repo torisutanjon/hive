@@ -101,3 +101,18 @@ fn g2_reply_parse() {
             .contains("\"iteration\":1,")
     );
 }
+
+#[test]
+fn g5_group_alive() {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = child.id();
+    assert!(group_alive(pgid));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!group_alive(pgid));
+}

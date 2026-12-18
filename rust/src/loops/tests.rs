@@ -5,8 +5,9 @@ use std::time::Duration;
 use super::*;
 use crate::agents::{ADAPTERS_FILE, AgentError, load_bindings};
 use crate::context::OnExhaustion;
+use crate::journal::Journal;
 use crate::machine::{Limit, LoopState};
-use crate::runtime::tests::{Fix, begin, env, fix, good_receipt, now};
+use crate::runtime::tests::{Fix, PROJECT, begin, env, fix, good_receipt, now};
 
 const PASS: &str = r#"{"schema_version":1,"verdict":"pass"}"#;
 const FAIL: &str = r#"{"schema_version":1,"verdict":"fail"}"#;
@@ -273,4 +274,124 @@ fn g4_fingerprint_order_and_components() {
     assert_ne!(base, gates);
     let class = loop_fingerprint("t", &ids(&["check", "b"]), FailureClass::VerifierRejected);
     assert_ne!(base, class);
+}
+
+#[test]
+fn g5_intent_durable_and_resume_keeps_budgets() {
+    const SCRIPT: &str = r#"grep -q "\"dispatch_intent\"" "$0" && printf %s "$1""#;
+    let f = fix();
+    let v = begin(&f, "looping");
+
+    // (a) the planner sees its own intent on disk at launch.
+    let journal = f.state_dir.join(PROJECT).join("journal.jsonl");
+    let path = journal.to_string_lossy().into_owned();
+    let planner = ["/bin/sh", "-c", SCRIPT, path.as_str(), PASS].map(String::from);
+    let b = bind(&f, &planner, &say(PASS), &say(PASS)).unwrap();
+    let view = go(&f, &v.run, &b, &AtomicBool::new(false)).unwrap();
+    assert_eq!(view.stopped, Some(StopReason::Succeeded));
+
+    // (b) a resumed run keeps its budgets and runs one more dispatch, then stops.
+    let f = fix();
+    let v = begin(&f, "looping");
+    let budgets = LoopPolicy {
+        max_iterations: 5,
+        max_duration_seconds: 60,
+        max_agent_invocations: 4,
+        no_progress_limit: 5,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let run = v.run.clone();
+    let intent = |inv, role, iteration| Event::DispatchIntent {
+        run: run.clone(),
+        epoch: 1,
+        inv,
+        role,
+        iteration,
+        binding_hash: "h".into(),
+    };
+    let finish = |inv, elapsed_ms, fingerprint: Option<&str>| Event::DispatchFinished {
+        run: run.clone(),
+        epoch: 1,
+        inv,
+        outcome: Outcome::Passed,
+        class: None,
+        failing_gates: Vec::new(),
+        elapsed_ms,
+        fingerprint: fingerprint.map(String::from),
+    };
+    let (p, e, r) = (Role::Planner, Role::Executor, Role::Verifier);
+    let history = vec![
+        Event::LoopStarted {
+            run: run.clone(),
+            epoch: 1,
+            budgets,
+            worktree: "wt".into(),
+        },
+        intent(0, p, 1),
+        finish(0, 0, None),
+        intent(1, e, 1),
+        finish(1, 0, None),
+        intent(2, r, 1),
+        finish(2, 5000, Some("x")),
+    ];
+    f.journal.transact(|_| Ok(history)).unwrap();
+    let journal = Journal::open(&f.state_dir, PROJECT, &[&f.ctx_root, &f.app_root]).unwrap();
+    let (receipt, n) = (good_receipt(&f), &now);
+    let env = Env {
+        ctx: &f.ctx,
+        app: &f.app,
+        project_id: PROJECT,
+        workflow: "looping",
+        journal: &journal,
+        receipt: Some(&receipt),
+        owner: "me".into(),
+        now: n,
+    };
+    let b = bind(&f, &say(PASS), &say(PASS), &say(PASS)).unwrap();
+    let view = run_loop(&env, &b, &run, 1, &AtomicBool::new(false)).unwrap();
+    let stopped = StopReason::Exhausted {
+        limit: Limit::MaxAgentInvocations,
+        action: OnExhaustion::RequireHuman,
+    };
+    assert_eq!(view.stopped, Some(stopped));
+    assert_eq!((view.iterations, view.invocations), (2, 4));
+    assert!(view.active_ms >= 5000);
+    assert_eq!(view.streak, 1);
+    let ls = loop_state(&f, &run).unwrap();
+    assert_eq!((ls.dispatches[3].role, ls.dispatches[3].iteration), (p, 2));
+
+    // (c) an open dispatch whose group is gone stops unresolved and replays nothing.
+    let f = fix();
+    let v = begin(&f, "looping");
+    let mut reaped = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    reaped.wait().unwrap();
+    let run = v.run.clone();
+    let history = vec![
+        Event::LoopStarted {
+            run: run.clone(),
+            epoch: 1,
+            budgets,
+            worktree: "wt".into(),
+        },
+        Event::DispatchIntent {
+            run: run.clone(),
+            epoch: 1,
+            inv: 0,
+            role: p,
+            iteration: 1,
+            binding_hash: "h".into(),
+        },
+        Event::DispatchLaunched {
+            run: run.clone(),
+            epoch: 1,
+            inv: 0,
+            pgid: reaped.id(),
+        },
+    ];
+    f.journal.transact(|_| Ok(history)).unwrap();
+    let b = mocks(&f).unwrap();
+    let view = go(&f, &run, &b, &AtomicBool::new(false)).unwrap();
+    assert_eq!(view.stopped, Some(StopReason::Unresolved { inv: 0 }));
+    assert_eq!(loop_state(&f, &run).unwrap().dispatches.len(), 1);
+    assert!(!f.app_root.join("spawned.marker").exists());
 }
