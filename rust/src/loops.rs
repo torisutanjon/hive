@@ -55,7 +55,14 @@ enum Step {
 impl Driver<'_> {
     fn record(&self, events: Vec<Event>) -> Result<State, DomainError> {
         Ok(self.env.journal.transact(|st| {
-            machine::loop_guard(st, self.run, &self.caller, (self.env.now)())?;
+            let now = (self.env.now)();
+            machine::loop_guard(st, self.run, &self.caller, now)?;
+            // A run may outlast one lease, so every record extends it.
+            let mut events = events;
+            events.push(Event::LeaseRenewed {
+                run: self.run.into(),
+                expires: now + machine::LEASE_TTL,
+            });
             Ok(events)
         })?)
     }
@@ -174,8 +181,9 @@ impl Driver<'_> {
         class: Option<FailureClass>,
         gates: Vec<String>,
         fingerprint: Option<String>,
+        stop: Option<StopReason>,
     ) -> Result<State, DomainError> {
-        let event = Event::DispatchFinished {
+        let finished = Event::DispatchFinished {
             run: self.run.into(),
             epoch: self.caller.epoch,
             inv: d.inv,
@@ -185,7 +193,15 @@ impl Driver<'_> {
             elapsed_ms: self.tick(),
             fingerprint,
         };
-        self.record(vec![event])
+        // One transaction: a kill must not keep a deciding finish and lose its stop.
+        let mut events = vec![finished];
+        events.extend(stop.map(|reason| Event::LoopStopped {
+            run: self.run.into(),
+            epoch: self.caller.epoch,
+            reason,
+            elapsed_ms: 0,
+        }));
+        self.record(events)
     }
 
     /// Runs iterations until a stop is recorded.
@@ -219,17 +235,21 @@ impl Driver<'_> {
                     Step::Fail(class, _) => (Some(class), Some(StopReason::Failure { class })),
                     Step::Stop(reason) => (failure_class(&reason), Some(reason)),
                 };
-                let state = self.finish(&d, class, Vec::new(), None)?;
-                if let Some(reason) = reason {
-                    return self.stop(reason);
-                }
+                let stopping = reason.is_some();
+                let state = self.finish(&d, class, Vec::new(), None, reason)?;
                 ls = loop_of(&state, self.run)?;
+                if stopping {
+                    return Ok(view(self.run, &ls));
+                }
             }
 
             if self.cancelled() {
                 return self.stop(StopReason::Cancelled);
             }
             let mut failed = Vec::new();
+            // ponytail: gate commands are not clamped to the remaining duration budget; the
+            // stop lands at the check before the verifier. Clamping needs a timeout parameter
+            // on runtime::verify.
             for gate in &self.stage.gates {
                 let attempt = runtime::verify(
                     self.env,
@@ -265,23 +285,30 @@ impl Driver<'_> {
                 .collect();
             let class = match step {
                 Step::Stop(reason) => {
-                    self.finish(&d, failure_class(&reason), ids, None)?;
-                    return self.stop(reason);
+                    let class = failure_class(&reason);
+                    let state = self.finish(&d, class, ids, None, Some(reason))?;
+                    return Ok(view(self.run, &loop_of(&state, self.run)?));
                 }
                 Step::Continue if failed.is_empty() => {
-                    self.finish(&d, None, ids, None)?;
-                    return self.stop(StopReason::Succeeded);
+                    let state = self.finish(&d, None, ids, None, Some(StopReason::Succeeded))?;
+                    return Ok(view(self.run, &loop_of(&state, self.run)?));
                 }
                 Step::Continue => FailureClass::GateFailed,
                 Step::Fail(class, _) => class,
             };
             let tree = runtime::observe(self.env, self.digest)?.tree;
             let fp = loop_fingerprint(&tree, &ids, class);
-            let state = self.finish(&d, Some(class), ids, Some(fp))?;
+            let streak = match ls.last_fingerprint.as_ref() == Some(&fp) {
+                true => ls.streak.saturating_add(1),
+                false => 1,
+            };
+            let stop = (streak >= self.budgets.no_progress_limit)
+                .then(|| self.exhausted(Limit::NoProgressLimit));
+            let stopping = stop.is_some();
+            let state = self.finish(&d, Some(class), ids, Some(fp), stop)?;
             ls = loop_of(&state, self.run)?;
-            if ls.streak >= self.budgets.no_progress_limit {
-                let reason = self.exhausted(Limit::NoProgressLimit);
-                return self.stop(reason);
+            if stopping {
+                return Ok(view(self.run, &ls));
             }
         }
     }

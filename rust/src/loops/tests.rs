@@ -282,6 +282,70 @@ fn g4_fingerprint_order_and_components() {
     assert_ne!(base, class);
 }
 
+/// The journal line (one transaction) holding the last finish also holds the stop.
+fn assert_stop_committed_with_finish(f: &Fix) {
+    let path = f.state_dir.join(PROJECT).join("journal.jsonl");
+    let journal = std::fs::read_to_string(path).unwrap();
+    let line = journal
+        .lines()
+        .rfind(|l| l.contains("\"dispatch_finished\""))
+        .expect("a finished dispatch");
+    assert!(
+        line.contains("\"loop_stopped\""),
+        "stop committed apart: {line}"
+    );
+}
+
+#[test]
+fn g10_deciding_finish_and_stop_share_one_transaction() {
+    const DENIED: &str = r#"{"schema_version":1,"verdict":"fail","class":"permission_denied"}"#;
+    let f = fix();
+    let v = begin(&f, "looping");
+    let b = bind(&f, &say(DENIED), &say(PASS), &say(PASS)).unwrap();
+    let view = go(&f, &v.run, &b, &AtomicBool::new(false)).unwrap();
+    let class = FailureClass::PermissionDenied;
+    assert_eq!(view.stopped, Some(StopReason::Failure { class }));
+    assert_stop_committed_with_finish(&f);
+
+    let f = fix();
+    let v = begin(&f, "looping");
+    let b = bind(&f, &say(PASS), &say(PASS), &say(PASS)).unwrap();
+    let view = go(&f, &v.run, &b, &AtomicBool::new(false)).unwrap();
+    assert_eq!(view.stopped, Some(StopReason::Succeeded));
+    assert_stop_committed_with_finish(&f);
+
+    let (f, _, r) = limited(
+        "max_iterations: 10, max_duration_seconds: 60, max_agent_invocations: 150, no_progress_limit: 2",
+        &say(PASS),
+        &say(FAIL),
+    );
+    let stopped = StopReason::Exhausted {
+        limit: Limit::NoProgressLimit,
+        action: OnExhaustion::RequireHuman,
+    };
+    assert_eq!(r.unwrap().stopped, Some(stopped));
+    assert_stop_committed_with_finish(&f);
+}
+
+#[test]
+fn g11_recording_renews_the_lease() {
+    let f = fix();
+    let v = begin(&f, "looping");
+    let b = bind(&f, &say(PASS), &say(PASS), &say(PASS)).unwrap();
+    // Every read of the clock moves it on; the whole run outlasts the first lease.
+    let clock = std::cell::Cell::new(100);
+    let tick = || {
+        clock.set(clock.get() + machine::LEASE_TTL / 8);
+        clock.get()
+    };
+    let r = good_receipt(&f);
+    let e = env(&f, "looping", Some(&r), &tick);
+    let view = run_loop(&e, &b, &v.run, 1, &AtomicBool::new(false)).unwrap();
+    assert_eq!(view.stopped, Some(StopReason::Succeeded));
+    let first_expiry = 100 + machine::LEASE_TTL / 8 + machine::LEASE_TTL;
+    assert!(clock.get() > first_expiry);
+}
+
 #[test]
 fn g5_intent_durable_and_resume_keeps_budgets() {
     const SCRIPT: &str = r#"grep -q "\"dispatch_intent\"" "$0" && printf %s "$1""#;
@@ -320,7 +384,7 @@ fn g5_intent_durable_and_resume_keeps_budgets() {
         epoch: 1,
         inv,
         outcome: Outcome::Passed,
-        class: None,
+        class: fingerprint.map(|_| FailureClass::GateFailed),
         failing_gates: Vec::new(),
         elapsed_ms,
         fingerprint: fingerprint.map(String::from),
