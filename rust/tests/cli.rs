@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -213,8 +214,8 @@ fn g2_init_then_commit_and_load() {
     f.git(&f.app, &["commit", "-qm", "manifest"]);
     let mut dry_run = f.command(&["setup", "--dry-run"]);
     dry_run.env_remove("HIVE_CONTEXT_DIR");
-    let stderr = String::from_utf8_lossy(&run(dry_run, "").stderr).into_owned();
-    assert!(!stderr.contains("project.yaml"), "{stderr}");
+    let preview = ok(run(dry_run, ""));
+    assert!(preview.contains("bundle: "), "{preview}");
     let listed = f.git(&bare, &["ls-tree", "-r", "main", "--name-only"]);
     for path in [
         "AGENTS.md",
@@ -1213,5 +1214,116 @@ fn no_hive_files_in_app_repo() {
         ok(attach(&f, "detach", "claude", &bin));
         let leftovers = app_leftovers(&f.app);
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
+
+/// Path to bytes (link target for a symlink) and mode, for everything under `root`.
+fn tree(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(root).expect("read dir") {
+        let path = entry.expect("entry").path();
+        let meta = fs::symlink_metadata(&path).expect("metadata");
+        let bytes = if meta.is_symlink() {
+            let link = fs::read_link(&path).expect("link");
+            link.into_os_string().into_encoded_bytes()
+        } else if meta.is_dir() {
+            found.extend(tree(&path));
+            Vec::new()
+        } else {
+            fs::read(&path).expect("read")
+        };
+        found.insert(path, (bytes, meta.permissions().mode()));
+    }
+    found
+}
+
+#[test]
+fn g5_setup_preserves_and_previews() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    f.git(&f.app, &["add", ".hive/project.yaml"]);
+    f.git(&f.app, &["commit", "-qm", "manifest"]);
+    let claude_text = r#"{"permissions":{"allow":["Bash(ls)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"my-lint"}]}]}}"#;
+    let codex_text = "{\n  \"hooks\": {\n    \"PreToolUse\": [ { \"matcher\": \"Bash\", \"hooks\": [ { \"type\": \"command\", \"command\": \"mine\" } ] } ]\n  }\n}\n";
+    let home_text = "{ \"model\": \"sonnet\" }\n";
+    let home_settings = f.tmp.path().join(".claude/settings.json");
+    put(&target(&f, "claude"), claude_text);
+    put(&target(&f, "codex"), codex_text);
+    put(&home_settings, home_text);
+    f.ssh_origin();
+    let state = state(&f);
+    let dry_run = || {
+        let mut command = f.command(&["setup", "--dry-run"]);
+        command
+            .env_remove("HIVE_CONTEXT_DIR")
+            .env("HIVE_STATE_DIR", &state);
+        ok(run(command, ""))
+    };
+    let setup = || {
+        let mut command = Command::new("/usr/bin/setsid");
+        command
+            .args(["-w", env!("CARGO_BIN_EXE_hive"), "setup"])
+            .current_dir(&f.app);
+        isolated(&mut command, f.tmp.path());
+        command.env("HIVE_STATE_DIR", &state);
+        run(command, "")
+    };
+    let clone = f.tmp.path().join(".hive/contexts").join(ID);
+
+    let before = tree(f.tmp.path());
+    let out = dry_run();
+    assert!(out.contains("would clone"), "{out}");
+    assert_eq!(tree(f.tmp.path()), before);
+
+    let err = fails(setup());
+    assert!(err.contains("approval needs a terminal"), "{err}");
+    assert!(clone.join(".git").is_dir());
+    assert!(!state.join("trust").exists());
+
+    let before = tree(f.tmp.path());
+    let out = dry_run();
+    for want in [
+        "bundle: ",
+        "would exclude /.claude/settings.local.json",
+        "trust: would ask for approval",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    assert_eq!(tree(f.tmp.path()), before);
+
+    trust(&f, &state);
+    let out = ok(setup());
+    assert!(out.contains("trust: reused"), "{out}");
+    assert!(
+        out.contains("excluded /.claude/settings.local.json"),
+        "{out}"
+    );
+
+    let claude = fake_bin(&f, "claude", "2.1.348 (Claude Code)");
+    let codex = fake_bin(&f, "codex", "codex-cli 0.178.0");
+    let hive = |args: &[&str]| {
+        let mut command = f.command(args);
+        command
+            .env_remove("HIVE_CONTEXT_DIR")
+            .env("HIVE_STATE_DIR", &state)
+            .env("CLAUDE_BIN", &claude)
+            .env("CODEX_BIN", &codex);
+        ok(run(command, ""))
+    };
+    hive(&["attach", "--agent", "claude-code"]);
+    hive(&["attach", "--agent", "codex"]);
+    assert_ne!(
+        fs::read_to_string(target(&f, "claude")).expect("read"),
+        claude_text
+    );
+    assert_eq!(f.git(&f.app, &["status", "--porcelain"]), "");
+
+    hive(&["detach"]);
+    for (path, want) in [
+        (target(&f, "claude"), claude_text),
+        (target(&f, "codex"), codex_text),
+        (home_settings.clone(), home_text),
+    ] {
+        assert_eq!(fs::read_to_string(&path).expect("read"), want, "{path:?}");
     }
 }

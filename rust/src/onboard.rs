@@ -1,14 +1,14 @@
 //! `hive init`, `hive setup`, `hive doctor` (HIVE-030).
 
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::commands;
 use crate::config::{self, Manifest};
 use crate::context::{bundle_digest, bundle_snapshot};
 use crate::domain::{DomainError, context};
-use crate::hooks::{self, Builtin, Mode};
+use crate::hooks::{self, Adapter, Builtin, Mode, attach};
 use crate::security::{self, Receipt};
 use crate::storage::{ContextRepo, Git};
 
@@ -160,8 +160,6 @@ pub fn init(
 }
 
 pub struct Site {
-    /// Read by the clone and exclude steps (Goal 5).
-    #[allow(dead_code)]
     pub app_root: PathBuf,
     pub ctx_path: PathBuf,
     pub state_dir: PathBuf,
@@ -299,6 +297,88 @@ fn conflicts(git: &Git, m: &Manifest) -> Result<Vec<String>, DomainError> {
     Ok(found)
 }
 
+/// (lines to append, conflicts) for the attach targets.
+fn excludes(app_root: &Path) -> Result<(Vec<String>, Vec<String>), DomainError> {
+    let app = Git {
+        program: "git".into(),
+        root: app_root.into(),
+    };
+    let file = app_root.join(app.output(&["rev-parse", "--git-path", "info/exclude"])?);
+    let have = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(_) => return Err(DomainError::Internal),
+    };
+    let (mut add, mut conflicts) = (Vec::new(), Vec::new());
+    for rel in [Adapter::Claude, Adapter::Codex].map(|a| attach::target(a).rel) {
+        let tracked = app.call(&["ls-files", "--error-unmatch", "--", rel])?;
+        if tracked.status.success() {
+            conflicts.push(format!(
+                "{rel} is tracked; attach would change the tracked diff"
+            ));
+            continue;
+        }
+        let line = format!("/{rel}");
+        if !have.lines().any(|l| l == line) {
+            add.push(line);
+        }
+    }
+    Ok((add, conflicts))
+}
+
+fn append_excludes(app_root: &Path, add: &[String]) -> Result<(), DomainError> {
+    if add.is_empty() {
+        return Ok(());
+    }
+    let app = Git {
+        program: "git".into(),
+        root: app_root.into(),
+    };
+    let file = app_root.join(app.output(&["rev-parse", "--git-path", "info/exclude"])?);
+    let dir = file.parent().ok_or(DomainError::Internal)?;
+    fs::create_dir_all(dir)
+        .and_then(|()| {
+            let mut out = fs::File::options()
+                .read(true)
+                .append(true)
+                .create(true)
+                .open(&file)?;
+            let mut have = Vec::new();
+            out.read_to_end(&mut have)?;
+            let gap = if have.is_empty() || have.ends_with(b"\n") {
+                ""
+            } else {
+                "\n"
+            };
+            writeln!(out, "{gap}{}", add.join("\n"))
+        })
+        .map_err(|_| DomainError::Internal)
+}
+
+/// What setup would do, or did not do, about the app repo's agent files.
+fn agent_plan(add: &[String], conflicts: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = add.iter().map(|l| format!("would exclude {l}")).collect();
+    lines.extend(conflicts.iter().map(|c| format!("conflict: {c}")));
+    lines.push("agent config: unchanged by setup; run hive attach".into());
+    lines
+}
+
+fn clone_context(ctx_path: &Path, m: &Manifest) -> Result<(), DomainError> {
+    let ctx = std::path::absolute(ctx_path).map_err(|_| DomainError::Internal)?;
+    let parent = ctx.parent().ok_or(DomainError::Internal)?;
+    fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
+    let ctx_str = ctx
+        .to_str()
+        .ok_or_else(|| context("context path is not valid UTF-8"))?;
+    let git = Git {
+        program: "git".into(),
+        root: parent.into(),
+    };
+    let (branch, remote) = (&m.context.branch, &m.context.remote);
+    git.output(&["clone", "-q", "--branch", branch, "--", remote, ctx_str])?;
+    Ok(())
+}
+
 pub fn setup(
     site: &Site,
     m: &Manifest,
@@ -306,6 +386,18 @@ pub fn setup(
     tty: Option<Tty>,
 ) -> Result<Vec<String>, DomainError> {
     let mut lines = Vec::new();
+    if site.ctx_path.symlink_metadata().is_err() {
+        if dry_run {
+            let (remote, branch) = (&m.context.remote, &m.context.branch);
+            lines.push(printable(&format!("would clone {remote} ({branch})")));
+            lines.push("trust: bundle unknown until cloned; approval will be asked".into());
+            let (add, conflicts) = excludes(&site.app_root)?;
+            lines.extend(agent_plan(&add, &conflicts));
+            return Ok(lines);
+        }
+        clone_context(&site.ctx_path, m)?;
+        lines.push("cloned the context repo".into());
+    }
     if !site.ctx_path.join(".git").exists() {
         return Err(context("no context clone; run hive setup"));
     }
@@ -323,6 +415,7 @@ pub fn setup(
         lines.push(format!("conflict: {conflict}"));
     }
     let bundle = inspect(&ctx)?;
+    let (add, conflicts) = excludes(&site.app_root)?;
     if dry_run {
         lines.extend(show(m, &bundle));
         let matches =
@@ -332,12 +425,16 @@ pub fn setup(
         } else {
             "trust: would ask for approval".into()
         });
+        lines.extend(agent_plan(&add, &conflicts));
         return Ok(lines);
     }
     lines.push(match trust(&site.state_dir, m, &bundle, tty)? {
         Trust::Reused => "trust: reused".into(),
         Trust::Approved => "trust: approved".into(),
     });
+    append_excludes(&site.app_root, &add)?;
+    lines.extend(add.iter().map(|l| format!("excluded {l}")));
+    lines.extend(conflicts.iter().map(|c| format!("conflict: {c}")));
     lines.push("next: hive attach --agent claude-code (or codex)".into());
     Ok(lines)
 }

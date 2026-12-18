@@ -140,3 +140,33 @@ fn g3_approval_and_reuse() {
     std::thread::spawn(move || send.send(inspect(&ctx).is_err()));
     assert!(recv.recv_timeout(Duration::from_secs(5)).expect("no hang"));
 }
+
+#[test]
+fn g5_excludes_skip_tracked_and_present() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let app = Git {
+        program: "git".into(),
+        root: tmp.path().into(),
+    };
+    app.output(&["init", "-q"]).expect("init");
+    fs::create_dir_all(tmp.path().join(".codex")).expect("dir");
+    fs::write(tmp.path().join(".codex/hooks.json"), "{}\n").expect("hooks");
+    app.output(&["add", ".codex/hooks.json"]).expect("add");
+    let file = tmp.path().join(".git/info/exclude");
+    fs::create_dir_all(tmp.path().join(".git/info")).expect("info");
+    fs::write(&file, "").expect("exclude");
+
+    let (add, conflicts) = excludes(tmp.path()).expect("excludes");
+    assert_eq!(add, ["/.claude/settings.local.json"]);
+    assert_eq!(
+        conflicts,
+        [".codex/hooks.json is tracked; attach would change the tracked diff"]
+    );
+
+    // No final newline: the appended line must not join the last one.
+    fs::write(&file, "mine").expect("exclude");
+    append_excludes(tmp.path(), &add).expect("append");
+    let text = fs::read_to_string(&file).expect("read");
+    assert_eq!(text, "mine\n/.claude/settings.local.json\n");
+    assert!(excludes(tmp.path()).expect("excludes").0.is_empty());
+}
