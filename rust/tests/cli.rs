@@ -184,6 +184,39 @@ fn g1_detach_without_agent_detaches_every_agent() {
 }
 
 #[test]
+fn g2_init_then_commit_and_load() {
+    let f = Fixture::new();
+    let remote = "git@github.com:example/new-context.git";
+    let root = f.tmp.path();
+    f.git(root, &["init", "-q", "--bare", "-b", "main", "new.git"]);
+    let bare = root.join("new.git");
+    let mapping = format!("url.{}.insteadOf", bare.display());
+    f.git(root, &["config", "--global", &mapping, remote]);
+    let init = || {
+        let mut command = f.command(&["init", "--project-key", "APP", "--context-remote", remote]);
+        command.env_remove("HIVE_CONTEXT_DIR");
+        command
+    };
+    ok(run(init(), ""));
+    f.git(&f.app, &["add", ".hive/project.yaml"]);
+    f.git(&f.app, &["commit", "-qm", "manifest"]);
+    let mut dry_run = f.command(&["setup", "--dry-run"]);
+    dry_run.env_remove("HIVE_CONTEXT_DIR");
+    let stderr = String::from_utf8_lossy(&run(dry_run, "").stderr).into_owned();
+    assert!(!stderr.contains("project.yaml"), "{stderr}");
+    let listed = f.git(&bare, &["ls-tree", "-r", "main", "--name-only"]);
+    for path in [
+        "AGENTS.md",
+        "policy/PROJECT.md",
+        "workflows/standard/workflow.yaml",
+    ] {
+        assert!(listed.lines().any(|line| line == path), "{path}: {listed}");
+    }
+    let err = fails(run(init(), ""));
+    assert!(err.contains(".hive already exists"), "{err}");
+}
+
+#[test]
 fn write_read_delete_round_trip() {
     let f = Fixture::new();
     let text = "no trailing newline: é";

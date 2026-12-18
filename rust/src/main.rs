@@ -10,6 +10,7 @@ mod journal;
 mod loops;
 mod machine;
 mod mcp;
+mod onboard;
 mod runtime;
 mod security;
 mod serve;

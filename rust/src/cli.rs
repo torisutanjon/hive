@@ -12,6 +12,7 @@ use crate::hooks::attach::{self, AttachInputs, Verb};
 use crate::hooks::{self, Reply};
 use crate::journal::Journal;
 use crate::machine::{Move, TicketStatus};
+use crate::onboard::{self, InitArgs};
 use crate::runtime::{self, Env, RunView};
 use crate::security::{TrustError, TrustReceipt};
 use crate::serve;
@@ -170,9 +171,16 @@ pub fn run() -> ExitCode {
         }
         Command::Attach { agent } => attach_cli(Some(agent.as_str()), Verb::Attach),
         Command::Detach { agent } => attach_cli(agent.as_deref(), Verb::Detach),
-        Command::Init { .. } | Command::Setup { .. } | Command::Doctor => {
-            Err("not available yet".into())
-        }
+        Command::Init {
+            project_key,
+            context_remote,
+            branch,
+        } => init_cli(&InitArgs {
+            project_key,
+            context_remote,
+            branch,
+        }),
+        Command::Setup { .. } | Command::Doctor => Err("not available yet".into()),
         command => execute(command),
     };
     match result {
@@ -182,6 +190,20 @@ pub fn run() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn init_cli(args: &InitArgs) -> Result<(), String> {
+    let app_root = storage::app_toplevel(Path::new("."))
+        .map_err(|e| text(e.into()))?
+        .ok_or("not inside a git repository")?;
+    let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let ctx_override = var("HIVE_CONTEXT_DIR").map(PathBuf::from);
+    let home = var("HOME").map(PathBuf::from).ok_or("HOME: required")?;
+    let lines = onboard::init(&app_root, ctx_override.as_deref(), &home, args).map_err(text)?;
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 /// An error is the whole message for stderr.

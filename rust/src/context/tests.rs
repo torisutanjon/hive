@@ -363,13 +363,13 @@ fn seed_rework_edges() {
 }
 
 #[test]
-fn seed_approval_on_02_and_06() {
+fn seed_approval_on_02_06_07() {
     let approved: Vec<String> = seed_stages()
         .into_iter()
         .filter(|s| s.approval)
         .map(|s| s.id)
         .collect();
-    assert_eq!(approved, ["02-plan", "06-review"]);
+    assert_eq!(approved, ["02-plan", "06-review", "07-handoff"]);
 }
 
 #[test]
