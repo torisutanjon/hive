@@ -154,3 +154,46 @@ impl Bindings {
             .map_err(|_| AgentError::Invalid)
     }
 }
+
+#[derive(Debug, Serialize)]
+pub struct AgentRequest<'a> {
+    pub schema_version: u32,
+    pub run: &'a str,
+    pub role: Role,
+    pub iteration: u32,
+    pub stage: &'a str,
+    pub failing_gates: &'a [String],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentReply {
+    pub schema_version: u32,
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub failing_gates: Vec<String>,
+    #[serde(default)]
+    pub class: Option<FailureClass>,
+}
+
+/// Typed reply or None: serde_json, schema_version 1, ≤ MAX_REPLY_GATES ids, each in `declared`.
+pub fn parse_reply(stdout: &[u8], declared: &[&str]) -> Option<AgentReply> {
+    if stdout.trim_ascii_start().first() != Some(&b'{') {
+        return None;
+    }
+    let reply: AgentReply = serde_json::from_slice(stdout).ok()?;
+    let gates_ok = reply.schema_version == 1
+        && reply.failing_gates.len() <= MAX_REPLY_GATES
+        && reply
+            .failing_gates
+            .iter()
+            .all(|gate| declared.contains(&gate.as_str()));
+    gates_ok.then_some(reply)
+}

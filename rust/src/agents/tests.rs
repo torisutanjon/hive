@@ -54,3 +54,50 @@ fn g1_bindings_load_rules() {
     assert_eq!(hash(&b), hash(&load(OK, 0o600).unwrap()));
     assert!(b.prepare("nope", dir.path()).unwrap().is_none());
 }
+
+#[test]
+fn g2_reply_parse() {
+    let declared = ["check"];
+    let fail = br#"{"schema_version":1,"verdict":"fail","failing_gates":["check"]}"#;
+    let parsed = parse_reply(fail, &declared).unwrap();
+    assert_eq!(parsed.verdict, Verdict::Fail);
+    assert_eq!(parsed.failing_gates, vec!["check".to_string()]);
+
+    assert!(parse_reply(br#"{"schema_version":1,"verdict":"pass"}"#, &[]).is_some());
+    assert!(parse_reply(b"PASS", &declared).is_none());
+    assert!(parse_reply(b"  PASS", &declared).is_none());
+    assert!(parse_reply(b"not json", &declared).is_none());
+    assert!(
+        parse_reply(
+            br#"{"schema_version":1,"verdict":"pass","surprise":1}"#,
+            &[]
+        )
+        .is_none()
+    );
+    assert!(parse_reply(br#"{"schema_version":2,"verdict":"pass"}"#, &[]).is_none());
+    assert!(
+        parse_reply(
+            br#"{"schema_version":1,"verdict":"fail","failing_gates":["nope"]}"#,
+            &declared
+        )
+        .is_none()
+    );
+
+    let gates = vec![r#""check""#; MAX_REPLY_GATES + 1].join(",");
+    let many = format!(r#"{{"schema_version":1,"verdict":"fail","failing_gates":[{gates}]}}"#);
+    assert!(parse_reply(many.as_bytes(), &declared).is_none());
+
+    let req = AgentRequest {
+        schema_version: 1,
+        run: "r",
+        role: Role::Planner,
+        iteration: 1,
+        stage: "s",
+        failing_gates: &[],
+    };
+    assert!(
+        serde_json::to_string(&req)
+            .unwrap()
+            .contains("\"iteration\":1,")
+    );
+}
