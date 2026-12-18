@@ -129,11 +129,13 @@ pub fn init(
 
     let mut lines = Vec::new();
     let repo = git(&ctx);
-    if repo
-        .call(&["rev-parse", "-q", "--verify", "HEAD"])?
-        .status
-        .success()
-    {
+    // An unborn HEAD does not mean an empty remote: its default branch may just be missing.
+    let branches = repo.output(&["for-each-ref", "refs/remotes/origin"])?;
+    if !branches.is_empty() {
+        if let Err(error) = check_out(&repo, &a.branch) {
+            fs::remove_dir_all(&ctx).map_err(|_| DomainError::Internal)?;
+            return Err(error);
+        }
         lines.push("context repo is not empty; seed skipped".into());
     } else {
         let head = format!("refs/heads/{}", a.branch);
@@ -157,6 +159,18 @@ pub fn init(
     lines.push("wrote .hive/project.yaml".into());
     lines.push("next: git add .hive/project.yaml && git commit".into());
     Ok(lines)
+}
+
+/// Puts a fresh clone on `branch`, which origin must already have.
+fn check_out(repo: &Git, branch: &str) -> Result<(), DomainError> {
+    let remote = format!("refs/remotes/origin/{branch}");
+    let found = repo.call(&["show-ref", "--verify", "-q", &remote])?;
+    if !found.status.success() {
+        let missing = format!("context remote has no branch {branch}");
+        return Err(DomainError::Context(printable(&missing)));
+    }
+    repo.output(&["checkout", "-q", "-B", branch, &remote])?;
+    Ok(())
 }
 
 pub struct Site {
@@ -413,6 +427,12 @@ pub fn setup(
             )));
         }
         lines.push(format!("conflict: {conflict}"));
+    }
+    if dry_run {
+        lines.push("context clone not fetched; it may be stale".into());
+    } else {
+        // What gets approved must be what origin publishes now.
+        ctx.refresh()?;
     }
     let bundle = inspect(&ctx)?;
     let (add, conflicts) = excludes(&site.app_root)?;

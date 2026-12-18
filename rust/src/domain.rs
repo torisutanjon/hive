@@ -154,6 +154,20 @@ fn authorize(
     Ok(())
 }
 
+/// `repo.sync`, authorizing again on the pulled bundle before each run of `op`. The callers'
+/// first `authorize` refuses before any git; this one decides what gets written.
+fn synced<T>(
+    repo: &ContextRepo,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
+    mut op: impl FnMut() -> Result<(T, Option<String>), DomainError>,
+) -> Result<T, DomainError> {
+    repo.sync(|| {
+        authorize(repo, project, receipt)?;
+        op()
+    })
+}
+
 /// The receipt `hive setup` wrote for this project; None for schema 1 or no file.
 pub fn receipt(project: &Project, state_dir: &Path) -> Result<Option<TrustReceipt>, DomainError> {
     let Some(id) = manifest_id(project)? else {
@@ -416,7 +430,7 @@ pub fn write(
 ) -> Result<WriteResult, DomainError> {
     authorize(repo, project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
-    repo.sync(|| {
+    synced(repo, project, receipt, || {
         write_locked(
             repo,
             &req.path,
@@ -477,7 +491,7 @@ pub fn delete(
 ) -> Result<WriteResult, DomainError> {
     authorize(repo, project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
-    repo.sync(|| {
+    synced(repo, project, receipt, || {
         let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
         let path = utf8(&rel)?;
         if current_version(&abs)?.is_none() {
@@ -509,7 +523,7 @@ pub fn revert(
         return Err(context("commit must be a hex commit id"));
     }
     let author = author_line(&req.author)?;
-    repo.sync(|| {
+    synced(repo, project, receipt, || {
         let Some(sha) = repo.commit_id(&req.commit)? else {
             return Err(context("unknown commit"));
         };
@@ -567,7 +581,7 @@ pub fn new_ticket(
     }
     let author = author_line(&req.author)?;
     let quoted = serde_json::to_string(title).map_err(|_| DomainError::Internal)?;
-    repo.sync(|| {
+    synced(repo, project, receipt, || {
         let next = repo
             .ticket_names()?
             .iter()

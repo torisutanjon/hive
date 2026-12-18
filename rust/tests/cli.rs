@@ -228,6 +228,104 @@ fn g2_init_then_commit_and_load() {
     assert!(err.contains(".hive already exists"), "{err}");
 }
 
+/// A bare `new.git` behind the returned remote, with one commit on `branch` if given.
+fn new_remote(f: &Fixture, branch: Option<&str>) -> (&'static str, PathBuf) {
+    let remote = "git@github.com:example/new-context.git";
+    let root = f.tmp.path();
+    f.git(root, &["init", "-q", "--bare", "-b", "main", "new.git"]);
+    let bare = root.join("new.git");
+    let mapping = format!("url.{}.insteadOf", bare.display());
+    f.git(root, &["config", "--global", &mapping, remote]);
+    if let Some(branch) = branch {
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        let new = bare.to_str().expect("utf8");
+        f.git(&f.context, &["push", "-q", new, &refspec]);
+    }
+    (remote, bare)
+}
+
+fn init_at(f: &Fixture, remote: &str, branch: &str) -> (Output, PathBuf) {
+    let ctx = f.tmp.path().join("new-context");
+    let args = ["init", "--project-key", "APP", "--context-remote", remote];
+    let mut command = f.command(&args);
+    command
+        .args(["--branch", branch])
+        .env("HIVE_CONTEXT_DIR", &ctx);
+    (run(command, ""), ctx)
+}
+
+#[test]
+fn init_refuses_a_missing_branch_on_a_non_empty_remote() {
+    // HEAD of the bare repo is `main`: unborn after clone when only `dev` exists.
+    for existing in ["dev", "main"] {
+        let f = Fixture::new();
+        let (remote, bare) = new_remote(&f, Some(existing));
+        let before = f.git(&bare, &["for-each-ref"]);
+        let (out, ctx) = init_at(&f, remote, "other");
+        let err = fails(out);
+        assert!(err.contains("has no branch other"), "{err}");
+        assert!(!ctx.exists());
+        assert!(!f.app.join(".hive").exists());
+        assert_eq!(f.git(&bare, &["for-each-ref"]), before);
+    }
+}
+
+#[test]
+fn init_checks_out_the_requested_existing_branch() {
+    let f = Fixture::new();
+    let (remote, bare) = new_remote(&f, Some("dev"));
+    let before = f.git(&bare, &["for-each-ref"]);
+    let (out, ctx) = init_at(&f, remote, "dev");
+    let out = ok(out);
+    assert!(out.contains("seed skipped"), "{out}");
+    assert_eq!(f.git(&ctx, &["symbolic-ref", "--short", "HEAD"]), "dev");
+    assert!(ctx.join("project.md").is_file());
+    assert_eq!(f.git(&bare, &["for-each-ref"]), before);
+}
+
+#[test]
+fn setup_syncs_an_existing_clone_before_trusting_it() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    f.ssh_origin();
+    let state = state(&f);
+    let hive = |args: &[&str]| {
+        let mut command = Command::new("/usr/bin/setsid");
+        command
+            .args(["-w", env!("CARGO_BIN_EXE_hive")])
+            .args(args)
+            .current_dir(&f.app);
+        isolated(&mut command, f.tmp.path());
+        command
+            .env("HIVE_CONTEXT_DIR", &f.context)
+            .env("HIVE_STATE_DIR", &state);
+        run(command, "")
+    };
+    let root = f.tmp.path();
+    f.git(root, &["clone", "-q", "origin.git", "publisher"]);
+    let publisher = root.join("publisher");
+    fs::write(publisher.join("project.md"), "published\n").expect("write");
+    let identity = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-qam", "new"];
+    f.git(&publisher, &[&identity[..], &commit[..]].concat());
+    f.git(&publisher, &["push", "-q", "origin", "main"]);
+
+    let before = tree(root);
+    let out = ok(hive(&["setup", "--dry-run"]));
+    assert!(out.contains("may be stale"), "{out}");
+    assert_eq!(tree(root), before);
+
+    fs::write(f.context.join("stray"), "x").expect("write");
+    let err = fails(hive(&["setup"]));
+    assert!(err.contains("uncommitted changes"), "{err}");
+    fs::remove_file(f.context.join("stray")).expect("remove");
+
+    let err = fails(hive(&["setup"]));
+    assert!(err.contains("approval needs a terminal"), "{err}");
+    let [origin, local, _] = f.state();
+    assert_eq!(local, origin);
+}
+
 #[test]
 fn g3_setup_without_tty_refuses() {
     let f = Fixture::new();
