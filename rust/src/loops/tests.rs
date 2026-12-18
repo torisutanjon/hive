@@ -395,3 +395,103 @@ fn g5_intent_durable_and_resume_keeps_budgets() {
     assert_eq!(loop_state(&f, &run).unwrap().dispatches.len(), 1);
     assert!(!f.app_root.join("spawned.marker").exists());
 }
+
+#[test]
+fn g6_classify_table() {
+    let reply = |verdict, gates: &[&str], class| AgentReply {
+        schema_version: 1,
+        verdict,
+        failing_gates: gates.iter().map(|g| g.to_string()).collect(),
+        class,
+    };
+    let dispatched = |outcome, reply| Dispatched {
+        inv: 0,
+        outcome,
+        reply,
+        by_budget: false,
+    };
+    let fail = |class| StopReason::Failure { class };
+    let (p, e, r) = (Role::Planner, Role::Executor, Role::Verifier);
+    let (pass, no_fail) = (Verdict::Pass, Verdict::Fail);
+
+    let ok = Some(reply(pass, &[], None));
+    assert_eq!(
+        classify(p, &dispatched(Outcome::Passed, ok)),
+        Step::Continue
+    );
+    let bad = || Some(reply(no_fail, &[], None));
+    let got = classify(p, &dispatched(Outcome::Passed, bad()));
+    assert_eq!(got, Step::Stop(fail(FailureClass::Ambiguous)));
+    let got = classify(e, &dispatched(Outcome::Passed, bad()));
+    assert_eq!(got, Step::Stop(fail(FailureClass::Ambiguous)));
+    let stop = Some(reply(no_fail, &[], Some(FailureClass::PermissionDenied)));
+    let got = classify(p, &dispatched(Outcome::Passed, stop));
+    assert_eq!(got, Step::Stop(fail(FailureClass::PermissionDenied)));
+    let stop = Some(reply(pass, &[], Some(FailureClass::InvalidPolicy)));
+    let got = classify(e, &dispatched(Outcome::Passed, stop));
+    assert_eq!(got, Step::Stop(fail(FailureClass::InvalidPolicy)));
+    let none = Some(reply(no_fail, &[], Some(FailureClass::Ambiguous)));
+    let got = classify(r, &dispatched(Outcome::Passed, none));
+    assert_eq!(got, Step::Stop(fail(FailureClass::Ambiguous)));
+
+    let rejected = Some(reply(no_fail, &[], None));
+    let got = classify(r, &dispatched(Outcome::Passed, rejected));
+    assert_eq!(got, Step::Fail(FailureClass::VerifierRejected, Vec::new()));
+    let gated = Some(reply(no_fail, &["check"], None));
+    let got = classify(r, &dispatched(Outcome::Passed, gated));
+    assert_eq!(
+        got,
+        Step::Fail(FailureClass::GateFailed, vec!["check".into()])
+    );
+    let kept = Some(reply(no_fail, &[], Some(FailureClass::GateFailed)));
+    let got = classify(r, &dispatched(Outcome::Passed, kept));
+    assert_eq!(got, Step::Fail(FailureClass::GateFailed, Vec::new()));
+
+    let timed = Dispatched {
+        inv: 0,
+        outcome: Outcome::TimedOut,
+        reply: None,
+        by_budget: true,
+    };
+    let got = classify(e, &timed);
+    let limit = StopReason::Exhausted {
+        limit: Limit::MaxDurationSeconds,
+        action: OnExhaustion::RequireHuman,
+    };
+    assert_eq!(got, Step::Stop(limit));
+}
+
+#[test]
+fn g6_stop_classes_never_retry() {
+    for class in [
+        "permission_denied",
+        "invalid_policy",
+        "missing_credentials",
+        "ambiguous",
+    ] {
+        let f = fix();
+        let v = begin(&f, "looping");
+        let planner = say(&format!(
+            r#"{{"schema_version":1,"verdict":"fail","class":"{class}"}}"#
+        ));
+        let b = bind(&f, &planner, &say(PASS), &say(PASS)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let view = go(&f, &v.run, &b, &cancel).unwrap();
+        let want: FailureClass = serde_json::from_str(&format!("\"{class}\"")).unwrap();
+        assert_eq!(view.stopped, Some(StopReason::Failure { class: want }));
+        assert_eq!(view.invocations, 1, "{class}");
+        assert_eq!(go(&f, &v.run, &b, &cancel).unwrap(), view, "{class}");
+        assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 1);
+    }
+
+    let f = fix();
+    let v = begin(&f, "looping");
+    let verifier = say(r#"{"schema_version":1,"verdict":"fail","class":"missing_credentials"}"#);
+    let b = bind(&f, &say(PASS), &say(PASS), &verifier).unwrap();
+    let view = go(&f, &v.run, &b, &AtomicBool::new(false)).unwrap();
+    let stop = StopReason::Failure {
+        class: FailureClass::MissingCredentials,
+    };
+    assert_eq!(view.stopped, Some(stop));
+    assert_eq!(view.invocations, 3);
+}

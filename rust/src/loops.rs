@@ -45,6 +45,7 @@ struct Dispatched {
     by_budget: bool,
 }
 
+#[derive(Debug, PartialEq)]
 enum Step {
     Continue,
     Fail(FailureClass, Vec<String>),
@@ -315,13 +316,18 @@ fn classify(role: Role, d: &Dispatched) -> Step {
     let Some(reply) = d.reply.as_ref().filter(|_| d.outcome == Outcome::Passed) else {
         return ambiguous;
     };
+    if let Some(class) = reply.class.filter(|c| !c.retry()) {
+        return Step::Stop(StopReason::Failure { class });
+    }
     match (reply.verdict, role) {
         (Verdict::Pass, _) => Step::Continue,
-        (Verdict::Fail, Role::Verifier) if reply.failing_gates.is_empty() => {
-            Step::Fail(FailureClass::VerifierRejected, Vec::new())
-        }
         (Verdict::Fail, Role::Verifier) => {
-            Step::Fail(FailureClass::GateFailed, reply.failing_gates.clone())
+            let default = if reply.failing_gates.is_empty() {
+                FailureClass::VerifierRejected
+            } else {
+                FailureClass::GateFailed
+            };
+            Step::Fail(reply.class.unwrap_or(default), reply.failing_gates.clone())
         }
         (Verdict::Fail, _) => ambiguous,
     }
