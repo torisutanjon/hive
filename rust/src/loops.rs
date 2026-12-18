@@ -433,6 +433,17 @@ fn lock_tree(root: &Path) -> Result<File, DomainError> {
     Ok(dir)
 }
 
+/// Unlocks on return, so a child spawned meanwhile by another thread cannot keep the tree
+/// locked. Drop does not run if hive dies, so an orphan still holds the lock then.
+struct TreeLock(File);
+
+impl Drop for TreeLock {
+    fn drop(&mut self) {
+        // Failure leaves the lock to the descriptor's close.
+        let _ = self.0.unlock();
+    }
+}
+
 pub fn run_loop(
     env: &Env,
     bindings: &Bindings,
@@ -475,7 +486,9 @@ pub fn run_loop(
     };
     // Held until return. A stopped loop mutates nothing, so it needs no lock.
     let stopped = r.loop_state.as_ref().is_some_and(|l| l.stopped.is_some());
-    let _lock = (!stopped).then(|| lock_tree(&root)).transpose()?;
+    let _lock = (!stopped)
+        .then(|| lock_tree(&root).map(TreeLock))
+        .transpose()?;
     let state = env.journal.transact(|st| {
         machine::loop_admit(st, run, &caller, (env.now)(), &cfg.budgets, &worktree)
     })?;

@@ -956,6 +956,18 @@ fn g12_orphan_child_keeps_the_tree_locked() {
 }
 
 #[test]
+fn g12_returning_releases_a_lock_an_unrelated_child_inherited() {
+    let dir = TempDir::new().unwrap();
+    let lock = TreeLock(lock_tree(dir.path()).unwrap());
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    drop(lock);
+    let again = lock_tree(dir.path()).map(drop);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    again.unwrap();
+}
+
+#[test]
 fn g13_gates_are_bounded_by_the_duration_budget() {
     let f = fix();
     set_policy(
