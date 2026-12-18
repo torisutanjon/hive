@@ -974,3 +974,66 @@ fn g2_apply_loop_events() {
     assert!(ls.open().is_none());
     assert_eq!(ls.stopped, Some(StopReason::Succeeded));
 }
+
+#[test]
+fn g2_loop_guard_and_admit() {
+    let budgets = LoopPolicy {
+        max_iterations: 3,
+        max_duration_seconds: 60,
+        max_agent_invocations: 12,
+        no_progress_limit: 2,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let (mut s, _) = fixture("04-implement");
+    let guarded = |s: &State, who: &Caller, now| loop_guard(s, "r1", who, now).cloned();
+    let admit = |s: &State, who: &Caller, now| loop_admit(s, "r1", who, now, &budgets, "w");
+    let other = Caller {
+        owner: "you".into(),
+        epoch: 2,
+    };
+    let old = Caller {
+        owner: "me".into(),
+        epoch: 1,
+    };
+    for (who, now, want) in [
+        (&other, 10, RunError::NotOwner),
+        (&old, 10, RunError::Fenced),
+        (&me(), 1000, RunError::LeaseExpired),
+    ] {
+        assert_eq!(guarded(&s, who, now).unwrap_err(), want);
+        assert_eq!(admit(&s, who, now).unwrap_err(), want);
+    }
+    assert_eq!(guarded(&s, &me(), 10), Err(RunError::Corrupt));
+    assert_eq!(
+        loop_guard(&s, "nope", &me(), 10).err(),
+        Some(RunError::UnknownRun)
+    );
+    assert_eq!(
+        loop_admit(&s, "nope", &me(), 10, &budgets, "w"),
+        Err(RunError::UnknownRun)
+    );
+
+    let renewed = Event::LeaseRenewed {
+        run: "r1".into(),
+        expires: 10 + LEASE_TTL,
+    };
+    let started = Event::LoopStarted {
+        run: "r1".into(),
+        epoch: 2,
+        budgets,
+        worktree: "w".into(),
+    };
+    let fresh = admit(&s, &me(), 10).unwrap();
+    assert_eq!(fresh, vec![started, renewed.clone()]);
+    for e in &fresh {
+        s.apply(e).unwrap();
+    }
+    assert_eq!(admit(&s, &me(), 10), Ok(vec![renewed]));
+    assert!(guarded(&s, &me(), 10).is_ok());
+
+    run_mut(&mut s).loop_state.as_mut().unwrap().stopped = Some(StopReason::Cancelled);
+    assert_eq!(guarded(&s, &me(), 10), Err(RunError::NotActive));
+    run_mut(&mut s).status = R::Blocked;
+    assert_eq!(guarded(&s, &me(), 10), Err(RunError::NotActive));
+    assert_eq!(admit(&s, &me(), 10), Err(RunError::NotActive));
+}

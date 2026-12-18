@@ -825,6 +825,57 @@ pub fn start_attempt(
     }])
 }
 
+/// Active run, caller holds the lease, loop present and not stopped.
+pub fn loop_guard<'a>(
+    state: &'a State,
+    run: &str,
+    who: &Caller,
+    now: u64,
+) -> Result<&'a LoopState, RunError> {
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    if r.status != RunStatus::Active {
+        return Err(RunError::NotActive);
+    }
+    check_lease(&r.lease, who, now)?;
+    let ls = r.loop_state.as_ref().ok_or(RunError::Corrupt)?;
+    if ls.stopped.is_some() {
+        return Err(RunError::NotActive);
+    }
+    Ok(ls)
+}
+
+/// LoopStarted + LeaseRenewed for a fresh loop; only LeaseRenewed to resume an existing one.
+pub fn loop_admit(
+    state: &State,
+    run: &str,
+    who: &Caller,
+    now: u64,
+    budgets: &LoopPolicy,
+    worktree: &str,
+) -> Result<Vec<Event>, RunError> {
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    if r.status != RunStatus::Active {
+        return Err(RunError::NotActive);
+    }
+    check_lease(&r.lease, who, now)?;
+    let renewed = Event::LeaseRenewed {
+        run: run.to_string(),
+        expires: now + LEASE_TTL,
+    };
+    if r.loop_state.is_some() {
+        return Ok(vec![renewed]);
+    }
+    Ok(vec![
+        Event::LoopStarted {
+            run: run.to_string(),
+            epoch: r.lease.epoch,
+            budgets: *budgets,
+            worktree: worktree.to_string(),
+        },
+        renewed,
+    ])
+}
+
 /// The manual edges outside a run; every other status change comes from a run move.
 fn manual_edge(state: &State, ticket: &str, to: TicketStatus) -> bool {
     use TicketStatus::*;
