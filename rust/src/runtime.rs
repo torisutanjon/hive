@@ -68,13 +68,13 @@ fn valid_ticket(ticket: &str) -> Result<(), DomainError> {
 
 /// The bundle as `trust` hashed it. Stages and command definitions are parsed from these
 /// bytes, never from a second read of the working tree, so they match the digest.
-struct Bundle {
-    snapshot: Vec<(String, Vec<u8>)>,
-    digest: String,
+pub(crate) struct Bundle {
+    pub(crate) snapshot: Vec<(String, Vec<u8>)>,
+    pub(crate) digest: String,
 }
 
 impl Bundle {
-    fn stages(&self, env: &Env) -> Result<Vec<Stage>, DomainError> {
+    pub(crate) fn stages(&self, env: &Env) -> Result<Vec<Stage>, DomainError> {
         context::stages_in(&self.snapshot, env.workflow)
     }
 
@@ -84,7 +84,7 @@ impl Bundle {
 }
 
 /// First step of every op: the receipt must match this project and the current bundle.
-fn trust(env: &Env) -> Result<Bundle, DomainError> {
+pub(crate) fn trust(env: &Env) -> Result<Bundle, DomainError> {
     let snapshot = bundle_snapshot(env.ctx)?;
     let digest = bundle_digest(&snapshot);
     let expected = TrustContext {
@@ -95,7 +95,7 @@ fn trust(env: &Env) -> Result<Bundle, DomainError> {
     Ok(Bundle { snapshot, digest })
 }
 
-fn observe(env: &Env, digest: &str) -> Result<Fingerprint, DomainError> {
+pub(crate) fn observe(env: &Env, digest: &str) -> Result<Fingerprint, DomainError> {
     evidence::fingerprint(env.app, &env.app.root, digest).map_err(evidence_err)
 }
 
@@ -354,4 +354,4 @@ pub fn status(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

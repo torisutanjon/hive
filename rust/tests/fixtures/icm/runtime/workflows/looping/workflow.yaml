@@ -1,0 +1,8 @@
+id: looping
+title: Looping
+summary: Runtime fixture for the bounded agent loop.
+status: active
+roles: {planner: mock-plan, executor: mock-exec, verifier: mock-verify}
+loop: {max_iterations: 3, max_duration_seconds: 60, max_agent_invocations: 9, no_progress_limit: 3, on_exhaustion: require_human}
+stages:
+  - {id: 03-test, contract: workflows/looping/03-test/STAGE.md, gates: [{command: check, expect: pass}]}

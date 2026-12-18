@@ -87,7 +87,7 @@ fn valid_env_name(name: &str) -> bool {
         && !DENIED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-fn validate(def: &Def) -> Result<(), CommandError> {
+pub(crate) fn validate(def: &Def) -> Result<(), CommandError> {
     let argv_bytes: usize = def.argv.iter().map(String::len).sum();
     let ok = def.schema_version == 1
         && valid_id(&def.id)
