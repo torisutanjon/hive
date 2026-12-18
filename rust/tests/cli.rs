@@ -1376,3 +1376,60 @@ fn g6_doctor_names_missing_codex() {
     let out = doctor();
     assert!(out.status.success(), "{out:?}");
 }
+
+#[test]
+fn g8_onboarding_without_node() {
+    let f = Fixture::new();
+    let root = f.tmp.path();
+    let remote = "git@github.com:example/new-context.git";
+    f.git(root, &["init", "-q", "--bare", "-b", "main", "new.git"]);
+    let mapping = format!("url.{}.insteadOf", root.join("new.git").display());
+    f.git(root, &["config", "--global", &mapping, remote]);
+
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let git = Command::new("which")
+        .arg("git")
+        .output()
+        .expect("which git");
+    let git = PathBuf::from(String::from_utf8(git.stdout).expect("utf8").trim());
+    std::os::unix::fs::symlink(git, bin.join("git")).expect("symlink git");
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).expect("symlink sh");
+    fake_bin(&f, "bin/claude", "2.1.348 (Claude Code)");
+    fake_bin(&f, "bin/codex", "codex-cli 0.178.0");
+    let hive = |dir: &Path, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hive"));
+        command.args(args).current_dir(dir).env("PATH", &bin);
+        isolated(&mut command, root);
+        command
+    };
+
+    let app = f.app.clone();
+    ok(run(
+        hive(
+            &app,
+            &["init", "--project-key", "APP", "--context-remote", remote],
+        ),
+        "",
+    ));
+    f.git(&app, &["add", ".hive/project.yaml"]);
+    f.git(&app, &["commit", "-qm", "manifest"]);
+
+    let clone = root.join("b");
+    f.git(root, &["clone", "-q", app.to_str().expect("utf8"), "b"]);
+    let call = format!("{} setup", env!("CARGO_BIN_EXE_hive"));
+    let mut setup = Command::new("/usr/bin/script");
+    setup
+        .args(["-qec", call.as_str(), "/dev/null"])
+        .current_dir(&clone)
+        .env("PATH", &bin)
+        .env("SHELL", "/bin/sh");
+    isolated(&mut setup, root);
+    let out = ok(run(setup, "yes\n"));
+    assert!(out.contains("trust: approved"), "{out}");
+
+    ok(run(hive(&clone, &["attach", "--agent", "codex"]), ""));
+    ok(run(hive(&clone, &["doctor"]), ""));
+    ok(run(hive(&clone, &["detach"]), ""));
+    assert_eq!(f.git(&clone, &["status", "--porcelain"]), "");
+}
