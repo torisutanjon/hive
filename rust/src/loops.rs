@@ -5,9 +5,13 @@
 mod tests;
 
 use std::collections::BTreeSet;
+use std::fs::{File, TryLockError};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use rustix::io::{FdFlags, fcntl_setfd};
 
 use crate::agents::{self, AgentReply, AgentRequest, Bindings, FailureClass, Role, Verdict};
 use crate::commands::{self, Outcome, Prepared};
@@ -215,13 +219,19 @@ impl Driver<'_> {
             return self.stop(StopReason::Unresolved { inv });
         }
         loop {
-            if ls.iterations >= self.budgets.max_iterations {
+            // A resume continues an iteration whose planner or executor already finished.
+            let done = match ls.dispatches.last().map(|d| d.role) {
+                Some(Role::Planner) => 1,
+                Some(Role::Executor) => 2,
+                _ => 0,
+            };
+            if done == 0 && ls.iterations >= self.budgets.max_iterations {
                 let reason = self.exhausted(Limit::MaxIterations);
                 return self.stop(reason);
             }
-            let iteration = ls.iterations + 1;
+            let iteration = ls.iterations + u32::from(done == 0);
             let previous = last_failing_gates(&ls);
-            for role in [Role::Planner, Role::Executor] {
+            for role in [Role::Planner, Role::Executor].into_iter().skip(done) {
                 if self.cancelled() {
                     return self.stop(StopReason::Cancelled);
                 }
@@ -247,19 +257,26 @@ impl Driver<'_> {
                 return self.stop(StopReason::Cancelled);
             }
             let mut failed = Vec::new();
-            // ponytail: gate commands are not clamped to the remaining duration budget; the
-            // stop lands at the check before the verifier. Clamping needs a timeout parameter
-            // on runtime::verify.
             for gate in &self.stage.gates {
-                let attempt = runtime::verify(
+                let left = self.remaining_ms(&ls);
+                if left == 0 {
+                    let reason = self.exhausted(Limit::MaxDurationSeconds);
+                    return self.stop(reason);
+                }
+                let attempt = runtime::verify_within(
                     self.env,
                     self.run,
                     self.caller.epoch,
                     &gate.command,
                     self.cancel,
+                    Duration::from_millis(left),
                 )?;
                 if attempt.outcome == Outcome::Cancelled {
                     return self.stop(StopReason::Cancelled);
+                }
+                if attempt.outcome == Outcome::TimedOut && self.remaining_ms(&ls) == 0 {
+                    let reason = self.exhausted(Limit::MaxDurationSeconds);
+                    return self.stop(reason);
                 }
                 if !attempt.outcome.satisfies(gate.expect) {
                     failed.push(gate.command.clone());
@@ -403,6 +420,19 @@ fn view(run: &str, ls: &LoopState) -> LoopView {
     }
 }
 
+/// Exclusive flock on the app root itself, so every state dir sees it. The descriptor is
+/// inheritable: a spawned child keeps the tree locked even if hive dies before recording it.
+fn lock_tree(root: &Path) -> Result<File, DomainError> {
+    let dir = File::open(root).map_err(|_| DomainError::Internal)?;
+    match dir.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Err(RunError::WorktreeBusy.into()),
+        Err(TryLockError::Error(_)) => return Err(DomainError::Internal),
+    }
+    fcntl_setfd(&dir, FdFlags::empty()).map_err(|_| DomainError::Internal)?;
+    Ok(dir)
+}
+
 pub fn run_loop(
     env: &Env,
     bindings: &Bindings,
@@ -443,6 +473,9 @@ pub fn run_loop(
         owner: env.owner.clone(),
         epoch,
     };
+    // Held until return. A stopped loop mutates nothing, so it needs no lock.
+    let stopped = r.loop_state.as_ref().is_some_and(|l| l.stopped.is_some());
+    let _lock = (!stopped).then(|| lock_tree(&root)).transpose()?;
     let state = env.journal.transact(|st| {
         machine::loop_admit(st, run, &caller, (env.now)(), &cfg.budgets, &worktree)
     })?;

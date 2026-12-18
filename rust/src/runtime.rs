@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use crate::agents;
 use crate::commands::{self, CommandError, Outcome};
@@ -260,6 +261,18 @@ pub fn verify(
     command: &str,
     cancel: &AtomicBool,
 ) -> Result<AttemptView, DomainError> {
+    verify_within(env, run, epoch, command, cancel, Duration::MAX)
+}
+
+/// `verify` with the command's timeout also capped at `cap`.
+pub(crate) fn verify_within(
+    env: &Env,
+    run: &str,
+    epoch: u64,
+    command: &str,
+    cancel: &AtomicBool,
+    cap: Duration,
+) -> Result<AttemptView, DomainError> {
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
     let current = env.journal.read()?;
@@ -276,7 +289,8 @@ pub fn verify(
         return Err(RunError::IllegalMove.into());
     }
     let def = bundle.def(command)?;
-    let prepared = commands::prepare(def, &stage.id, &env.app.root).map_err(cmd_err)?;
+    let mut prepared = commands::prepare(def, &stage.id, &env.app.root).map_err(cmd_err)?;
+    prepared.timeout = prepared.timeout.min(cap);
     let pre = observe(env, &bundle.digest)?;
     let caller = Caller {
         owner: env.owner.clone(),

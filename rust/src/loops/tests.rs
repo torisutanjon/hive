@@ -899,3 +899,138 @@ fn g9_loop_sources_have_no_remote_calls() {
         }
     }
 }
+
+#[test]
+fn g12_tree_lock_spans_state_dirs() {
+    const WAIT: &str =
+        r#"touch started; while [ ! -f release ]; do sleep 0.02; done; printf %s "$0""#;
+    const BUSY: &str = "another run is mutating this working tree";
+    let (f, other) = (fix(), fix());
+    let v = begin(&f, "looping");
+    let w = begin(&other, "looping");
+    let planner = ["/bin/sh", "-c", WAIT, PASS].map(String::from);
+    let b = bind(&f, &planner, &say(PASS), &say(PASS)).unwrap();
+    let mock_b = mocks(&other).unwrap();
+    let (r, n) = (good_receipt(&other), &now);
+    let second = Env {
+        app: &f.app,
+        ..env(&other, "looping", Some(&r), n)
+    };
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let first = s.spawn(|| go(&f, &v.run, &b, &cancel));
+        for _ in 0..500 {
+            if f.app_root.join("started").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got = run_loop(&second, &mock_b, &w.run, 1, &cancel);
+        std::fs::write(f.app_root.join("release"), "").unwrap();
+        assert_eq!(got.unwrap_err().to_string(), BUSY);
+        let view = first.join().unwrap().unwrap();
+        assert_eq!(view.stopped, Some(StopReason::Succeeded));
+    });
+    assert!(loop_state(&other, &w.run).is_none());
+}
+
+#[test]
+fn g12_orphan_child_keeps_the_tree_locked() {
+    let dir = TempDir::new().unwrap();
+    let lock = lock_tree(dir.path()).unwrap();
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    drop(lock);
+    let busy = lock_tree(dir.path()).map(drop);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(
+        busy.unwrap_err().to_string(),
+        "another run is mutating this working tree"
+    );
+    // A child spawned by a parallel test may hold the descriptor briefly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lock_tree(dir.path()).is_err() {
+        assert!(Instant::now() < deadline, "tree still locked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn g13_gates_are_bounded_by_the_duration_budget() {
+    let f = fix();
+    set_policy(
+        &f,
+        "max_iterations: 3, max_duration_seconds: 1, max_agent_invocations: 2, no_progress_limit: 3",
+    );
+    let path = f.ctx_root.join("commands/check.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let slow = yaml
+        .replace("/usr/bin/true", "/bin/sleep")
+        .replace("argv: []", "argv: [\"30\"]")
+        .replace("timeout_seconds: 5", "timeout_seconds: 10");
+    std::fs::write(&path, slow).unwrap();
+    let v = begin(&f, "looping");
+    let b = bind(&f, &say(PASS), &say(PASS), &say(PASS)).unwrap();
+    let started = Instant::now();
+    let view = go(&f, &v.run, &b, &AtomicBool::new(false)).unwrap();
+    let stopped = StopReason::Exhausted {
+        limit: Limit::MaxDurationSeconds,
+        action: OnExhaustion::RequireHuman,
+    };
+    assert_eq!(view.stopped, Some(stopped));
+    assert_eq!(view.invocations, 2);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn g14_resume_finishes_the_interrupted_iteration() {
+    let (p, e, r) = (Role::Planner, Role::Executor, Role::Verifier);
+    for done in [&[p][..], &[p, e]] {
+        let f = fix();
+        let v = begin(&f, "looping");
+        let run = v.run.clone();
+        let mut history = vec![Event::LoopStarted {
+            run: run.clone(),
+            epoch: 1,
+            budgets: LoopPolicy {
+                max_iterations: 1,
+                max_duration_seconds: 60,
+                max_agent_invocations: 9,
+                no_progress_limit: 3,
+                on_exhaustion: OnExhaustion::RequireHuman,
+            },
+            worktree: "wt".into(),
+        }];
+        for (inv, &role) in (0..).zip(done) {
+            history.push(Event::DispatchIntent {
+                run: run.clone(),
+                epoch: 1,
+                inv,
+                role,
+                iteration: 1,
+                binding_hash: "h".into(),
+            });
+            history.push(Event::DispatchFinished {
+                run: run.clone(),
+                epoch: 1,
+                inv,
+                outcome: Outcome::Passed,
+                class: None,
+                failing_gates: Vec::new(),
+                elapsed_ms: 0,
+                fingerprint: None,
+            });
+        }
+        f.journal.transact(|_| Ok(history)).unwrap();
+        let b = bind(&f, &say(PASS), &say(PASS), &say(PASS)).unwrap();
+        let view = go(&f, &run, &b, &AtomicBool::new(false)).unwrap();
+        assert_eq!(view.stopped, Some(StopReason::Succeeded));
+        let ls = loop_state(&f, &run).unwrap();
+        let got: Vec<_> = ls
+            .dispatches
+            .iter()
+            .map(|d| (d.role, d.iteration))
+            .collect();
+        assert_eq!(got, [(p, 1), (e, 1), (r, 1)]);
+    }
+}
