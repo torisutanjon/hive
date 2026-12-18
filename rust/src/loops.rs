@@ -326,6 +326,11 @@ fn classify(role: Role, d: &Dispatched) -> Step {
     if d.outcome == Outcome::Cancelled {
         return Step::Stop(StopReason::Cancelled);
     }
+    if d.outcome == Outcome::SpawnFailed {
+        return Step::Stop(StopReason::Failure {
+            class: FailureClass::AdapterUnavailable,
+        });
+    }
     if d.outcome == Outcome::TimedOut && d.by_budget {
         return Step::Stop(StopReason::Exhausted {
             limit: Limit::MaxDurationSeconds,
@@ -418,10 +423,6 @@ pub fn run_loop(
     if ls.stopped.is_some() {
         return Ok(view(run, &ls));
     }
-    // An unbound role is a recorded stop from HIVE-029 Goal 9.
-    if roles.iter().any(|(_, p)| p.is_none()) {
-        return Err(DomainError::Internal);
-    }
     let mut driver = Driver {
         env,
         run,
@@ -433,5 +434,10 @@ pub fn run_loop(
         digest: &bundle.digest,
         last: Instant::now(),
     };
+    if driver.roles.iter().any(|(_, p)| p.is_none()) {
+        return driver.stop(StopReason::Failure {
+            class: FailureClass::AdapterUnavailable,
+        });
+    }
     driver.drive(ls)
 }

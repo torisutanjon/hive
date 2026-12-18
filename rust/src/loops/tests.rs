@@ -1,15 +1,19 @@
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+use tempfile::TempDir;
 
 use super::*;
 use crate::agents::{ADAPTERS_FILE, AgentError, load_bindings};
 use crate::context::OnExhaustion;
 use crate::journal::Journal;
 use crate::machine::{Limit, LoopState, TicketStatus};
-use crate::runtime::tests::{Fix, PROJECT, begin, env, fix, good_receipt, now};
+use crate::runtime::tests::{Fix, PROJECT, begin, env, fix, git, good_receipt, now};
 
 const PASS: &str = r#"{"schema_version":1,"verdict":"pass"}"#;
 const FAIL: &str = r#"{"schema_version":1,"verdict":"fail"}"#;
@@ -641,4 +645,193 @@ fn g8_one_mutator_and_fenced_takeover() {
     let view = run_loop(&other, &mock_b, &v.run, 2, &AtomicBool::new(false)).unwrap();
     assert_eq!(view.stopped, Some(StopReason::Unresolved { inv: 0 }));
     assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 1);
+}
+
+/// A fresh fixture whose app repo has a bare `origin` remote.
+fn with_origin() -> (Fix, TempDir) {
+    let f = fix();
+    let origin = TempDir::new().unwrap();
+    git(origin.path(), &["init", "-q", "--bare"]);
+    let url = origin.path().to_str().unwrap();
+    git(&f.app_root, &["remote", "add", "origin", url]);
+    (f, origin)
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn set_policy(f: &Fix, policy: &str) {
+    let path = f.ctx_root.join("workflows/looping/workflow.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    assert!(yaml.contains(LOOP_LINE));
+    let loop_line = format!("loop: {{{policy}, on_exhaustion: require_human}}");
+    std::fs::write(&path, yaml.replace(LOOP_LINE, &loop_line)).unwrap();
+}
+
+/// No remote refs, no merge commits, HEAD unchanged, every dispatch on a bound adapter.
+fn assert_local(f: &Fix, origin: &Path, head: &str, b: &Bindings) {
+    assert_eq!(git_stdout(origin, &["for-each-ref"]), "", "remote refs");
+    assert_eq!(git_stdout(&f.app_root, &["log", "--merges"]), "", "merges");
+    assert_eq!(
+        git_stdout(&f.app_root, &["rev-parse", "HEAD"]),
+        head,
+        "HEAD"
+    );
+    let bound: Vec<String> = ["mock-plan", "mock-exec", "mock-verify"]
+        .iter()
+        .filter_map(|id| b.prepare(id, &f.app_root).unwrap())
+        .map(|p| p.def_hash)
+        .collect();
+    for run in f.journal.read().unwrap().runs.values() {
+        for d in run.loop_state.iter().flat_map(|ls| &ls.dispatches) {
+            assert!(bound.contains(&d.binding_hash), "unbound dispatch");
+        }
+    }
+}
+
+#[test]
+fn g9_local_only_and_unavailable_adapter() {
+    const BUDGETS: LoopPolicy = LoopPolicy {
+        max_iterations: 3,
+        max_duration_seconds: 60,
+        max_agent_invocations: 9,
+        no_progress_limit: 3,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let cancelled = StopReason::Cancelled;
+    let no_cancel = || AtomicBool::new(false);
+
+    // success
+    let (f, origin) = with_origin();
+    let v = begin(&f, "looping");
+    let b = bind(&f, &say(PASS), &say(PASS), &say(PASS)).unwrap();
+    let head = git_stdout(&f.app_root, &["rev-parse", "HEAD"]);
+    let view = go(&f, &v.run, &b, &no_cancel()).unwrap();
+    assert_eq!(view.stopped, Some(StopReason::Succeeded));
+    assert_local(&f, origin.path(), &head, &b);
+
+    // adapter failure
+    let (f, origin) = with_origin();
+    let v = begin(&f, "looping");
+    let b = bind(&f, &["/bin/false".into()], &say(PASS), &say(PASS)).unwrap();
+    let head = git_stdout(&f.app_root, &["rev-parse", "HEAD"]);
+    let view = go(&f, &v.run, &b, &no_cancel()).unwrap();
+    assert!(matches!(view.stopped, Some(StopReason::Failure { .. })));
+    assert_local(&f, origin.path(), &head, &b);
+
+    // exhaustion
+    let (f, origin) = with_origin();
+    set_policy(
+        &f,
+        "max_iterations: 1, max_duration_seconds: 60, max_agent_invocations: 9, no_progress_limit: 3",
+    );
+    let v = begin(&f, "looping");
+    let b = bind(&f, &say(PASS), &say(PASS), &say(FAIL)).unwrap();
+    let head = git_stdout(&f.app_root, &["rev-parse", "HEAD"]);
+    let view = go(&f, &v.run, &b, &no_cancel()).unwrap();
+    assert_eq!(
+        view.stopped,
+        Some(StopReason::Exhausted {
+            limit: Limit::MaxIterations,
+            action: OnExhaustion::RequireHuman,
+        })
+    );
+    assert_local(&f, origin.path(), &head, &b);
+
+    // resume: an unresolved planner intent is stopped, never replayed
+    let (f, origin) = with_origin();
+    let v = begin(&f, "looping");
+    let b = mocks(&f).unwrap();
+    let head = git_stdout(&f.app_root, &["rev-parse", "HEAD"]);
+    let planner = b
+        .prepare("mock-plan", &f.app_root)
+        .unwrap()
+        .unwrap()
+        .def_hash;
+    f.journal
+        .transact(|_| {
+            Ok(vec![
+                Event::LoopStarted {
+                    run: v.run.clone(),
+                    epoch: 1,
+                    budgets: BUDGETS,
+                    worktree: "w".into(),
+                },
+                Event::DispatchIntent {
+                    run: v.run.clone(),
+                    epoch: 1,
+                    inv: 0,
+                    role: Role::Planner,
+                    iteration: 1,
+                    binding_hash: planner.clone(),
+                },
+            ])
+        })
+        .unwrap();
+    let view = go(&f, &v.run, &b, &no_cancel()).unwrap();
+    assert_eq!(view.stopped, Some(StopReason::Unresolved { inv: 0 }));
+    assert_local(&f, origin.path(), &head, &b);
+
+    // cancellation before any dispatch
+    let (f, origin) = with_origin();
+    let v = begin(&f, "looping");
+    let b = mocks(&f).unwrap();
+    let head = git_stdout(&f.app_root, &["rev-parse", "HEAD"]);
+    let view = go(&f, &v.run, &b, &AtomicBool::new(true)).unwrap();
+    assert_eq!(view.stopped, Some(cancelled));
+    assert!(loop_state(&f, &v.run).unwrap().dispatches.is_empty());
+    assert_local(&f, origin.path(), &head, &b);
+
+    // a planner executable that does not exist is a recorded stop after one dispatch
+    let (f, _origin) = with_origin();
+    let v = begin(&f, "looping");
+    let missing = ["/nonexistent/hive-mock".into()];
+    let b = bind(&f, &missing, &say(PASS), &say(PASS)).unwrap();
+    let view = go(&f, &v.run, &b, &no_cancel()).unwrap();
+    let unavailable = StopReason::Failure {
+        class: FailureClass::AdapterUnavailable,
+    };
+    assert_eq!(view.stopped, Some(unavailable.clone()));
+    assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 1);
+
+    // a role whose adapter id is unbound is a recorded stop with no dispatch
+    let (f, _origin) = with_origin();
+    let path = f.ctx_root.join("workflows/looping/workflow.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        yaml.replace("verifier: mock-verify", "verifier: mock-gone"),
+    )
+    .unwrap();
+    let v = begin(&f, "looping");
+    let b = mocks(&f).unwrap();
+    let view = go(&f, &v.run, &b, &no_cancel()).unwrap();
+    assert_eq!(view.stopped, Some(unavailable));
+    assert!(loop_state(&f, &v.run).unwrap().dispatches.is_empty());
+}
+
+#[test]
+fn g9_loop_sources_have_no_remote_calls() {
+    let sources = [include_str!("../loops.rs"), include_str!("../agents.rs")];
+    let forbidden = [
+        "\"push\"",
+        "\"merge\"",
+        "\"pull\"",
+        "\"fetch\"",
+        "http://",
+        "https://",
+        "git push",
+        "git merge",
+    ];
+    for src in sources {
+        for needle in forbidden {
+            assert!(!src.contains(needle), "{needle}");
+        }
+    }
 }
