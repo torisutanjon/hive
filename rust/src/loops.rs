@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use crate::agents::{Bindings, Role};
 use crate::context;
 use crate::domain::DomainError;
-use crate::machine::RunError;
+use crate::machine::{RunError, StopReason};
 use crate::runtime::{self, Env};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -19,7 +19,7 @@ pub struct LoopView {
     pub invocations: u64,
     pub active_ms: u64,
     pub streak: u32,
-    pub stopped: Option<()>,
+    pub stopped: Option<StopReason>,
 }
 
 pub fn run_loop(

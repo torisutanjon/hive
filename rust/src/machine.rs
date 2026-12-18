@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::{FailureClass, Role};
 use crate::commands::Outcome;
-use crate::context::Stage;
+use crate::context::{LoopPolicy, OnExhaustion, Stage};
 use crate::evidence::Fingerprint;
 
 /// Lease lifetime in seconds, renewed on every successful op by the holder.
@@ -70,6 +71,10 @@ pub enum RunError {
     InsideRepo,
     #[error("invalid project id")]
     BadProjectId,
+    #[error("another run is mutating this working tree")]
+    WorktreeBusy,
+    #[error("a prior dispatch is still running")]
+    ChildAlive,
     #[error(transparent)]
     Trust(#[from] crate::security::TrustError),
 }
@@ -104,6 +109,75 @@ pub struct Approval {
     pub subject: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)] // journalled names, fixed by the loop design
+pub enum Limit {
+    MaxIterations,
+    MaxDurationSeconds,
+    MaxAgentInvocations,
+    NoProgressLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Succeeded,
+    Exhausted {
+        limit: Limit,
+        action: OnExhaustion,
+    },
+    Failure {
+        class: FailureClass,
+    },
+    Cancelled,
+    /// A dispatch without a finish record, found on resume; never replayed.
+    Unresolved {
+        inv: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DispatchEnd {
+    pub outcome: Outcome,
+    pub class: Option<FailureClass>,
+    pub failing_gates: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dispatch {
+    pub inv: u64,
+    pub role: Role,
+    pub iteration: u32,
+    pub binding_hash: String,
+    pub pgid: Option<u32>,
+    pub finished: Option<DispatchEnd>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopState {
+    pub budgets: LoopPolicy,
+    pub worktree: String,
+    pub iterations: u32,
+    pub active_ms: u64,
+    pub streak: u32,
+    pub last_fingerprint: Option<String>,
+    pub dispatches: Vec<Dispatch>,
+    pub stopped: Option<StopReason>,
+}
+
+impl LoopState {
+    pub fn invocations(&self) -> u64 {
+        self.dispatches.len() as u64
+    }
+
+    /// The last dispatch, if it has no finish record.
+    pub fn open(&self) -> Option<&Dispatch> {
+        self.dispatches.last().filter(|d| d.finished.is_none())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunState {
     pub id: String,
@@ -116,6 +190,7 @@ pub struct RunState {
     pub lease: Lease,
     pub attempts: Vec<Attempt>,
     pub approvals: Vec<Approval>,
+    pub loop_state: Option<LoopState>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -174,6 +249,42 @@ pub enum Event {
     Approved {
         run: String,
         approval: Approval,
+    },
+    LoopStarted {
+        run: String,
+        epoch: u64,
+        budgets: LoopPolicy,
+        worktree: String,
+    },
+    DispatchIntent {
+        run: String,
+        epoch: u64,
+        inv: u64,
+        role: Role,
+        iteration: u32,
+        binding_hash: String,
+    },
+    DispatchLaunched {
+        run: String,
+        epoch: u64,
+        inv: u64,
+        pgid: u32,
+    },
+    DispatchFinished {
+        run: String,
+        epoch: u64,
+        inv: u64,
+        outcome: Outcome,
+        class: Option<FailureClass>,
+        failing_gates: Vec<String>,
+        elapsed_ms: u64,
+        fingerprint: Option<String>,
+    },
+    LoopStopped {
+        run: String,
+        epoch: u64,
+        reason: StopReason,
+        elapsed_ms: u64,
     },
 }
 
@@ -270,6 +381,7 @@ impl State {
                         },
                         attempts: Vec::new(),
                         approvals: Vec::new(),
+                        loop_state: None,
                     },
                 );
             }
@@ -352,6 +464,12 @@ impl State {
                 guard(approval.workflow == r.workflow)?;
                 r.approvals.push(approval.clone());
             }
+            // Refused until the apply rules land (HIVE-029 task 2.2).
+            Event::LoopStarted { .. }
+            | Event::DispatchIntent { .. }
+            | Event::DispatchLaunched { .. }
+            | Event::DispatchFinished { .. }
+            | Event::LoopStopped { .. } => return Err(RunError::Corrupt),
         }
         Ok(())
     }
