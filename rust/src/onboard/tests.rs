@@ -170,3 +170,57 @@ fn g5_excludes_skip_tracked_and_present() {
     assert_eq!(text, "mine\n/.claude/settings.local.json\n");
     assert!(excludes(tmp.path()).expect("excludes").0.is_empty());
 }
+
+#[test]
+fn g6_doctor_context_reports_changed_bundle() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path().join("context");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&root).expect("dir");
+    let remote = "git@github.com:example/app-context.git";
+    let git = Git {
+        program: "git".into(),
+        root: root.clone(),
+    };
+    git.output(&["init", "-q"]).expect("init");
+    git.output(&["symbolic-ref", "HEAD", "refs/heads/main"])
+        .expect("branch");
+    git.output(&["config", "remote.origin.url", remote])
+        .expect("origin");
+    fs::create_dir_all(root.join("hooks")).expect("dir");
+    fs::write(
+        root.join("hooks/policy.yaml"),
+        "version: 1\nmode: strict\nhandlers:\n  - id: guard\n    builtin: guard_tool\n    blocking: true\n",
+    )
+    .expect("policy");
+    let id = new_uuid().expect("uuid");
+    let args = InitArgs {
+        project_key: "APP".into(),
+        context_remote: remote.into(),
+        branch: "main".into(),
+    };
+    let m = config::parse(Path::new(".hive/project.yaml"), &manifest_text(&id, &args))
+        .expect("manifest");
+    security::save_receipt(
+        &state,
+        &security::Receipt {
+            project_id: id.clone(),
+            context_remote: remote.into(),
+            context_branch: "main".into(),
+            bundle_hash: "old".into(),
+        },
+    )
+    .expect("receipt");
+    let site = Site {
+        app_root: tmp.path().into(),
+        ctx_path: root,
+        state_dir: state,
+    };
+    let lines = doctor_context(&site, &m);
+    assert!(
+        lines
+            .iter()
+            .any(|(ok, line)| !ok && line.contains("bundle changed")),
+        "{lines:?}"
+    );
+}

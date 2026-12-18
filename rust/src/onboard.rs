@@ -439,5 +439,57 @@ pub fn setup(
     Ok(lines)
 }
 
+/// (ok, line) for the context clone, its origin, branch, bundle and receipt.
+pub fn doctor_context(site: &Site, m: &Manifest) -> Vec<(bool, String)> {
+    if !(site.ctx_path.is_dir() && site.ctx_path.join(".git").exists()) {
+        return vec![(false, "missing context clone; run hive setup".into())];
+    }
+    let git = || Git {
+        program: "git".into(),
+        root: site.ctx_path.clone(),
+    };
+    let mut lines = Vec::new();
+    // The configured value: `remote get-url` would apply insteadOf.
+    lines.push(
+        match git().call(&["config", "--get", "remote.origin.url"]) {
+            Ok(out) if out.stdout.strip_suffix(b"\n") == Some(m.context.remote.as_bytes()) => {
+                (true, "ok context origin".into())
+            }
+            _ => (false, "context origin does not match the manifest".into()),
+        },
+    );
+    lines.push(match git().call(&["symbolic-ref", "--short", "HEAD"]) {
+        Ok(out) if out.stdout.strip_suffix(b"\n") == Some(m.context.branch.as_bytes()) => {
+            (true, "ok context branch".into())
+        }
+        _ => (false, format!("context branch is not {}", m.context.branch)),
+    });
+    let bundle = match ContextRepo::new(git())
+        .map_err(DomainError::from)
+        .and_then(|ctx| inspect(&ctx))
+    {
+        Ok(bundle) => bundle,
+        Err(e) => {
+            lines.push((false, format!("bundle: {e}")));
+            return lines;
+        }
+    };
+    lines.push(
+        match security::load_receipt(&site.state_dir, &m.project_id) {
+            Ok(None) => (false, "missing trust receipt; run hive setup".into()),
+            Ok(Some(r)) if r.bundle_hash == bundle.hash => {
+                let short = bundle.hash.get(..12).unwrap_or(&bundle.hash);
+                (true, format!("ok trust: receipt matches bundle {short}"))
+            }
+            Ok(Some(_)) => (
+                false,
+                "trust: bundle changed since approval; run hive setup".into(),
+            ),
+            Err(e) => (false, e.to_string()),
+        },
+    );
+    lines
+}
+
 #[cfg(test)]
 mod tests;

@@ -183,7 +183,7 @@ pub fn run() -> ExitCode {
             branch,
         }),
         Command::Setup { dry_run } => setup_cli(dry_run),
-        Command::Doctor => Err("not available yet".into()),
+        Command::Doctor => doctor_cli(),
         command => execute(command),
     };
     match result {
@@ -358,6 +358,52 @@ fn setup_cli(dry_run: bool) -> Result<(), String> {
         .iter()
         .try_for_each(|line| writeln!(stdout, "{line}"))
         .map_err(|_| "cannot write to stdout".into())
+}
+
+fn doctor_cli() -> Result<(), String> {
+    let git = Git {
+        program: "git".into(),
+        root: ".".into(),
+    };
+    let mut lines = vec![match git.call(&["--version"]) {
+        Ok(out) if out.status.success() => (true, "ok git".to_string()),
+        _ => (false, "missing git".to_string()),
+    }];
+    match app_manifest() {
+        Err(e) => lines.push((false, format!("missing manifest: {e}"))),
+        Ok((app_root, manifest)) => {
+            lines.push((true, format!("ok manifest: {}", manifest.project_key)));
+            let site = onboard::Site {
+                app_root: app_root.clone(),
+                ctx_path: context_path(Some(&manifest.project_id))?,
+                state_dir: state_dir()?,
+            };
+            lines.extend(onboard::doctor_context(&site, &manifest));
+            let home = PathBuf::from(
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .ok_or("HOME: required")?,
+            );
+            let path_env = std::env::var_os("PATH");
+            for adapter in [hooks::Adapter::Claude, hooks::Adapter::Codex] {
+                let bin = std::env::var_os(attach::target(adapter).bin_env)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                let (ok, agent) =
+                    attach::doctor(adapter, &app_root, &home, bin, path_env.as_deref());
+                lines.extend(agent.into_iter().map(|line| (ok, line)));
+            }
+        }
+    }
+    let mut stdout = std::io::stdout();
+    lines
+        .iter()
+        .try_for_each(|(_, line)| writeln!(stdout, "{line}"))
+        .map_err(|_| "cannot write to stdout")?;
+    match lines.iter().all(|(ok, _)| *ok) {
+        true => Ok(()),
+        false => Err("hive doctor: problems found".into()),
+    }
 }
 
 fn context_repo() -> Result<ContextRepo, String> {

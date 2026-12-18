@@ -1327,3 +1327,52 @@ fn g5_setup_preserves_and_previews() {
         assert_eq!(fs::read_to_string(&path).expect("read"), want, "{path:?}");
     }
 }
+
+#[test]
+fn g6_doctor_names_missing_codex() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    f.git(&f.app, &["add", ".hive/project.yaml"]);
+    f.git(&f.app, &["commit", "-qm", "manifest"]);
+    f.ssh_origin();
+    let state = state(&f);
+    let mut command = Command::new("/usr/bin/setsid");
+    command
+        .args(["-w", env!("CARGO_BIN_EXE_hive"), "setup"])
+        .current_dir(&f.app);
+    isolated(&mut command, f.tmp.path());
+    command.env("HIVE_STATE_DIR", &state);
+    fails(run(command, ""));
+    trust(&f, &state);
+
+    let bin = f.tmp.path().join("bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let git = Command::new("which")
+        .arg("git")
+        .output()
+        .expect("which git");
+    let git = PathBuf::from(String::from_utf8(git.stdout).expect("utf8").trim());
+    std::os::unix::fs::symlink(git, bin.join("git")).expect("symlink git");
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).expect("symlink sh");
+    fake_bin(&f, "bin/claude", "2.1.348 (Claude Code)");
+    let doctor = || {
+        let mut command = f.command(&["doctor"]);
+        command
+            .env("HIVE_STATE_DIR", &state)
+            .env("PATH", &bin)
+            .env_remove("CLAUDE_BIN")
+            .env_remove("CODEX_BIN");
+        run(command, "")
+    };
+
+    let out = doctor();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    for want in ["missing Codex", "ok trust", "Claude Code 2.1.348"] {
+        assert!(stdout.contains(want), "{want}: {stdout}");
+    }
+
+    fake_bin(&f, "bin/codex", "codex-cli 0.178.0");
+    let out = doctor();
+    assert!(out.status.success(), "{out:?}");
+}
