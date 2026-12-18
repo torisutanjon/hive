@@ -4,12 +4,16 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
-use crate::agents::{Bindings, Role};
-use crate::context;
-use crate::domain::DomainError;
-use crate::machine::{RunError, StopReason};
+use crate::agents::{self, AgentReply, AgentRequest, Bindings, FailureClass, Role, Verdict};
+use crate::commands::{self, Outcome, Prepared};
+use crate::context::{self, LoopPolicy, Stage};
+use crate::domain::{self, DomainError};
+use crate::machine::{self, Caller, Event, LoopState, RunError, State, StopReason};
 use crate::runtime::{self, Env};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +24,262 @@ pub struct LoopView {
     pub active_ms: u64,
     pub streak: u32,
     pub stopped: Option<StopReason>,
+}
+
+struct Driver<'a> {
+    env: &'a Env<'a>,
+    run: &'a str,
+    caller: Caller,
+    cancel: &'a AtomicBool,
+    stage: &'a Stage,
+    roles: [(Role, Option<Prepared>); 3],
+    budgets: LoopPolicy,
+    last: Instant,
+}
+
+struct Dispatched {
+    inv: u64,
+    outcome: Outcome,
+    reply: Option<AgentReply>,
+    by_budget: bool,
+}
+
+enum Step {
+    Continue,
+    Fail(FailureClass, Vec<String>),
+    Stop(StopReason),
+}
+
+impl Driver<'_> {
+    fn record(&self, events: Vec<Event>) -> Result<State, DomainError> {
+        Ok(self.env.journal.transact(|st| {
+            machine::loop_guard(st, self.run, &self.caller, (self.env.now)())?;
+            Ok(events)
+        })?)
+    }
+
+    /// ms since the last elapsed-carrying record; resets `last`.
+    fn tick(&mut self) -> u64 {
+        let now = Instant::now();
+        let ms = now.duration_since(self.last).as_millis() as u64;
+        self.last = now;
+        ms
+    }
+
+    fn remaining_ms(&self, ls: &LoopState) -> u64 {
+        let used = ls
+            .active_ms
+            .saturating_add(self.last.elapsed().as_millis() as u64);
+        self.budgets
+            .max_duration_seconds
+            .saturating_mul(1000)
+            .saturating_sub(used)
+    }
+
+    fn stop(&mut self, reason: StopReason) -> Result<LoopView, DomainError> {
+        let event = Event::LoopStopped {
+            run: self.run.into(),
+            epoch: self.caller.epoch,
+            reason,
+            elapsed_ms: self.tick(),
+        };
+        let state = self.record(vec![event])?;
+        Ok(view(self.run, &loop_of(&state, self.run)?))
+    }
+
+    fn dispatch(
+        &mut self,
+        ls: &LoopState,
+        role: Role,
+        iteration: u32,
+        gates: &[String],
+    ) -> Result<Dispatched, DomainError> {
+        let mut binding = self
+            .roles
+            .iter()
+            .find(|(r, _)| *r == role)
+            .and_then(|(_, p)| p.clone())
+            .ok_or(DomainError::Internal)?;
+        let inv = ls.invocations();
+        self.record(vec![Event::DispatchIntent {
+            run: self.run.into(),
+            epoch: self.caller.epoch,
+            inv,
+            role,
+            iteration,
+            binding_hash: binding.def_hash.clone(),
+        }])?;
+        let request = AgentRequest {
+            schema_version: 1,
+            run: self.run,
+            role,
+            iteration,
+            stage: &self.stage.id,
+            failing_gates: gates,
+        };
+        binding.stdin = Some(serde_json::to_vec(&request).map_err(|_| DomainError::Internal)?);
+        let result = commands::execute_with(&binding, self.cancel, &mut |pgid| {
+            let launched = Event::DispatchLaunched {
+                run: self.run.into(),
+                epoch: self.caller.epoch,
+                inv,
+                pgid,
+            };
+            self.record(vec![launched]).is_ok()
+        });
+        let declared: Vec<&str> = self
+            .stage
+            .gates
+            .iter()
+            .map(|g| g.command.as_str())
+            .collect();
+        let reply = (result.outcome == Outcome::Passed)
+            .then(|| agents::parse_reply(&result.stdout, &declared))
+            .flatten();
+        Ok(Dispatched {
+            inv,
+            outcome: result.outcome,
+            reply,
+            by_budget: false,
+        })
+    }
+
+    fn finish(
+        &mut self,
+        d: &Dispatched,
+        class: Option<FailureClass>,
+        gates: Vec<String>,
+        fingerprint: Option<String>,
+    ) -> Result<State, DomainError> {
+        let event = Event::DispatchFinished {
+            run: self.run.into(),
+            epoch: self.caller.epoch,
+            inv: d.inv,
+            outcome: d.outcome.clone(),
+            class,
+            failing_gates: gates,
+            elapsed_ms: self.tick(),
+            fingerprint,
+        };
+        self.record(vec![event])
+    }
+
+    /// Runs iterations until a stop is recorded.
+    fn drive(&mut self, mut ls: LoopState) -> Result<LoopView, DomainError> {
+        loop {
+            let iteration = ls.iterations + 1;
+            let previous = last_failing_gates(&ls);
+            for role in [Role::Planner, Role::Executor] {
+                let d = self.dispatch(&ls, role, iteration, &previous)?;
+                let (class, reason) = match classify(role, &d) {
+                    Step::Continue => (None, None),
+                    Step::Fail(class, _) => (Some(class), Some(StopReason::Failure { class })),
+                    Step::Stop(reason) => (failure_class(&reason), Some(reason)),
+                };
+                let state = self.finish(&d, class, Vec::new(), None)?;
+                if let Some(reason) = reason {
+                    return self.stop(reason);
+                }
+                ls = loop_of(&state, self.run)?;
+            }
+
+            let mut failed = Vec::new();
+            for gate in &self.stage.gates {
+                let attempt = runtime::verify(
+                    self.env,
+                    self.run,
+                    self.caller.epoch,
+                    &gate.command,
+                    self.cancel,
+                )?;
+                if !attempt.outcome.satisfies(gate.expect) {
+                    failed.push(gate.command.clone());
+                }
+            }
+
+            let d = self.dispatch(&ls, Role::Verifier, iteration, &failed)?;
+            let step = classify(Role::Verifier, &d);
+            let reply_ids = d.reply.iter().flat_map(|r| &r.failing_gates);
+            let ids: Vec<String> = failed
+                .iter()
+                .chain(reply_ids)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let class = match step {
+                Step::Stop(reason) => {
+                    self.finish(&d, failure_class(&reason), ids, None)?;
+                    return self.stop(reason);
+                }
+                Step::Continue if failed.is_empty() => {
+                    self.finish(&d, None, ids, None)?;
+                    return self.stop(StopReason::Succeeded);
+                }
+                Step::Continue => FailureClass::GateFailed,
+                Step::Fail(class, _) => class,
+            };
+            let state = self.finish(&d, Some(class), ids, None)?;
+            ls = loop_of(&state, self.run)?;
+        }
+    }
+}
+
+/// What the previous iteration's verifier recorded; survives a resume.
+fn last_failing_gates(ls: &LoopState) -> Vec<String> {
+    ls.dispatches
+        .iter()
+        .rev()
+        .find(|d| d.role == Role::Verifier)
+        .and_then(|d| d.finished.as_ref())
+        .map(|f| f.failing_gates.clone())
+        .unwrap_or_default()
+}
+
+fn failure_class(reason: &StopReason) -> Option<FailureClass> {
+    match reason {
+        StopReason::Failure { class } => Some(*class),
+        _ => None,
+    }
+}
+
+/// Pure: what a finished dispatch means for the loop.
+fn classify(role: Role, d: &Dispatched) -> Step {
+    let ambiguous = Step::Stop(StopReason::Failure {
+        class: FailureClass::Ambiguous,
+    });
+    let Some(reply) = d.reply.as_ref().filter(|_| d.outcome == Outcome::Passed) else {
+        return ambiguous;
+    };
+    match (reply.verdict, role) {
+        (Verdict::Pass, _) => Step::Continue,
+        (Verdict::Fail, Role::Verifier) if reply.failing_gates.is_empty() => {
+            Step::Fail(FailureClass::VerifierRejected, Vec::new())
+        }
+        (Verdict::Fail, Role::Verifier) => {
+            Step::Fail(FailureClass::GateFailed, reply.failing_gates.clone())
+        }
+        (Verdict::Fail, _) => ambiguous,
+    }
+}
+
+fn loop_of(state: &State, run: &str) -> Result<LoopState, RunError> {
+    state
+        .runs
+        .get(run)
+        .and_then(|r| r.loop_state.clone())
+        .ok_or(RunError::Corrupt)
+}
+
+fn view(run: &str, ls: &LoopState) -> LoopView {
+    LoopView {
+        run: run.into(),
+        iterations: ls.iterations,
+        invocations: ls.invocations(),
+        active_ms: ls.active_ms,
+        streak: ls.streak,
+        stopped: ls.stopped.clone(),
+    }
 }
 
 pub fn run_loop(
@@ -37,15 +297,51 @@ pub fn run_loop(
     if bundle.digest != r.workflow {
         return Err(RunError::WorkflowChanged.into());
     }
-    if !stages.iter().any(|s| s.id == r.stage) {
-        return Err(RunError::Corrupt.into());
-    }
-    for role in [Role::Planner, Role::Executor, Role::Verifier] {
+    let stage = stages
+        .iter()
+        .find(|s| s.id == r.stage)
+        .ok_or(RunError::Corrupt)?;
+    let prepare = |role| {
         bindings
             .prepare(cfg.roles.adapter(role), &env.app.root)
-            .map_err(|e| DomainError::Context(e.to_string()))?;
+            .map(|p| (role, p))
+            .map_err(|e| DomainError::Context(e.to_string()))
+    };
+    let roles = [
+        prepare(Role::Planner)?,
+        prepare(Role::Executor)?,
+        prepare(Role::Verifier)?,
+    ];
+    let root = env
+        .app
+        .root
+        .canonicalize()
+        .map_err(|_| DomainError::Internal)?;
+    let worktree = domain::sha256(root.as_os_str().as_bytes());
+    let caller = Caller {
+        owner: env.owner.clone(),
+        epoch,
+    };
+    let state = env.journal.transact(|st| {
+        machine::loop_admit(st, run, &caller, (env.now)(), &cfg.budgets, &worktree)
+    })?;
+    let ls = loop_of(&state, run)?;
+    if ls.stopped.is_some() {
+        return Ok(view(run, &ls));
     }
-    // Dispatch is HIVE-029 G2.
-    let _ = (epoch, cancel);
-    Err(DomainError::Internal)
+    // An unbound role is a recorded stop from HIVE-029 Goal 9.
+    if roles.iter().any(|(_, p)| p.is_none()) {
+        return Err(DomainError::Internal);
+    }
+    let mut driver = Driver {
+        env,
+        run,
+        caller,
+        cancel,
+        stage,
+        roles,
+        budgets: ls.budgets,
+        last: Instant::now(),
+    };
+    driver.drive(ls)
 }

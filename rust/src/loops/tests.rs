@@ -3,9 +3,11 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 use crate::agents::{ADAPTERS_FILE, AgentError, load_bindings};
+use crate::machine::LoopState;
 use crate::runtime::tests::{Fix, begin, env, fix, good_receipt, now};
 
 const PASS: &str = r#"{"schema_version":1,"verdict":"pass"}"#;
+const FAIL: &str = r#"{"schema_version":1,"verdict":"fail"}"#;
 
 fn say(json: &str) -> Vec<String> {
     vec!["/usr/bin/printf".into(), "%s".into(), json.into()]
@@ -41,6 +43,10 @@ fn bind(
 fn go(f: &Fix, run: &str, b: &Bindings, cancel: &AtomicBool) -> Result<LoopView, DomainError> {
     let (r, n) = (good_receipt(f), &now);
     run_loop(&env(f, "looping", Some(&r), n), b, run, 1, cancel)
+}
+
+fn loop_state(f: &Fix, run: &str) -> Option<LoopState> {
+    f.journal.read().unwrap().runs[run].loop_state.clone()
 }
 
 fn mocks(f: &Fix) -> Result<Bindings, AgentError> {
@@ -83,6 +89,7 @@ fn g1_invalid_policy_rejected_before_any_spawn() {
             .to_string();
         assert!(err.ends_with(want), "{to}: got {err}");
         assert_eq!(f.journal.read().unwrap(), before, "{to}");
+        assert!(loop_state(&f, &v.run).is_none(), "{to}");
         assert!(!f.app_root.join("spawned.marker").exists(), "{to}");
     }
 
@@ -99,4 +106,38 @@ fn g1_invalid_policy_rejected_before_any_spawn() {
     );
     assert_eq!(f.journal.read().unwrap(), before);
     assert!(!f.app_root.join("spawned.marker").exists());
+}
+
+#[test]
+fn g2_mock_run_succeeds_on_second_iteration() {
+    const SCRIPT: &str =
+        r#"if grep -q "\"iteration\":1," ; then printf %s "$0"; else printf %s "$1"; fi"#;
+    let f = fix();
+    let v = begin(&f, "looping");
+    let verifier = ["/bin/sh", "-c", SCRIPT, FAIL, PASS].map(String::from);
+    let b = bind(&f, &say(PASS), &say(PASS), &verifier).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let view = go(&f, &v.run, &b, &cancel).unwrap();
+    assert_eq!(view.stopped, Some(StopReason::Succeeded));
+    assert_eq!((view.iterations, view.invocations), (2, 6));
+
+    let ls = loop_state(&f, &v.run).unwrap();
+    let got: Vec<_> = ls
+        .dispatches
+        .iter()
+        .map(|d| (d.role, d.iteration))
+        .collect();
+    let (p, e, r) = (Role::Planner, Role::Executor, Role::Verifier);
+    assert_eq!(got, [(p, 1), (e, 1), (r, 1), (p, 2), (e, 2), (r, 2)]);
+    assert!(
+        ls.dispatches
+            .iter()
+            .all(|d| d.finished.is_some() && d.pgid.is_some())
+    );
+    let attempts = f.journal.read().unwrap().runs[&v.run].attempts.clone();
+    assert_eq!(attempts.iter().filter(|a| a.command == "check").count(), 2);
+
+    assert_eq!(go(&f, &v.run, &b, &cancel).unwrap(), view);
+    assert_eq!(loop_state(&f, &v.run).unwrap().dispatches.len(), 6);
 }
