@@ -71,7 +71,7 @@ pub enum Adapter {
 impl Adapter {
     pub fn parse(s: &str) -> Result<Self, HookError> {
         match s {
-            "claude" => Ok(Self::Claude),
+            "claude" | "claude-code" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             _ => Err(HookError::UnknownAdapter),
         }

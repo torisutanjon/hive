@@ -55,18 +55,33 @@ enum Command {
     /// Provider hook entry point; attach (HIVE-044) wires providers to it
     #[command(hide = true, subcommand)]
     Hook(HookCommand),
-    /// Wire hook dispatch into this project's provider config
-    #[command(hide = true)]
+    /// Create .hive/project.yaml and seed the context repo (maintainer)
+    Init {
+        #[arg(long)]
+        project_key: String,
+        #[arg(long)]
+        context_remote: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+    },
+    /// Clone the context, approve its bundle, prepare this clone
+    Setup {
+        /// Show planned changes, trust actions and conflicts; change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Wire the Hive guard into an agent's project config
     Attach {
-        #[arg(long)]
+        #[arg(long, value_name = "claude-code|codex")]
         agent: String,
     },
-    /// Remove what attach added
-    #[command(hide = true)]
+    /// Remove what attach added (every agent unless --agent)
     Detach {
-        #[arg(long)]
-        agent: String,
+        #[arg(long, value_name = "claude-code|codex")]
+        agent: Option<String>,
     },
+    /// Check prerequisites, trust and attach state
+    Doctor,
 }
 
 #[derive(Subcommand)]
@@ -153,8 +168,11 @@ pub fn run() -> ExitCode {
         Command::Hook(HookCommand::Dispatch { adapter, context }) => {
             return hook_dispatch(&adapter, context);
         }
-        Command::Attach { agent } => attach_cli(&agent, Verb::Attach),
-        Command::Detach { agent } => attach_cli(&agent, Verb::Detach),
+        Command::Attach { agent } => attach_cli(Some(agent.as_str()), Verb::Attach),
+        Command::Detach { agent } => attach_cli(agent.as_deref(), Verb::Detach),
+        Command::Init { .. } | Command::Setup { .. } | Command::Doctor => {
+            Err("not available yet".into())
+        }
         command => execute(command),
     };
     match result {
@@ -211,7 +229,10 @@ fn execute(command: Command) -> Result<(), String> {
         | Command::Run(_)
         | Command::Hook(_)
         | Command::Attach { .. }
-        | Command::Detach { .. } => return Ok(()),
+        | Command::Detach { .. }
+        | Command::Init { .. }
+        | Command::Setup { .. }
+        | Command::Doctor => return Ok(()),
     };
     let mut stdout = std::io::stdout();
     stdout
@@ -347,16 +368,32 @@ fn hook_site(context: Option<PathBuf>) -> Result<hooks::Site, DomainError> {
     })
 }
 
-/// `hive attach|detach --agent claude|codex`, in the app repo.
-fn attach_cli(agent: &str, verb: Verb) -> Result<(), String> {
-    let adapter = hooks::Adapter::parse(agent).map_err(|e| e.to_string())?;
+/// `hive attach|detach --agent claude-code|codex`, in the app repo. Detach without `--agent`
+/// covers every agent.
+fn attach_cli(agent: Option<&str>, verb: Verb) -> Result<(), String> {
+    let adapters = match agent {
+        Some(agent) => vec![hooks::Adapter::parse(agent).map_err(|e| e.to_string())?],
+        None => vec![hooks::Adapter::Claude, hooks::Adapter::Codex],
+    };
+    let mut lines = Vec::new();
+    for adapter in adapters {
+        lines.extend(attach::run(&attach_inputs(adapter)?, verb).map_err(text)?);
+    }
+    let mut stdout = std::io::stdout();
+    lines
+        .iter()
+        .try_for_each(|line| writeln!(stdout, "{line}"))
+        .map_err(|_| "cannot write to stdout".into())
+}
+
+fn attach_inputs(adapter: hooks::Adapter) -> Result<AttachInputs, String> {
     let ctx_root = context_dir(std::env::var_os("HIVE_CONTEXT_DIR"))?;
     let app_root = storage::app_toplevel(Path::new("."))
         .map_err(|e| text(e.into()))?
         .ok_or("not inside a git repository")?;
     let project = Project::locate(&app_root).map_err(text)?;
     let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
-    let inputs = AttachInputs {
+    Ok(AttachInputs {
         adapter,
         project_id: domain::project_id(&project).map_err(text)?,
         state_dir: state_dir()?,
@@ -368,13 +405,7 @@ fn attach_cli(agent: &str, verb: Verb) -> Result<(), String> {
         path_env: std::env::var_os("PATH"),
         app_root,
         ctx_root,
-    };
-    let lines = attach::run(&inputs, verb).map_err(text)?;
-    let mut stdout = std::io::stdout();
-    lines
-        .iter()
-        .try_for_each(|line| writeln!(stdout, "{line}"))
-        .map_err(|_| "cannot write to stdout".into())
+    })
 }
 
 /// `hive run ...`: composes `runtime::*` ops. There is no receipt loader, env var or flag

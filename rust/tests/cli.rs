@@ -129,9 +129,58 @@ fn help_exits_zero_and_hides_the_storage_commands() {
         .expect("run hive");
     let help = ok(out);
     assert!(help.contains("Usage: hive"));
-    for hidden in ["Commands", "read", "write", "delete"] {
+    for hidden in ["read", "write", "delete"] {
         assert!(!help.contains(hidden), "{hidden}: {help}");
     }
+}
+
+#[test]
+fn g1_help_lists_onboarding_commands() {
+    let bin = env!("CARGO_BIN_EXE_hive");
+    let top = ok(Command::new(bin).arg("--help").output().expect("run hive"));
+    for name in ["init", "setup", "attach", "detach", "doctor"] {
+        assert!(top.contains(name), "{name}: {top}");
+    }
+    let setup = ok(Command::new(bin)
+        .args(["setup", "--help"])
+        .output()
+        .expect("run hive"));
+    assert!(setup.contains("--dry-run"), "{setup}");
+    let attach = ok(Command::new(bin)
+        .args(["attach", "--help"])
+        .output()
+        .expect("run hive"));
+    assert!(attach.contains("claude-code|codex"), "{attach}");
+}
+
+#[test]
+fn g1_detach_without_agent_detaches_every_agent() {
+    let f = Fixture::new();
+    let claude = fake_bin(&f, "claude", "2.1.348 (Claude Code)");
+    let codex = fake_bin(&f, "codex", "codex-cli 0.178.0");
+    let mut attach_claude = f.command(&["attach", "--agent", "claude-code"]);
+    attach_claude
+        .env("HIVE_STATE_DIR", state(&f))
+        .env("CLAUDE_BIN", &claude);
+    ok(run(attach_claude, ""));
+    let mut attach_codex = f.command(&["attach", "--agent", "codex"]);
+    attach_codex
+        .env("HIVE_STATE_DIR", state(&f))
+        .env("CODEX_BIN", &codex);
+    ok(run(attach_codex, ""));
+    let mut detach = f.command(&["detach"]);
+    detach
+        .env("HIVE_STATE_DIR", state(&f))
+        .env("CLAUDE_BIN", &claude)
+        .env("CODEX_BIN", &codex);
+    let out = ok(run(detach, ""));
+    assert!(
+        out.contains("detached claude: .claude/settings.local.json"),
+        "{out}"
+    );
+    assert!(out.contains("detached codex: .codex/hooks.json"), "{out}");
+    assert!(!target(&f, "claude").exists());
+    assert!(!target(&f, "codex").exists());
 }
 
 #[test]
