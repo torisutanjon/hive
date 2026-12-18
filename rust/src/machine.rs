@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::{FailureClass, Role};
 use crate::commands::Outcome;
-use crate::context::Stage;
+use crate::context::{LoopPolicy, OnExhaustion, Stage};
 use crate::evidence::Fingerprint;
 
 /// Lease lifetime in seconds, renewed on every successful op by the holder.
@@ -70,6 +71,10 @@ pub enum RunError {
     InsideRepo,
     #[error("invalid project id")]
     BadProjectId,
+    #[error("another run is mutating this working tree")]
+    WorktreeBusy,
+    #[error("a prior dispatch is still running")]
+    ChildAlive,
     #[error(transparent)]
     Trust(#[from] crate::security::TrustError),
 }
@@ -104,6 +109,75 @@ pub struct Approval {
     pub subject: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)] // journalled names, fixed by the loop design
+pub enum Limit {
+    MaxIterations,
+    MaxDurationSeconds,
+    MaxAgentInvocations,
+    NoProgressLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Succeeded,
+    Exhausted {
+        limit: Limit,
+        action: OnExhaustion,
+    },
+    Failure {
+        class: FailureClass,
+    },
+    Cancelled,
+    /// A dispatch without a finish record, found on resume; never replayed.
+    Unresolved {
+        inv: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DispatchEnd {
+    pub outcome: Outcome,
+    pub class: Option<FailureClass>,
+    pub failing_gates: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dispatch {
+    pub inv: u64,
+    pub role: Role,
+    pub iteration: u32,
+    pub binding_hash: String,
+    pub pgid: Option<u32>,
+    pub finished: Option<DispatchEnd>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopState {
+    pub budgets: LoopPolicy,
+    pub worktree: String,
+    pub iterations: u32,
+    pub active_ms: u64,
+    pub streak: u32,
+    pub last_fingerprint: Option<String>,
+    pub dispatches: Vec<Dispatch>,
+    pub stopped: Option<StopReason>,
+}
+
+impl LoopState {
+    pub fn invocations(&self) -> u64 {
+        self.dispatches.len() as u64
+    }
+
+    /// The last dispatch, if it has no finish record.
+    pub fn open(&self) -> Option<&Dispatch> {
+        self.dispatches.last().filter(|d| d.finished.is_none())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunState {
     pub id: String,
@@ -116,6 +190,7 @@ pub struct RunState {
     pub lease: Lease,
     pub attempts: Vec<Attempt>,
     pub approvals: Vec<Approval>,
+    pub loop_state: Option<LoopState>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -174,6 +249,42 @@ pub enum Event {
     Approved {
         run: String,
         approval: Approval,
+    },
+    LoopStarted {
+        run: String,
+        epoch: u64,
+        budgets: LoopPolicy,
+        worktree: String,
+    },
+    DispatchIntent {
+        run: String,
+        epoch: u64,
+        inv: u64,
+        role: Role,
+        iteration: u32,
+        binding_hash: String,
+    },
+    DispatchLaunched {
+        run: String,
+        epoch: u64,
+        inv: u64,
+        pgid: u32,
+    },
+    DispatchFinished {
+        run: String,
+        epoch: u64,
+        inv: u64,
+        outcome: Outcome,
+        class: Option<FailureClass>,
+        failing_gates: Vec<String>,
+        elapsed_ms: u64,
+        fingerprint: Option<String>,
+    },
+    LoopStopped {
+        run: String,
+        epoch: u64,
+        reason: StopReason,
+        elapsed_ms: u64,
     },
 }
 
@@ -270,6 +381,7 @@ impl State {
                         },
                         attempts: Vec::new(),
                         approvals: Vec::new(),
+                        loop_state: None,
                     },
                 );
             }
@@ -352,6 +464,109 @@ impl State {
                 guard(approval.workflow == r.workflow)?;
                 r.approvals.push(approval.clone());
             }
+            Event::LoopStarted {
+                run,
+                epoch,
+                budgets,
+                worktree,
+            } => {
+                guard(!worktree_busy(self, run, worktree))?;
+                let r = self.loop_run(run, *epoch)?;
+                guard(r.loop_state.is_none())?;
+                r.loop_state = Some(LoopState {
+                    budgets: *budgets,
+                    worktree: worktree.clone(),
+                    iterations: 0,
+                    active_ms: 0,
+                    streak: 0,
+                    last_fingerprint: None,
+                    dispatches: Vec::new(),
+                    stopped: None,
+                });
+            }
+            Event::DispatchIntent {
+                run,
+                epoch,
+                inv,
+                role,
+                iteration,
+                binding_hash,
+            } => {
+                let ls = self.loop_mut(run, *epoch)?;
+                guard(ls.stopped.is_none() && ls.open().is_none() && *inv == ls.invocations())?;
+                guard(ls.invocations() < u64::from(ls.budgets.max_agent_invocations))?;
+                match role {
+                    Role::Planner => {
+                        guard(ls.iterations < ls.budgets.max_iterations)?;
+                        guard(ls.iterations.checked_add(1) == Some(*iteration))?;
+                        ls.iterations = *iteration;
+                    }
+                    Role::Executor | Role::Verifier => {
+                        guard(ls.iterations >= 1 && *iteration == ls.iterations)?;
+                    }
+                }
+                ls.dispatches.push(Dispatch {
+                    inv: *inv,
+                    role: *role,
+                    iteration: *iteration,
+                    binding_hash: binding_hash.clone(),
+                    pgid: None,
+                    finished: None,
+                });
+            }
+            Event::DispatchLaunched {
+                run,
+                epoch,
+                inv,
+                pgid,
+            } => {
+                let d = open_mut(self.loop_mut(run, *epoch)?, *inv)?;
+                guard(d.pgid.is_none())?;
+                d.pgid = Some(*pgid);
+            }
+            Event::DispatchFinished {
+                run,
+                epoch,
+                inv,
+                outcome,
+                class,
+                failing_gates,
+                elapsed_ms,
+                fingerprint,
+            } => {
+                let ls = self.loop_mut(run, *epoch)?;
+                open_mut(ls, *inv)?.finished = Some(DispatchEnd {
+                    outcome: outcome.clone(),
+                    class: *class,
+                    failing_gates: failing_gates.clone(),
+                    elapsed_ms: *elapsed_ms,
+                });
+                ls.active_ms = ls.active_ms.saturating_add(*elapsed_ms);
+                if let Some(fp) = fingerprint {
+                    ls.streak = if ls.last_fingerprint.as_ref() == Some(fp) {
+                        ls.streak.saturating_add(1)
+                    } else {
+                        1
+                    };
+                    ls.last_fingerprint = Some(fp.clone());
+                }
+            }
+            Event::LoopStopped {
+                run,
+                epoch,
+                reason,
+                elapsed_ms,
+            } => {
+                let ls = self.loop_mut(run, *epoch)?;
+                guard(ls.stopped.is_none())?;
+                let open = ls.open().map(|d| d.inv);
+                match reason {
+                    StopReason::Unresolved { inv } => guard(open == Some(*inv))?,
+                    _ => guard(open.is_none())?,
+                }
+                ls.active_ms = ls.active_ms.saturating_add(*elapsed_ms);
+                ls.stopped = Some(reason.clone());
+            }
         }
         Ok(())
     }
@@ -359,6 +574,37 @@ impl State {
     fn run_mut(&mut self, run: &str) -> Result<&mut RunState, RunError> {
         self.runs.get_mut(run).ok_or(RunError::Corrupt)
     }
+
+    /// The run a loop event may touch: active, at the event's lease epoch.
+    fn loop_run(&mut self, run: &str, epoch: u64) -> Result<&mut RunState, RunError> {
+        let r = self.run_mut(run)?;
+        guard(r.status == RunStatus::Active && epoch == r.lease.epoch)?;
+        Ok(r)
+    }
+
+    fn loop_mut(&mut self, run: &str, epoch: u64) -> Result<&mut LoopState, RunError> {
+        let r = self.loop_run(run, epoch)?;
+        r.loop_state.as_mut().ok_or(RunError::Corrupt)
+    }
+}
+
+/// Another run in the same worktree holds a loop that has not stopped.
+fn worktree_busy(state: &State, run: &str, worktree: &str) -> bool {
+    state.runs.iter().any(|(id, o)| {
+        id != run
+            && matches!(o.status, RunStatus::Active | RunStatus::Blocked)
+            && o.loop_state
+                .as_ref()
+                .is_some_and(|ls| ls.stopped.is_none() && ls.worktree == worktree)
+    })
+}
+
+/// The unfinished last dispatch, if it is `inv`.
+fn open_mut(ls: &mut LoopState, inv: u64) -> Result<&mut Dispatch, RunError> {
+    ls.dispatches
+        .last_mut()
+        .filter(|d| d.finished.is_none() && d.inv == inv)
+        .ok_or(RunError::Corrupt)
 }
 
 fn guard(ok: bool) -> Result<(), RunError> {
@@ -599,6 +845,60 @@ pub fn start_attempt(
         epoch: r.lease.epoch,
         def_hash: def_hash.to_string(),
     }])
+}
+
+/// Active run, caller holds the lease, loop present and not stopped.
+pub fn loop_guard<'a>(
+    state: &'a State,
+    run: &str,
+    who: &Caller,
+    now: u64,
+) -> Result<&'a LoopState, RunError> {
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    if r.status != RunStatus::Active {
+        return Err(RunError::NotActive);
+    }
+    check_lease(&r.lease, who, now)?;
+    let ls = r.loop_state.as_ref().ok_or(RunError::Corrupt)?;
+    if ls.stopped.is_some() {
+        return Err(RunError::NotActive);
+    }
+    Ok(ls)
+}
+
+/// LoopStarted + LeaseRenewed for a fresh loop; only LeaseRenewed to resume an existing one.
+pub fn loop_admit(
+    state: &State,
+    run: &str,
+    who: &Caller,
+    now: u64,
+    budgets: &LoopPolicy,
+    worktree: &str,
+) -> Result<Vec<Event>, RunError> {
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    if r.status != RunStatus::Active {
+        return Err(RunError::NotActive);
+    }
+    check_lease(&r.lease, who, now)?;
+    let renewed = Event::LeaseRenewed {
+        run: run.to_string(),
+        expires: now + LEASE_TTL,
+    };
+    if r.loop_state.is_some() {
+        return Ok(vec![renewed]);
+    }
+    if worktree_busy(state, run, worktree) {
+        return Err(RunError::WorktreeBusy);
+    }
+    Ok(vec![
+        Event::LoopStarted {
+            run: run.to_string(),
+            epoch: r.lease.epoch,
+            budgets: *budgets,
+            worktree: worktree.to_string(),
+        },
+        renewed,
+    ])
 }
 
 /// The manual edges outside a run; every other status change comes from a run move.

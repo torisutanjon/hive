@@ -692,3 +692,37 @@ fn run_keeps_old_digest() {
         d
     );
 }
+
+#[test]
+fn g1_loop_config_bounds() {
+    let rel = "workflows/looping/workflow.yaml";
+    let yaml = std::fs::read_to_string(manifest_dir().join("tests/fixtures/icm/runtime").join(rel))
+        .unwrap();
+    let parse = |text: String| loop_config_in(&[(rel.to_string(), text.into_bytes())], "looping");
+    let cfg = parse(yaml.clone()).unwrap();
+    assert_eq!(cfg.roles.planner, "mock-plan");
+    assert_eq!(cfg.roles.executor, "mock-exec");
+    assert_eq!(cfg.roles.verifier, "mock-verify");
+    assert_eq!(
+        cfg.budgets,
+        LoopPolicy {
+            max_iterations: 3,
+            max_duration_seconds: 60,
+            max_agent_invocations: 9,
+            no_progress_limit: 3,
+            on_exhaustion: OnExhaustion::RequireHuman,
+        }
+    );
+    for (from, to) in [
+        ("on_exhaustion:", "surprise: 1, on_exhaustion:"),
+        ("max_iterations: 3", "max_iterations: 0"),
+        ("max_duration_seconds: 60", "max_duration_seconds: 14401"),
+        ("on_exhaustion: require_human", "on_exhaustion: retry"),
+        (", verifier: mock-verify", ""),
+        ("planner: mock-plan", "planner: Bad/Id"),
+        ("loop: {", "# {"),
+    ] {
+        assert!(yaml.contains(from), "{from}");
+        assert!(parse(yaml.replace(from, to)).is_err(), "{to}");
+    }
+}

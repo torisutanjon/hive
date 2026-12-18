@@ -450,3 +450,39 @@ fn prepare_at_skips_stage_check_prepare_does_not() {
     let p = prepare_at(def, root.path()).unwrap();
     assert!(p.stdin.is_none() && p.extra_env.is_empty());
 }
+
+fn sleeper(secs: &str) -> (Prepared, tempfile::TempDir) {
+    let mut p = prepared(ok_def());
+    let dir = tempfile::tempdir().unwrap();
+    p.executable = PathBuf::from("/bin/sleep");
+    p.argv = vec![secs.into()];
+    p.cwd = dir.path().canonicalize().unwrap();
+    p.timeout = Duration::from_secs(5);
+    (p, dir)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn g2_on_spawn_sees_pid() {
+    let (p, _d) = sleeper("1");
+    let mut seen = Vec::new();
+    let r = execute_with(&p, &AtomicBool::new(false), &mut |pid| {
+        // Field 5 of `stat` is the process group; it follows the parenthesised name.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let pgrp = stat.rsplit(')').next().unwrap().split_whitespace().nth(2);
+        seen.push(pgrp == Some(pid.to_string().as_str()));
+        true
+    });
+    assert_eq!(seen, [true]);
+    assert_eq!(r.outcome, Outcome::Passed);
+}
+
+#[cfg(unix)]
+#[test]
+fn g2_on_spawn_false_cancels() {
+    let (p, _d) = sleeper("100");
+    let start = Instant::now();
+    let r = execute_with(&p, &AtomicBool::new(false), &mut |_| false);
+    assert_eq!(r.outcome, Outcome::Cancelled);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}

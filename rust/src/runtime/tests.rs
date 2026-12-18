@@ -14,20 +14,20 @@ use crate::machine::{Caller, RunError};
 use crate::security::TrustError;
 use crate::storage::tests::real_git;
 
-const TICKET: &str = "T-1";
-const PROJECT: &str = "proj";
+pub(crate) const TICKET: &str = "T-1";
+pub(crate) const PROJECT: &str = "proj";
 
-struct Fix {
-    _dirs: [TempDir; 3],
-    state_dir: PathBuf,
-    app_root: PathBuf,
-    ctx_root: PathBuf,
-    ctx: ContextRepo,
-    app: Git,
-    journal: Journal,
+pub(crate) struct Fix {
+    pub(crate) _dirs: [TempDir; 3],
+    pub(crate) state_dir: PathBuf,
+    pub(crate) app_root: PathBuf,
+    pub(crate) ctx_root: PathBuf,
+    pub(crate) ctx: ContextRepo,
+    pub(crate) app: Git,
+    pub(crate) journal: Journal,
 }
 
-fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new(real_git())
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(["-c", "commit.gpgsign=false"])
@@ -40,7 +40,7 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
-fn fix() -> Fix {
+pub(crate) fn fix() -> Fix {
     let (ctx_dir, app_dir, state) = (
         TempDir::new().unwrap(),
         TempDir::new().unwrap(),
@@ -89,11 +89,11 @@ fn receipt_for(project: &str, bundle_hash: String) -> TrustReceipt {
     }
 }
 
-fn good_receipt(f: &Fix) -> TrustReceipt {
+pub(crate) fn good_receipt(f: &Fix) -> TrustReceipt {
     receipt_for(PROJECT, digest(f))
 }
 
-fn env<'a>(
+pub(crate) fn env<'a>(
     f: &'a Fix,
     workflow: &'a str,
     receipt: Option<&'a TrustReceipt>,
@@ -111,12 +111,12 @@ fn env<'a>(
     }
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     100
 }
 
 /// Ready ticket, started run at the workflow's first stage. Returns the run view.
-fn begin(f: &Fix, workflow: &str) -> RunView {
+pub(crate) fn begin(f: &Fix, workflow: &str) -> RunView {
     let (r, n) = (good_receipt(f), &now);
     let e = env(f, workflow, Some(&r), n);
     set_ticket_status(&e, TICKET, TicketStatus::Ready).unwrap();

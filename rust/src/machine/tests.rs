@@ -130,6 +130,7 @@ fn fixture(at: &str) -> (State, Live) {
         },
         attempts,
         approvals,
+        loop_state: None,
     };
     let state = State {
         tickets: [("k1".to_string(), T::InProgress)].into(),
@@ -873,4 +874,327 @@ fn start_attempt_refuses_a_stale_revision() {
             Err(RunError::StaleRevision { current: 3 })
         );
     }
+}
+
+#[test]
+fn g2_apply_loop_events() {
+    let budgets = LoopPolicy {
+        max_iterations: 3,
+        max_duration_seconds: 60,
+        max_agent_invocations: 12,
+        no_progress_limit: 2,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let started = |run: &str, epoch| Event::LoopStarted {
+        run: run.into(),
+        epoch,
+        budgets,
+        worktree: "w".into(),
+    };
+    let intent = |inv, role, iteration| Event::DispatchIntent {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        role,
+        iteration,
+        binding_hash: "h".into(),
+    };
+    let launched = |inv| Event::DispatchLaunched {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        pgid: 7,
+    };
+    let finish = |inv| Event::DispatchFinished {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        outcome: Outcome::Passed,
+        class: None,
+        failing_gates: vec![],
+        elapsed_ms: 5,
+        fingerprint: None,
+    };
+    let stop = |reason| Event::LoopStopped {
+        run: "r1".into(),
+        epoch: 2,
+        reason,
+        elapsed_ms: 3,
+    };
+    let bad = |s: &State, e: Event| {
+        let mut after = s.clone();
+        assert_eq!(after.apply(&e), Err(RunError::Corrupt), "{e:?}");
+        assert_eq!(&after, s, "{e:?}");
+    };
+    let ok = |s: &mut State, e: Event| assert_eq!(s.apply(&e), Ok(()), "{e:?}");
+
+    let (mut s, _) = fixture("04-implement");
+    bad(&s, started("nope", 2));
+    bad(&s, started("r1", 1));
+    bad(&s, intent(0, Role::Planner, 1));
+    bad(&s, stop(StopReason::Cancelled));
+    let mut blocked = s.clone();
+    run_mut(&mut blocked).status = R::Blocked;
+    bad(&blocked, started("r1", 2));
+
+    ok(&mut s, started("r1", 2));
+    bad(&s, started("r1", 2));
+    bad(&s, intent(1, Role::Planner, 1));
+    bad(&s, intent(0, Role::Planner, 2));
+    bad(&s, intent(0, Role::Executor, 1));
+    bad(&s, intent(0, Role::Verifier, 0));
+    bad(&s, launched(0));
+    bad(&s, finish(0));
+
+    ok(&mut s, intent(0, Role::Planner, 1));
+    bad(&s, intent(1, Role::Executor, 1));
+    bad(&s, launched(1));
+    bad(&s, finish(1));
+    bad(&s, stop(StopReason::Cancelled));
+    bad(&s, stop(StopReason::Unresolved { inv: 1 }));
+    ok(&mut s, launched(0));
+    bad(&s, launched(0));
+    ok(&mut s, finish(0));
+    bad(&s, finish(0));
+    bad(&s, stop(StopReason::Unresolved { inv: 0 }));
+    bad(&s, intent(1, Role::Executor, 2));
+    ok(&mut s, intent(1, Role::Executor, 1));
+
+    let mut unresolved = s.clone();
+    ok(&mut unresolved, stop(StopReason::Unresolved { inv: 1 }));
+
+    ok(&mut s, finish(1));
+    ok(&mut s, stop(StopReason::Succeeded));
+    bad(&s, stop(StopReason::Succeeded));
+    bad(&s, intent(2, Role::Verifier, 1));
+
+    let ls = run_mut(&mut s).loop_state.clone().unwrap();
+    assert_eq!((ls.iterations, ls.invocations(), ls.active_ms), (1, 2, 13));
+    assert_eq!(ls.dispatches[0].pgid, Some(7));
+    assert!(ls.open().is_none());
+    assert_eq!(ls.stopped, Some(StopReason::Succeeded));
+}
+
+#[test]
+fn g2_loop_guard_and_admit() {
+    let budgets = LoopPolicy {
+        max_iterations: 3,
+        max_duration_seconds: 60,
+        max_agent_invocations: 12,
+        no_progress_limit: 2,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let (mut s, _) = fixture("04-implement");
+    let guarded = |s: &State, who: &Caller, now| loop_guard(s, "r1", who, now).cloned();
+    let admit = |s: &State, who: &Caller, now| loop_admit(s, "r1", who, now, &budgets, "w");
+    let other = Caller {
+        owner: "you".into(),
+        epoch: 2,
+    };
+    let old = Caller {
+        owner: "me".into(),
+        epoch: 1,
+    };
+    for (who, now, want) in [
+        (&other, 10, RunError::NotOwner),
+        (&old, 10, RunError::Fenced),
+        (&me(), 1000, RunError::LeaseExpired),
+    ] {
+        assert_eq!(guarded(&s, who, now).unwrap_err(), want);
+        assert_eq!(admit(&s, who, now).unwrap_err(), want);
+    }
+    assert_eq!(guarded(&s, &me(), 10), Err(RunError::Corrupt));
+    assert_eq!(
+        loop_guard(&s, "nope", &me(), 10).err(),
+        Some(RunError::UnknownRun)
+    );
+    assert_eq!(
+        loop_admit(&s, "nope", &me(), 10, &budgets, "w"),
+        Err(RunError::UnknownRun)
+    );
+
+    let renewed = Event::LeaseRenewed {
+        run: "r1".into(),
+        expires: 10 + LEASE_TTL,
+    };
+    let started = Event::LoopStarted {
+        run: "r1".into(),
+        epoch: 2,
+        budgets,
+        worktree: "w".into(),
+    };
+    let fresh = admit(&s, &me(), 10).unwrap();
+    assert_eq!(fresh, vec![started, renewed.clone()]);
+    for e in &fresh {
+        s.apply(e).unwrap();
+    }
+    assert_eq!(admit(&s, &me(), 10), Ok(vec![renewed]));
+    assert!(guarded(&s, &me(), 10).is_ok());
+
+    run_mut(&mut s).loop_state.as_mut().unwrap().stopped = Some(StopReason::Cancelled);
+    assert_eq!(guarded(&s, &me(), 10), Err(RunError::NotActive));
+    run_mut(&mut s).status = R::Blocked;
+    assert_eq!(guarded(&s, &me(), 10), Err(RunError::NotActive));
+    assert_eq!(admit(&s, &me(), 10), Err(RunError::NotActive));
+}
+
+#[test]
+fn g3_apply_refuses_intent_beyond_allowance() {
+    let policy = |max_iterations, max_agent_invocations| LoopPolicy {
+        max_iterations,
+        max_duration_seconds: 60,
+        max_agent_invocations,
+        no_progress_limit: 2,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let started = |budgets| Event::LoopStarted {
+        run: "r1".into(),
+        epoch: 2,
+        budgets,
+        worktree: "w".into(),
+    };
+    let intent = |inv, role, iteration| Event::DispatchIntent {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        role,
+        iteration,
+        binding_hash: "h".into(),
+    };
+    let launched = |inv| Event::DispatchLaunched {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        pgid: 7,
+    };
+    let finish = |inv| Event::DispatchFinished {
+        run: "r1".into(),
+        epoch: 2,
+        inv,
+        outcome: Outcome::Passed,
+        class: None,
+        failing_gates: vec![],
+        elapsed_ms: 5,
+        fingerprint: None,
+    };
+
+    let (mut s, _) = fixture("04-implement");
+    s.apply(&started(policy(3, 1))).unwrap();
+    s.apply(&intent(0, Role::Planner, 1)).unwrap();
+    s.apply(&launched(0)).unwrap();
+    s.apply(&finish(0)).unwrap();
+    assert_eq!(
+        s.apply(&intent(1, Role::Executor, 1)),
+        Err(RunError::Corrupt)
+    );
+
+    let (mut s, _) = fixture("04-implement");
+    s.apply(&started(policy(1, 12))).unwrap();
+    for (inv, role) in [(0, Role::Planner), (1, Role::Executor), (2, Role::Verifier)] {
+        s.apply(&intent(inv, role, 1)).unwrap();
+        s.apply(&launched(inv)).unwrap();
+        s.apply(&finish(inv)).unwrap();
+    }
+    assert_eq!(
+        s.apply(&intent(3, Role::Planner, 2)),
+        Err(RunError::Corrupt)
+    );
+}
+
+#[test]
+fn g4_streak_resets_on_change() {
+    let budgets = LoopPolicy {
+        max_iterations: 9,
+        max_duration_seconds: 60,
+        max_agent_invocations: 150,
+        no_progress_limit: 9,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let (mut s, _) = fixture("04-implement");
+    s.apply(&Event::LoopStarted {
+        run: "r1".into(),
+        epoch: 2,
+        budgets,
+        worktree: "w".into(),
+    })
+    .unwrap();
+    let mut inv = 0;
+    let mut round = |s: &mut State, iteration: u32, fp: &str| {
+        for role in [Role::Planner, Role::Executor, Role::Verifier] {
+            let fingerprint = (role == Role::Verifier).then(|| fp.to_string());
+            let events = [
+                Event::DispatchIntent {
+                    run: "r1".into(),
+                    epoch: 2,
+                    inv,
+                    role,
+                    iteration,
+                    binding_hash: "h".into(),
+                },
+                Event::DispatchLaunched {
+                    run: "r1".into(),
+                    epoch: 2,
+                    inv,
+                    pgid: 7,
+                },
+                Event::DispatchFinished {
+                    run: "r1".into(),
+                    epoch: 2,
+                    inv,
+                    outcome: Outcome::Passed,
+                    class: None,
+                    failing_gates: vec![],
+                    elapsed_ms: 1,
+                    fingerprint,
+                },
+            ];
+            for e in &events {
+                s.apply(e).unwrap();
+            }
+            inv += 1;
+        }
+        s.runs["r1"].loop_state.as_ref().unwrap().streak
+    };
+    assert_eq!(round(&mut s, 1, "A"), 1);
+    assert_eq!(round(&mut s, 2, "A"), 2);
+    assert_eq!(round(&mut s, 3, "B"), 1);
+    assert_eq!(round(&mut s, 4, "A"), 1);
+}
+
+#[test]
+fn g8_admit_refuses_busy_worktree() {
+    let budgets = LoopPolicy {
+        max_iterations: 3,
+        max_duration_seconds: 60,
+        max_agent_invocations: 12,
+        no_progress_limit: 2,
+        on_exhaustion: OnExhaustion::RequireHuman,
+    };
+    let (mut s, _) = fixture("04-implement");
+    let mut other = s.runs["r1"].clone();
+    other.id = "r2".into();
+    other.loop_state = None;
+    s.runs.insert("r2".into(), other);
+    let admit = |s: &State, run: &str, wt: &str| loop_admit(s, run, &me(), 10, &budgets, wt);
+    let started = |run: &str, wt: &str| Event::LoopStarted {
+        run: run.into(),
+        epoch: 2,
+        budgets,
+        worktree: wt.into(),
+    };
+    s.apply(&started("r1", "w")).unwrap();
+
+    assert_eq!(admit(&s, "r2", "w"), Err(RunError::WorktreeBusy));
+    assert!(admit(&s, "r2", "x").is_ok(), "another worktree is free");
+    assert_eq!(s.clone().apply(&started("r2", "w")), Err(RunError::Corrupt));
+
+    run_mut(&mut s).status = R::Blocked;
+    assert_eq!(admit(&s, "r2", "w"), Err(RunError::WorktreeBusy));
+
+    run_mut(&mut s).loop_state.as_mut().unwrap().stopped = Some(StopReason::Cancelled);
+    assert!(
+        admit(&s, "r2", "w").is_ok(),
+        "a stopped loop releases the worktree"
+    );
+    assert!(s.clone().apply(&started("r2", "w")).is_ok());
 }
