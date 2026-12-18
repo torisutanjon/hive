@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::SystemTime;
@@ -278,6 +279,21 @@ fn write_read_delete_round_trip() {
     assert_eq!(fails(f.hive(&["read", "notes/a.md"], "")), "not found\n");
 }
 
+#[test]
+fn write_and_delete_without_manifest_need_no_state_dir() {
+    let f = Fixture::new();
+    f.git(&f.context, &["config", "user.name", "Bob"]);
+    f.git(&f.context, &["config", "user.email", "bob@example.com"]);
+    for args in [
+        &["write", "b.md", "--message", "m"][..],
+        &["delete", "b.md", "--message", "m"][..],
+    ] {
+        let mut command = f.command(args);
+        command.env_remove("HOME").env_remove("HIVE_STATE_DIR");
+        ok(run(command, "x"));
+    }
+}
+
 /// Write and delete fail with `error` and change nothing; read still works.
 fn blocks_changes(f: &Fixture, error: &str) {
     let before = f.state();
@@ -439,6 +455,89 @@ fn run_subcommands_are_hidden() {
         .output()
         .expect("run hive"));
     assert!(!help.contains("run"), "{help}");
+}
+
+const LINT: &str = r#"schema_version: 1
+id: "lint"
+executable: "/usr/bin/printf"
+argv: ["{\"decision\":\"allow\"}"]
+timeout_seconds: 5
+max_output_bytes: 4096
+allowed_stages: []
+env: ["PATH"]
+"#;
+
+/// Writes the receipt `hive setup` writes after approval. The hash is the `bundle:` line of
+/// `setup --dry-run`.
+fn trust(f: &Fixture, state: &Path) {
+    let preview = ok(with_state(f, &["setup", "--dry-run"], "", state));
+    let hash = field(&preview, "bundle");
+    let dir = state.join("trust");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let text = format!(
+        "{{\"project_id\":\"{ID}\",\"context_remote\":\"{REMOTE}\",\"context_branch\":\"main\",\"bundle_hash\":\"{hash}\"}}"
+    );
+    let receipt = dir.join(format!("{ID}.json"));
+    fs::write(&receipt, text).expect("receipt");
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+fn with_state(f: &Fixture, args: &[&str], stdin: &str, state: &Path) -> Output {
+    let mut command = f.command(args);
+    command.env("HIVE_STATE_DIR", state);
+    run(command, stdin)
+}
+
+#[test]
+fn g4_consumers_need_the_receipt() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    let state = state(&f);
+    hook_policy(&f, ADVISORY_POLICY);
+    fs::create_dir_all(f.context.join("commands")).expect("mkdir");
+    fs::write(f.context.join("commands/lint.yaml"), LINT).expect("command");
+    // write refuses a dirty context, so the bundle is committed before anything is trusted.
+    f.git(&f.context, &["add", "-A"]);
+    let identity = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "hooks"];
+    f.git(&f.context, &[&identity[..], &commit[..]].concat());
+    // A verdict is cached per tool_use_id, so each call gets its own id.
+    let hook = |f: &Fixture, id: &str| {
+        let mut command = f.command(&["hook", "dispatch", "--adapter", "claude"]);
+        command.env("HIVE_STATE_DIR", &state);
+        let payload = hook_fixture("claude-edit.json").replace("toolu_02", id);
+        let out = run(command, &payload);
+        String::from_utf8(out.stdout).expect("utf8")
+    };
+
+    let refused = fails(with_state(
+        &f,
+        &["write", "b.md", "--message", "m"],
+        "x",
+        &state,
+    ));
+    assert!(refused.contains("trust receipt required"), "{refused}");
+    let out = with_state(&f, &["run", "status", "T-1"], "", &state);
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).expect("utf8");
+    assert!(stderr.contains("trust receipt required"), "{stderr}");
+    let stdout = hook(&f, "toolu_refused");
+    assert!(stdout.contains("trust receipt required"), "{stdout}");
+
+    trust(&f, &state);
+
+    ok(with_state(
+        &f,
+        &["write", "b.md", "--message", "m"],
+        "x",
+        &state,
+    ));
+    let out = with_state(&f, &["run", "status", "T-1"], "", &state);
+    let stderr = String::from_utf8(out.stderr).expect("utf8");
+    assert!(!stderr.contains("trust receipt"), "{stderr}");
+    let stdout = hook(&f, "toolu_trusted");
+    assert!(!stdout.contains("trust receipt required"), "{stdout}");
 }
 
 const GUARD_POLICY: &str = "version: 1\nmode: strict\nhands: [\"hands-careful\", \"hands-mechanical\"]\nhandlers:\n  - id: \"guard\"\n    builtin: \"guard_tool\"\n    blocking: true\n";

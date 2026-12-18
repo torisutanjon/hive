@@ -43,8 +43,7 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    /// Read by the trust consumers (Goal 4).
-    #[allow(dead_code)]
+    /// Read by the trust consumers.
     pub fn trust(&self) -> TrustReceipt {
         TrustReceipt {
             project_id: self.project_id.clone(),

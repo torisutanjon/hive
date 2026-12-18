@@ -112,8 +112,8 @@ impl Project {
     }
 }
 
-/// What a receipt must match; `None` = no manifest (schema 1). Read on every call.
-fn gate(project: &Project) -> Result<Option<TrustContext>, DomainError> {
+/// The manifest's project id; `None` = no manifest (schema 1). Read on every call.
+fn manifest_id(project: &Project) -> Result<Option<String>, DomainError> {
     let dir = project.app_root.join(".hive");
     let path = dir.join("project.yaml");
     // A symlinked `.hive` is never "absent": `load` refuses it.
@@ -126,23 +126,40 @@ fn gate(project: &Project) -> Result<Option<TrustContext>, DomainError> {
     }
     let manifest = config::load(&path)
         .map_err(|e| DomainError::Context(e.strip_root(&project.app_root).to_string()))?;
-    Ok(Some(TrustContext {
-        project_id: manifest.project_id,
-        // No receipts until HIVE-030; a missing one is refused before this is compared.
-        bundle_hash: String::new(),
-    }))
+    Ok(Some(manifest.project_id))
 }
 
 /// The manifest's project id; None = schema 1. Same read as the write gate.
 pub fn project_id(project: &Project) -> Result<Option<String>, DomainError> {
-    Ok(gate(project)?.map(|t| t.project_id))
+    manifest_id(project)
 }
 
-fn authorize(project: &Project, receipt: Option<&TrustReceipt>) -> Result<(), DomainError> {
-    if let Some(expected) = gate(project)? {
-        security::check(receipt, &expected)?;
-    }
+fn authorize(
+    repo: &ContextRepo,
+    project: &Project,
+    receipt: Option<&TrustReceipt>,
+) -> Result<(), DomainError> {
+    let Some(id) = manifest_id(project)? else {
+        return Ok(());
+    };
+    let receipt = receipt.ok_or(TrustError::Missing)?;
+    let digest = crate::context::bundle_digest(&crate::context::bundle_snapshot(repo)?);
+    security::check(
+        Some(receipt),
+        &TrustContext {
+            project_id: id,
+            bundle_hash: digest,
+        },
+    )?;
     Ok(())
+}
+
+/// The receipt `hive setup` wrote for this project; None for schema 1 or no file.
+pub fn receipt(project: &Project, state_dir: &Path) -> Result<Option<TrustReceipt>, DomainError> {
+    let Some(id) = manifest_id(project)? else {
+        return Ok(None);
+    };
+    Ok(security::load_receipt(state_dir, &id)?.map(|r| r.trust()))
 }
 
 pub(crate) fn context(message: &str) -> DomainError {
@@ -397,7 +414,7 @@ pub fn write(
     receipt: Option<&TrustReceipt>,
     req: WriteRequest,
 ) -> Result<WriteResult, DomainError> {
-    authorize(project, receipt)?;
+    authorize(repo, project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
     repo.sync(|| {
         write_locked(
@@ -458,7 +475,7 @@ pub fn delete(
     receipt: Option<&TrustReceipt>,
     req: DeleteRequest,
 ) -> Result<WriteResult, DomainError> {
-    authorize(project, receipt)?;
+    authorize(repo, project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
     repo.sync(|| {
         let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
@@ -486,7 +503,7 @@ pub fn revert(
     receipt: Option<&TrustReceipt>,
     req: RevertRequest,
 ) -> Result<RevertResult, DomainError> {
-    authorize(project, receipt)?;
+    authorize(repo, project, receipt)?;
     let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
     if !(7..=40).contains(&req.commit.len()) || !req.commit.bytes().all(hex) {
         return Err(context("commit must be a hex commit id"));
@@ -533,7 +550,7 @@ pub fn new_ticket(
     receipt: Option<&TrustReceipt>,
     req: TicketRequest,
 ) -> Result<TicketResult, DomainError> {
-    authorize(project, receipt)?;
+    authorize(repo, project, receipt)?;
     let key = req.key.as_str();
     if !key.starts_with(|c: char| c.is_ascii_uppercase())
         || !key

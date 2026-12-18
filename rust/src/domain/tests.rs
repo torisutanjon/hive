@@ -85,6 +85,25 @@ fn manifest_gates_every_mutation_before_any_git() {
 }
 
 #[test]
+fn g4_matching_receipt_allows_write() {
+    let (_tools, _dir, _log, repo) = gated_repo();
+    let (_app, project) = app(Some(MANIFEST));
+    let receipt = TrustReceipt {
+        project_id: ID.into(),
+        bundle_hash: crate::context::bundle_digest(
+            &crate::context::bundle_snapshot(&repo).unwrap(),
+        ),
+    };
+    write(
+        &repo,
+        &project,
+        Some(&receipt),
+        write_request("notes/b.md", None),
+    )
+    .unwrap();
+}
+
+#[test]
 fn gate_is_read_on_every_call() {
     let (_tools, _dir, _log, repo) = gated_repo();
     let (app_dir, project) = app(None);

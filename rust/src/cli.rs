@@ -16,7 +16,7 @@ use crate::journal::Journal;
 use crate::machine::{Move, TicketStatus};
 use crate::onboard::{self, InitArgs, Tty};
 use crate::runtime::{self, Env, RunView};
-use crate::security::{TrustError, TrustReceipt};
+use crate::security::{self, TrustError, TrustReceipt};
 use crate::serve;
 use crate::storage::{self, ContextRepo, Git};
 
@@ -52,7 +52,7 @@ enum Command {
     /// Serve the context repo over MCP
     #[command(hide = true)]
     Serve,
-    /// Durable workflow runs (refused until a trust receipt can be issued)
+    /// Durable workflow runs (refused without the trust receipt `hive setup` writes)
     #[command(hide = true, subcommand)]
     Run(RunCommand),
     /// Provider hook entry point; attach (HIVE-044) wires providers to it
@@ -238,7 +238,8 @@ fn execute(command: Command) -> Result<(), String> {
                 base,
                 author: author()?,
             };
-            report(domain::write(&repo, &project, None, request).map_err(text)?)
+            let receipt = cli_receipt(&project)?;
+            report(domain::write(&repo, &project, receipt.as_ref(), request).map_err(text)?)
         }
         Command::Delete { path, message } => {
             let project = Project::locate(Path::new(".")).map_err(text)?;
@@ -247,7 +248,8 @@ fn execute(command: Command) -> Result<(), String> {
                 message,
                 author: author()?,
             };
-            report(domain::delete(&repo, &project, None, request).map_err(text)?)
+            let receipt = cli_receipt(&project)?;
+            report(domain::delete(&repo, &project, receipt.as_ref(), request).map_err(text)?)
         }
         // `run` handles these.
         Command::Serve
@@ -417,13 +419,22 @@ fn hook_reply(adapter: &str, context: Option<PathBuf>) -> Reply {
     if read.is_err() {
         return failed("cannot read stdin\n".into());
     }
-    // ADR 0008: no receipt loader until HIVE-030
+    let site = hook_site(context);
+    let dir = state_dir().map_err(DomainError::Context);
+    // A load error leaves no receipt, so the hook reports a gap instead of trusting.
+    let receipt = site
+        .as_ref()
+        .ok()
+        .and_then(|site| site.project_id.as_deref())
+        .zip(dir.as_ref().ok())
+        .and_then(|(id, dir)| security::load_receipt(dir, id).ok().flatten())
+        .map(|r| r.trust());
     let inputs = hooks::Inputs {
         adapter,
         payload: &payload,
-        site: hook_site(context),
-        receipt: None,
-        state_dir: state_dir().map_err(DomainError::Context),
+        site,
+        receipt: receipt.as_ref(),
+        state_dir: dir,
         origin: std::env::var("HIVE_HOOK_ORIGIN").ok(),
         dedup_wait: hooks::DEDUP_WAIT,
     };
@@ -494,17 +505,28 @@ fn attach_inputs(adapter: hooks::Adapter) -> Result<AttachInputs, String> {
     })
 }
 
-/// `hive run ...`: composes `runtime::*` ops. There is no receipt loader, env var or flag
-/// (ADR 0008), so every op ends in the trust error until HIVE-030 issues receipts.
+/// The state dir is only needed, and only resolved, for a project with a manifest.
+fn cli_receipt(project: &Project) -> Result<Option<TrustReceipt>, String> {
+    if domain::project_id(project).map_err(text)?.is_none() {
+        return Ok(None);
+    }
+    domain::receipt(project, &state_dir()?).map_err(text)
+}
+
+/// `hive run ...`: composes `runtime::*` ops.
 fn run_command(command: RunCommand) -> Result<(), String> {
     // The TTY check comes before anything else, and the refusal before the journal exists.
     if let RunCommand::Approve { run, .. } = &command {
         confirm_run_id(run)?;
     }
-    let receipt: Option<TrustReceipt> = None;
+    let id = app_manifest().ok().map(|(_, m)| m.project_id);
+    let receipt = match id {
+        Some(id) => security::load_receipt(&state_dir()?, &id).map_err(|e| text(e.into()))?,
+        None => None,
+    };
     let receipt = receipt
-        .as_ref()
-        .ok_or_else(|| text(TrustError::Missing.into()))?;
+        .ok_or_else(|| text(TrustError::Missing.into()))?
+        .trust();
     let ctx_root = ctx_root()?;
     let repo = ContextRepo::new(Git {
         program: "git".into(),
@@ -536,7 +558,7 @@ fn run_command(command: RunCommand) -> Result<(), String> {
         project_id: &project_id,
         workflow: "standard",
         journal: &journal,
-        receipt: Some(receipt),
+        receipt: Some(&receipt),
         owner: format!("{} <{}>", author.name, author.email),
         now: &now,
     };
@@ -627,7 +649,7 @@ fn confirm_run_id(run: &str) -> Result<(), String> {
 }
 
 /// `HIVE_STATE_DIR`, else `$HOME/.hive/state`.
-fn state_dir() -> Result<PathBuf, String> {
+pub(crate) fn state_dir() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("HIVE_STATE_DIR").filter(|d| !d.is_empty()) {
         return Ok(dir.into());
     }
