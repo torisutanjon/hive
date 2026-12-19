@@ -947,9 +947,10 @@ fn push_that_published_nothing_runs_the_op_again() {
                 .unwrap();
             commit_file(&s.local, &format!("notes/{next}.md"), "new", "m");
             if runs == 1 {
-                // By path, so our tracking ref does not move.
-                let origin = s.origin.to_str().unwrap();
-                git(&s.local, &["push", "-q", origin, "HEAD:refs/heads/main"]);
+                // By a URL no remote has, so our tracking ref does not move
+                // (git 2.56 moves it for a push to a configured remote's URL).
+                let origin = format!("file://{}", s.origin.display());
+                git(&s.local, &["push", "-q", &origin, "HEAD:refs/heads/main"]);
             }
             let made = git(&s.local, &["rev-parse", "HEAD"]);
             Ok::<_, StorageError>((next, Some(made)))
