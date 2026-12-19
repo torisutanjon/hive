@@ -490,10 +490,9 @@ fn diagnostics(repo: &ContextRepo) -> Vec<Diagnostic> {
         let Diagnostic::Invalid { path, .. } = d else {
             return true;
         };
-        !path
-            .strip_prefix("commands/")
+        path.strip_prefix("commands/")
             .and_then(|name| name.strip_suffix(".yaml"))
-            .is_some_and(|id| commands::load_in(&snapshot, id).is_ok())
+            .is_none_or(|id| commands::load_in(&snapshot, id).is_err())
     });
     found
 }
