@@ -2275,7 +2275,15 @@ fn pending_has(status: &serde_json::Value, want: &str) -> bool {
 }
 
 fn stage_leftover(f: &Fixture) {
-    let dir = f.tmp.path().join("hive-migrate-crashed");
+    // Where `stage()` puts them: directly in the temp dir.
+    let unique = f
+        .tmp
+        .path()
+        .file_name()
+        .expect("name")
+        .to_str()
+        .expect("utf-8");
+    let dir = std::env::temp_dir().join(format!("hive-migrate-crashed{unique}"));
     let dir = dir.display().to_string();
     let args = ["worktree", "add", "-q", "--detach", &dir, "HEAD"];
     f.git(&f.context, &args);

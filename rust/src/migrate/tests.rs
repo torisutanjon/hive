@@ -480,3 +480,58 @@ fn mig_g6_rollback_pushes_are_plain() {
         assert!(!forced, "{:?}", String::from_utf8_lossy(arg));
     }
 }
+
+#[test]
+fn mig_g1_credential_files_are_excluded() {
+    let paths = [
+        ".git-credentials",
+        "a/.PGPASS",
+        "certs/x.p12",
+        "certs/x.PFX",
+        ".aws/credentials",
+        "a/.AWS/Credentials",
+    ];
+    let files = paths.map(|path| file(path, "x"));
+    let out = transform(&files, 2);
+    for path in paths {
+        assert!(out.removes.contains(path), "{path}");
+    }
+}
+
+#[test]
+fn mig_g1_records_are_not_excluded_by_name() {
+    let kept = "decisions/id_rsa-rotation.md";
+    let dot = "tickets/.env-x.md";
+    let files = [
+        file(kept, "# Rotate the key\n"),
+        file(dot, "---\ntitle: \"t\"\n---\n"),
+        file("context/id_rsa-rotation.md", "x"),
+    ];
+    let out = transform(&files, 2);
+    assert!(out.writes.contains_key(kept));
+    assert!(!out.writes.contains_key(dot));
+    assert_eq!(
+        out.removes.iter().collect::<Vec<_>>(),
+        ["context/id_rsa-rotation.md"]
+    );
+    let unresolved = |r: &Disposition| r.path == dot && r.disposition == "unresolved";
+    assert!(out.records.iter().any(unresolved), "{:?}", out.records);
+}
+
+#[test]
+fn mig_g4_unstage_leaves_a_users_worktree() {
+    let s = shared();
+    let mine = s.tmp.path().join("hive-migrate-mine");
+    let unique = s.tmp.path().file_name().unwrap().to_str().unwrap();
+    let staged = std::env::temp_dir().join(format!("{STAGE_PREFIX}test{unique}"));
+    for dir in [&mine, &staged] {
+        let dir = dir.to_str().unwrap();
+        git_bytes(
+            &s.local,
+            &["worktree", "add", "-q", "--detach", dir, "HEAD"],
+        );
+    }
+    unstage_all(&main_git(&s.local));
+    assert!(mine.exists());
+    assert!(!staged.exists());
+}

@@ -218,12 +218,23 @@ fn excluded(path: &str) -> Option<&'static str> {
     if cached || name.ends_with(".log") || name == ".ds_store" {
         return Some("log or cache");
     }
+    let aws = path == ".aws/credentials" || path.ends_with("/.aws/credentials");
     let secret = [".env", "id_rsa", "id_ed25519", "id_ecdsa"]
         .iter()
         .any(|p| name.starts_with(p))
         || name.ends_with(".pem")
         || name.ends_with(".key")
-        || [".npmrc", ".netrc", "credentials.json"].contains(&name);
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+        || aws
+        || [
+            ".npmrc",
+            ".netrc",
+            ".git-credentials",
+            ".pgpass",
+            "credentials.json",
+        ]
+        .contains(&name);
     secret.then_some("credential: still in history, rotate")
 }
 
@@ -315,15 +326,22 @@ pub(crate) fn transform(files: &[Tracked], version: u32) -> Outcome {
         reason,
     };
     for t in files {
-        if let Some(reason) = excluded(&t.path) {
+        let shelf = record_shelf(&t.path);
+        let excluded = excluded(&t.path);
+        // A record is kept for its content, never removed for its name.
+        if let (Some(reason), None) = (excluded, shelf) {
             out.removes.insert(t.path.clone());
             out.records.push(note(&t.path, "removed", reason.into()));
             continue;
         }
-        if let Some(shelf) = record_shelf(&t.path) {
+        if let Some(shelf) = shelf {
             *out.counts.entry(shelf.into()).or_default() += 1;
             let converted = match t.mode.as_str() {
                 "120000" => Err("symlink".into()),
+                // Looks like a credential file: a person decides.
+                _ if excluded.is_some() && t.path.contains("/.") => {
+                    Err("credential-like dotfile name: rename or remove it".into())
+                }
                 _ => convert_record(shelf, t),
             };
             match converted {
@@ -396,17 +414,23 @@ pub(crate) struct Stage {
     pub git: Git,
 }
 
-/// Paths of the worktrees whose base name starts STAGE_PREFIX. Errors read as none.
+/// Paths of the worktrees where `stage` puts them: directly in temp_dir, base name starting
+/// STAGE_PREFIX. Errors read as none.
 fn stages(main: &Git) -> Vec<String> {
+    let temp = std::env::temp_dir();
+    // git reports real paths.
+    let temp = temp.canonicalize().unwrap_or(temp);
     main.output(&["worktree", "list", "--porcelain"])
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.strip_prefix("worktree "))
         .filter(|path| {
-            Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(STAGE_PREFIX))
+            let path = Path::new(path);
+            path.parent() == Some(temp.as_path())
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(STAGE_PREFIX))
         })
         .map(String::from)
         .collect()
