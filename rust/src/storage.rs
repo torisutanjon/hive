@@ -39,8 +39,29 @@ pub enum StorageError {
     Restore,
     #[error("origin is busy; try again")]
     Busy,
+    #[error("context repo is not on the context branch; check it out first")]
+    WrongBranch,
+    #[error(
+        "context repo has local commits that are not on origin; push or remove them by hand first"
+    )]
+    Unpublished,
+    #[error(
+        "origin did not take the push (no push access, a protected branch or a dropped \
+         connection); nothing written"
+    )]
+    PushRefused,
     #[error("git failed")]
     Git,
+}
+
+pub(crate) const PUSH_ATTEMPTS: usize = 3;
+
+/// Whether a `transact` commit is known to be on origin.
+#[derive(Debug)]
+pub enum Landed {
+    Confirmed,
+    Pending,
+    Unknown,
 }
 
 /// Lexical checks only. Resolves `.` and `..` before any symlink, as v1 does.
@@ -446,7 +467,7 @@ impl ContextRepo {
         let refspec = format!("HEAD:{head}");
         let range = format!("refs/remotes/origin/{branch}..HEAD");
         self.pull(head)?;
-        for _ in 0..3 {
+        for _ in 0..PUSH_ATTEMPTS {
             let tip = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
             let (result, made) = op()?;
             let ahead = self.git.output(&["rev-list", "--count", &range]);
@@ -478,6 +499,87 @@ impl ContextRepo {
             self.pull(head)?;
         }
         Err(StorageError::Busy.into())
+    }
+
+    /// Like `sync`, but only on `branch` with nothing unpublished, and says whether the
+    /// commit is known to have reached origin.
+    #[cfg_attr(not(test), expect(dead_code))] // wired by the typed ops in HIVE-031 G3
+    pub fn transact<T, E: From<StorageError>>(
+        &self,
+        branch: &str,
+        mut op: impl FnMut() -> Result<(T, Option<String>), E>,
+    ) -> Result<(T, Landed), E> {
+        let _lock = self.lock()?; // released on drop
+        self.check_clean()?;
+        if !self.shared()? {
+            return op().map(|(result, _)| (result, Landed::Confirmed));
+        }
+        let head = self.branch_ref()?;
+        let head = head.as_str();
+        if head.strip_prefix("refs/heads/") != Some(branch) {
+            return Err(StorageError::WrongBranch.into());
+        }
+        let refspec = format!("HEAD:{head}");
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let range = format!("{tracking}..HEAD");
+        self.pull(head)?;
+        if self.git.output(&["rev-list", "--count", &range])? != "0" {
+            return Err(StorageError::Unpublished.into());
+        }
+        for _ in 0..PUSH_ATTEMPTS {
+            let tip = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
+            let (result, made) = op()?;
+            let Some(made) = made else {
+                return Ok((result, Landed::Confirmed));
+            };
+            let push = self
+                .git
+                .call(&["push", "--porcelain", "-q", "origin", &refspec]);
+            // From here on the commit exists: nothing returns early without `roll_back`.
+            let push = match push {
+                Ok(push) => push,
+                Err(error) => {
+                    self.roll_back(&made, &tip)?;
+                    return Err(error.into());
+                }
+            };
+            if push.status.success() {
+                let landed = self.confirm(&made, head, &tracking);
+                return Ok((result, landed));
+            }
+            if !self.succeeds(&["fetch", "-q", "origin", head]) {
+                self.roll_back(&made, &tip)?;
+                return Ok((result, Landed::Unknown));
+            }
+            // Only the response was lost: the commit is on origin.
+            if self.succeeds(&["merge-base", "--is-ancestor", &made, &tracking]) {
+                return Ok((result, Landed::Confirmed));
+            }
+            self.roll_back(&made, &tip)?;
+            if self.git.output(&["rev-parse", "--verify", &tracking])? == tip {
+                return Err(StorageError::PushRefused.into());
+            }
+            // Origin moved: run `op` again on the new tip.
+            self.check_clean()?;
+            self.pull(head)?;
+        }
+        Err(StorageError::Busy.into())
+    }
+
+    /// Whether the pushed commit `made` can be seen on origin.
+    fn confirm(&self, made: &str, head: &str, tracking: &str) -> Landed {
+        if !self.succeeds(&["fetch", "-q", "origin", head]) {
+            return Landed::Pending;
+        }
+        if self.succeeds(&["merge-base", "--is-ancestor", made, tracking]) {
+            Landed::Confirmed
+        } else {
+            Landed::Unknown
+        }
+    }
+
+    fn succeeds(&self, args: &[&str]) -> bool {
+        self.git.call(args).is_ok_and(|out| out.status.success())
     }
 
     /// The full ref HEAD is on.
