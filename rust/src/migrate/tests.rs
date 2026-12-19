@@ -419,7 +419,7 @@ fn mig_g5_run_records_block_and_are_not_replayed() {
     let actions = published["required_actions"].to_string();
     assert!(
         actions.contains(
-            "protect main before migrating, because release 0.1.0 cannot refuse a migrated context"
+            "before merging: protect main, because release 0.1.0 cannot refuse a migrated context"
         ),
         "{actions}"
     );

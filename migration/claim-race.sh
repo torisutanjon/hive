@@ -9,7 +9,17 @@ if [ "$#" -ne 5 ]; then
 fi
 ticket=$1 a=$2 sa=$3 b=$4 sb=$5
 T=$(mktemp -d)
-trap 'rm -rf "$T"' EXIT INT TERM
+pa=
+pb=
+cleanup() {
+  for p in $pa $pb; do
+    kill "$p" 2>/dev/null || :
+    wait "$p" 2>/dev/null || :
+  done
+  rm -rf "$T"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 (cd "$a" && HIVE_STATE_DIR="$sa" hive run start "$ticket") >"$T/a.out" 2>"$T/a.err" &
 pa=$!
 (cd "$b" && HIVE_STATE_DIR="$sb" hive run start "$ticket") >"$T/b.out" 2>"$T/b.err" &

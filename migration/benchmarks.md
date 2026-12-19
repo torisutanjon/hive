@@ -36,6 +36,12 @@ v1 is `node dist/cli.js` and `node dist/index.js`; v2 is the release `hive` bina
 - **installed_size** (bytes, n=1): v1 = `du -sb` of `npm install --omit=dev` of that tarball (Node itself is not included); v2 = the binary, since `install.sh` installs one file.
 - **Percentiles**: median is the middle value; p95 is nearest rank (`sorted[ceil(0.95 * N) - 1]`).
 
+## What was compared
+
+- v2 was a native glibc release-profile build, not the shipped musl asset.
+- v1 is the TypeScript at the v1 commit named in the report (`v1_commit` in `results.json`; it includes the HIVE-033 change), not the published 0.1.0.
+- binary_size is not like for like: v1 is the compressed npm tarball without `node_modules` or Node; v2 is a static binary. Being over 20% still needs written approval.
+
 ## Fixture revision and reset
 
 - Fixture: a bare origin plus one clone with a single commit `seed` (`project.md` with `ticket_key: "HIVE"`, `notes/a.md`), authored with fixed dates so the commit id is stable (`fixture_seed_commit` in `results.json`). The v2 hook fixture adds `hooks/policy.yaml` to that commit.

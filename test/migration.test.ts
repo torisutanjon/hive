@@ -275,6 +275,9 @@ describe('rehearsal', () => {
       expect(lines).toContain(line);
     }
     expect(lines.at(-1)).toBe('rehearsal: ok');
+    expect(log).toMatch(/^\[[^\]]+\] install: hive \S+ sha256 [0-9a-f]{64}$/m);
+    expect(log).toMatch(/^\[[^\]]+\] source commit [0-9a-f]{40}$/m);
+    expect(log).toMatch(/^\[[^\]]+\] plan [0-9a-f]+$/m);
     expect(log).not.toMatch(/\/home\/|\/tmp\//);
   });
 });

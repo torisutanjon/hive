@@ -860,7 +860,7 @@ fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
     p.required_actions = vec![
         format!("open a PR from {name} into {branch} and merge it without squash"),
         format!(
-            "protect {branch} before migrating, because release 0.1.0 cannot refuse a migrated \
+            "before merging: protect {branch}, because release 0.1.0 cannot refuse a migrated \
              context (see docs/migrate-runbook.md)"
         ),
         "after merge: run hive setup on every machine to approve the new bundle".into(),

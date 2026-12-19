@@ -115,6 +115,10 @@ for src in "$@"; do
     after=$(snap)
     [ "$before" = "$after" ] || die "install changed data"
     say "install: data unchanged"
+    sum=$(sha256sum <"$T/bin/hive" | cut -d' ' -f1)
+    say "install: $(cat "$T/version.out") sha256 $sum"
+    commit=$(git -C "$root" rev-parse HEAD)
+    say "source commit $commit"
 
     step=migrate
     source=$(git -C "$T/ctx" rev-parse HEAD)
@@ -122,6 +126,7 @@ for src in "$@"; do
     hive migrate --dry-run >"$T/dry.out" 2>"$T/dry.err"
     id=$(grep -o '"plan_id": *"[0-9a-f]*"' "$T/dry.out" | cut -d'"' -f4)
     [ -n "$id" ] || die "no plan id"
+    say "plan $id"
     hive migrate --apply --approve "$id" >"$T/apply.out" 2>"$T/apply.err"
     merge_review "hive/migrate-$src12" >"$T/merge.out" 2>"$T/merge.err"
     hive migrate --status >"$T/migrated.out" 2>"$T/migrated.err"
