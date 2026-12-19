@@ -197,16 +197,7 @@ fn verify_source(dir: &Path, pin: &str) -> Result<PathBuf, MountError> {
         return Err(MountError::SourceDirty);
     }
     let target = dir.join("target");
-    let built = Command::new("cargo")
-        .args(["build", "--locked", "--offline", "--release"])
-        .args(["-p", "mcpfs-fusefs", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target)
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let built = build_command(&dir, &target)
         .status()
         .is_ok_and(|status| status.success());
     let binary = target.join("release/mcpfs-fusefs");
@@ -214,6 +205,23 @@ fn verify_source(dir: &Path, pin: &str) -> Result<PathBuf, MountError> {
         true => Ok(binary),
         false => Err(MountError::BuildFailed),
     }
+}
+
+/// mcpfs picks its own toolchain; `cargo run` or `cargo test` would force ours on it.
+fn build_command(dir: &Path, target: &Path) -> Command {
+    let mut command = Command::new("cargo");
+    command
+        .args(["build", "--locked", "--offline", "--release"])
+        .args(["-p", "mcpfs-fusefs", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(target)
+        .current_dir(dir)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 fn runtime_dir() -> Result<PathBuf, MountError> {

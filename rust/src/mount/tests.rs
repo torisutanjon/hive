@@ -157,6 +157,15 @@ fn g1_a_pinned_clean_checkout_is_built() {
 }
 
 #[test]
+fn the_build_ignores_an_inherited_toolchain() {
+    let command = build_command(Path::new("/src"), Path::new("/src/target"));
+    let removed = command
+        .get_envs()
+        .any(|(name, value)| name == "RUSTUP_TOOLCHAIN" && value.is_none());
+    assert!(removed);
+}
+
+#[test]
 fn g6_only_a_recorded_live_own_mount_is_unmounted() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
