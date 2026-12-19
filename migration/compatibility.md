@@ -155,3 +155,23 @@ Fixtures recorded from HEAD after the pin (MCP-TOOLS-002, MCP-PROMPT-002, GIT-DI
 - Revision: fec9389
 - Scope: the compatibility map, ADRs 0001–0007, the risk register and the release policy.
 - G8: closed.
+
+## Approved exceptions
+
+Rows with no fixture and no existing test path. Each is accepted only with the reason given.
+
+- MCP-SEARCH-003: a 50-match result needs a bulk fixture; asserted by test/context.test.ts:95
+- GIT-LOCK-001: concurrency timing is not a stable fixture; v1: test/sync.test.ts concurrent cases; Rust: collab::two_repos_on_one_clone_never_overlap_inside_the_op
+- GIT-TICKETKEY-001: unreachable through the tool API; asserted by test/repo.test.ts
+- GIT-ENV-001: only observable against a hostile or slow remote; not reproducible offline
+- SRV-ERROR-001: needs fault injection into git or the filesystem
+- SRV-LOOPBACK-001: needs a long-running process; the ready line is measured by the G4 benchmark
+- INSTALL-SYMLINK-001: needs symlinks inside the project; asserted by test/install.test.ts:283
+- INSTALL-TOKEN-001: values are random or machine-dependent; mode bits asserted by test/install.test.ts:81-82
+- INSTALL-CLONE-001: needs a pre-made clone with another origin; asserted by test/install.test.ts
+- PKG-BIN-001: packaging metadata, asserted by test/build.test.ts; retired only after HIVE-035 approves the TypeScript retirement
+- PKG-NODE-001: runtime requirement, not observable behaviour
+- PKG-LICENSE-001: legal metadata; evidence in migration/inventory.md
+- PROV-EXTERNAL-001: agent-side, Hive holds no credentials (no link row)
+
+Approver: pending maintainer sign-off at go/no-go (HIVE-034 G5)

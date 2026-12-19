@@ -217,3 +217,46 @@ describe('benchmarks', () => {
     expect(report).toContain(results().v2_commit);
   });
 });
+
+describe('compatibility links', () => {
+  const exceptions = (): string[] => {
+    const section = /^## Approved exceptions\s*$([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(read('migration/compatibility.md'))?.[1] ?? '';
+    return [...section.matchAll(/^- ([A-Z]+-[A-Z0-9-]+-\d{3}):/gm)].map((m) => m[1] as string);
+  };
+  const citedPaths = (r: Row): string[] => [...r.test.matchAll(/\b((?:test|rust)\/[\w./-]+\.(?:ts|rs))/g)].map((m) => m[1] as string);
+
+  it('every row names a fixture, an existing test path or an approved exception', () => {
+    const have = new Set(fixtures().map((f) => f.id));
+    const ex = exceptions();
+    for (const r of rows()) {
+      const linked =
+        have.has(r.test) || (r.test.startsWith('none — ') && citedPaths(r).some((p) => existsSync(join(ROOT, p))));
+      expect(linked || ex.includes(r.id), r.id).toBe(true);
+    }
+  });
+
+  it('every not-fixtured row is an approved exception', () => {
+    const ex = exceptions();
+    for (const r of rows().filter((x) => x.status === 'not fixtured')) expect(ex, r.id).toContain(r.id);
+  });
+
+  it('every exception id is a real row', () => {
+    const ids = rows().map((r) => r.id);
+    for (const id of exceptions()) expect(ids, id).toContain(id);
+  });
+});
+
+describe('golden', () => {
+  it('golden: no workflow reads secrets', () => {
+    for (const f of ['.github/workflows/ci.yml', '.github/workflows/release.yml']) {
+      expect(read(f), f).not.toMatch(/secrets\./);
+    }
+  });
+
+  it('golden: checklist covers the runtime-spec steps and the claim race', () => {
+    const t = read('migration/golden-scenario.md');
+    for (let i = 1; i <= 8; i++) expect(t, `Step ${i}`).toMatch(new RegExp(`^### Step ${i}\\b`, 'm'));
+    expect(t).toContain('claim-race.sh');
+    expect(t).toContain('Authorization:');
+  });
+});
