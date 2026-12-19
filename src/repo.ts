@@ -33,6 +33,34 @@ const gitEnv = (): NodeJS.ProcessEnv => ({
   GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? 'ssh -o BatchMode=yes -o ConnectTimeout=10',
 });
 
+type Git = (args: string[]) => Promise<string>;
+
+const marked = async (git: Git, rev: string): Promise<boolean> => {
+  try {
+    await git(['cat-file', '-e', `${rev}:schema.json`]);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// Fetches origin's branch into FETCH_HEAD and refuses a schema-2 tip. Moves only remote-tracking refs.
+const fetchChecked = async (git: Git, branch: string): Promise<void> => {
+  try {
+    await git(['fetch', '-q', 'origin', branch]);
+  } catch {
+    throw new ContextError("can't reach origin; nothing written");
+  }
+  if (await marked(git, 'FETCH_HEAD')) throw new ContextError(SCHEMA2);
+};
+
+// Before anything that commits: v1 never writes a schema-2 tip, local or on origin.
+// `branch` is the origin branch to check, or null when there is none.
+export async function refuseSchema2(git: Git, branch: string | null): Promise<void> {
+  if (await marked(git, 'HEAD')) throw new ContextError(SCHEMA2);
+  if (branch !== null) await fetchChecked(git, branch);
+}
+
 export async function checkOrigin(root: string): Promise<string | null> {
   try {
     await exec('git', ['remote', 'get-url', 'origin'], { cwd: root, env: gitEnv() });
@@ -80,30 +108,9 @@ export function createRepo(root: string, opts: RepoOptions = {}): Repo {
     return origin;
   };
   const branch = async (): Promise<string> => (await git(['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
-  const marked = async (rev: string): Promise<boolean> => {
-    try {
-      await git(['cat-file', '-e', `${rev}:schema.json`]);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  // Fetches origin's branch into FETCH_HEAD and refuses a schema-2 tip. Moves only remote-tracking refs.
-  const fetchChecked = async (): Promise<void> => {
-    try {
-      await git(['fetch', '-q', 'origin', await branch()]);
-    } catch {
-      throw new ContextError("can't reach origin; nothing written");
-    }
-    if (await marked('FETCH_HEAD')) throw new ContextError(SCHEMA2);
-  };
-  // Before anything that commits: v1 never writes a schema-2 tip, local or on origin.
-  const refuseSchema2 = async (): Promise<void> => {
-    if (await marked('HEAD')) throw new ContextError(SCHEMA2);
-    if (await hasOrigin()) await fetchChecked();
-  };
+  const guard = async (): Promise<void> => refuseSchema2(git, (await hasOrigin()) ? await branch() : null);
   const pull = async (): Promise<void> => {
-    await fetchChecked();
+    await fetchChecked(git, await branch());
     try {
       await git(['rebase', '-q', 'FETCH_HEAD']);
     } catch {
@@ -125,7 +132,7 @@ export function createRepo(root: string, opts: RepoOptions = {}): Repo {
     Number((await git(['rev-list', '--count', `origin/${await branch()}..HEAD`])).trim()) > 0;
   const mutate = <T extends { commit: string | null }>(op: () => Promise<T>): Promise<T> =>
     locked(async () => {
-      await refuseSchema2();
+      await guard();
       await commitManualEdits();
       if (!(await hasOrigin())) return op();
       await pull();
@@ -206,7 +213,7 @@ export function createRepo(root: string, opts: RepoOptions = {}): Repo {
       locked(async () => {
         if (!(await hasOrigin()) || Date.now() - lastPull < (opts.pullTtlMs ?? 30_000)) return;
         try {
-          await refuseSchema2();
+          await guard();
         } catch (e) {
           console.warn(`hive: ${(e as Error).message}`);
           lastPull = Date.now();
