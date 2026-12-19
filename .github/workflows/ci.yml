@@ -10,26 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  yarn:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: yarn
-      - run: yarn install --frozen-lockfile
-      - run: yarn type-check
-      - run: yarn lint
-      - run: yarn test
   rust:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v5
         with:
@@ -44,20 +26,3 @@ jobs:
           tool: cargo-deny,cargo-audit
       - run: cargo deny check
       - run: cargo audit
-  contracts-rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: yarn
-      - run: rustup toolchain install 1.89 --profile minimal
-      - run: yarn install --frozen-lockfile
-      - run: cargo build --release --locked
-        working-directory: rust
-      - run: yarn vitest run test/contracts.test.ts test/coexist.test.ts
-        env:
-          HIVE_RUST_BIN: ${{ github.workspace }}/rust/target/release/hive

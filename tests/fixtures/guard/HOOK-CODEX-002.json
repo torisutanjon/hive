@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-CODEX-002",
+  "adapter": "codex",
+  "stdin": "{\"tool_name\":\"apply_patch\",\"tool_input\":{},\"agent_type\":\"hands-mechanical\"}",
+  "exit": 0
+}

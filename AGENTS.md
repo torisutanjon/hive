@@ -3,7 +3,7 @@ If a file named MYWORKFLOW.md exists in the repo root, read it at the start of t
 <!-- BEGIN:hive -->
 ## Hive
 
-Shared project context (tickets, specs, decisions, sessions) lives in Hive, MCP server `hive-torisutanjon-hive-context-sample`. Start it with `npx hive-collab-context start`.
+Shared project context (tickets, specs, decisions, sessions) lives in Hive, MCP server `hive-torisutanjon-hive-context-sample`. Start it with `hive serve`, run from the app repo with `HIVE_CONTEXT_DIR`, `HIVE_TOKENS` and `PORT` set (see `README.md`).
 
 - Start a session: call `hive_workflow` with name `start`.
 - File a ticket: `hive_workflow` with name `new` and `{ "title": "…" }`.
@@ -20,8 +20,8 @@ Shared project context (tickets, specs, decisions, sessions) lives in Hive, MCP 
 
 ### Code conventions
 - **No nested if/else.** Use guard clauses with early return; use `switch` when branching on one value across three or more cases.
-- Rust: edition 2024, MSRV 1.89 (`rust/rust-toolchain.toml`); `cargo clippy` and `cargo fmt` clean.
-- `unsafe_code = "forbid"` in `rust/Cargo.toml`; no `unsafe`.
+- Rust: edition 2024, MSRV 1.89 (`rust-toolchain.toml`); `cargo clippy` and `cargo fmt` clean.
+- `unsafe_code = "forbid"` in `Cargo.toml`; no `unsafe`.
 - Errors are `thiserror` enums.
 - No `unwrap`/`expect` in new non-test code (convention, not lint-enforced; existing code is not audited).
 - No `set_var`.

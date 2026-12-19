@@ -1,3 +1,0 @@
-# Login spec
-
-Steps.
