@@ -550,7 +550,12 @@ pub(crate) fn verify_within(
         .find(|s| s.id == r.stage)
         .ok_or(RunError::Corrupt)?;
     if !stage.gates.iter().any(|g| g.command == command) {
-        return Err(RunError::IllegalMove.into());
+        let name: String = command.chars().filter(|c| !c.is_control()).collect();
+        return Err(DomainError::Context(format!(
+            "stage {} has no gate for command {name}; add it under gates in \
+             workflows/{}/workflow.yaml, define commands/{name}.yaml, then run hive setup",
+            stage.id, env.workflow
+        )));
     }
     let def = bundle.def(command)?;
     let mut prepared = commands::prepare(def, &stage.id, &env.app.root).map_err(cmd_err)?;

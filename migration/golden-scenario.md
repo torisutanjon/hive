@@ -11,7 +11,7 @@ Authorization: <maintainer, date, scope: live agents on the local machine, crede
 Run the live agents only on the maintainer's machine. Public CI runs no agent.
 
 ### Step 1: Maintainer creates the sample application and shared context origin
-- Do: create the sample app and a bare context origin with the approved workflow.
+- Do: create the sample app and a context origin with the approved workflow. `context.remote` must be an SSH URL; a local bare origin is refused.
 - Command: `hive init` (app), `hive setup --dry-run` (confirm the workflow bundle), then approve it.
 - Record: app commit id, context origin commit id, workflow bundle hash.
 
@@ -22,7 +22,7 @@ Run the live agents only on the maintainer's machine. Public CI runs no agent.
 
 ### Step 3: A runs a project-defined command with hooks and the bounded loop
 - Do: invoke a project command from Claude Code or the CLI. Hooks enforce restrictions. Hive runs the planner, executor and verifier loop, records an expected failing test, retries after a real gate failure, verifies, and records the decision.
-- Command: `hive run start <ticket>`, then the project command.
+- Command: `hive run ticket-status <ticket> ready` (required, or start fails with `illegal status change`), `hive run start <ticket>`, then the project command.
 - Record: run id, expected-failure test result, retry count, gate exit codes, decision id, captured process and command evidence.
 
 ### Step 4: A stops mid-run in a second ticket; a fresh agent resumes from files
@@ -31,7 +31,7 @@ Run the live agents only on the maintainer's machine. Public CI runs no agent.
 - Record: next action the fresh agent reconstructed, run state, exit codes.
 
 ### Step 5: Developer B attaches a different agent on a separate clone
-- Do: clone 2 attaches Codex. B sees A's decision and the ticket status, takes over A's run (the authorized handoff), and resumes under the same policy.
+- Do: clone 2 attaches Codex. Give clone 2 its own git `user.name` and `user.email`; a claim by the same identity does not take over. B sees A's decision and the ticket status, takes over A's run (the authorized handoff), and resumes under the same policy.
 - Command: `hive attach`, `hive run status <ticket>`, `hive run claim <run>` (takeover; confirm the prompt, or pass `--yes`).
 - Record: Codex version, decision id seen by B, run id, previous owner and epoch from the claim output, exit codes.
 

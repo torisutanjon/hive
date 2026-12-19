@@ -1,0 +1,7 @@
+- **Project policy:** The policy file is active but contains only the placeholder “Write project rules here.” No project-specific rules are recorded there.
+- **GOLD-002 active run:** `gold-002-r1`
+- **Owner:** Tristan John Girao <email removed>
+- **Current stage:** `01-intake`
+- **Next action:** Complete intake by confirming the claim and goal and producing an approved ticket, scope, and acceptance criteria. The next workflow stage is `02-plan`.
+
+`git status` reports that `main` is up to date with `origin/main`. There is one untracked file, `done.txt`, and nothing staged. No files were changed.

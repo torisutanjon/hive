@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -128,5 +128,50 @@ describe("release workflow", () => {
     ]);
     expect(runs[0]?.env?.PATH).toBe("/usr/bin:/bin");
     for (const { run } of runs) expect(run).not.toContain("cargo");
+  });
+});
+
+describe("release report", () => {
+  const read = (path: string): string =>
+    readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+
+  test("has every required section", () => {
+    const report = read("migration/release-report.md");
+    for (const heading of [
+      "Channels",
+      "Commits",
+      "Runs and evidence",
+      "Release notes",
+      "Upgrade and downgrade",
+      "Support policy",
+      "Defects found",
+      "Not verified",
+      "Sign-offs",
+      "Decision",
+    ]) {
+      expect(report).toMatch(new RegExp(`^## ${heading}$`, "m"));
+    }
+  });
+
+  test("names the release commits and states a decision", () => {
+    const report = read("migration/release-report.md");
+    expect(report).toContain("fdd04e34584db75b77919f70e79820375ba1debf");
+    expect(report).toContain("7b02b3d1fe80b5dce2b03effc2d56d922f78bf59");
+    expect(report).toMatch(
+      /^Decision: (pending|(go|no-go) \d{4}-\d{2}-\d{2})$/m,
+    );
+  });
+
+  test("report and golden evidence are scrubbed", () => {
+    const dir = "migration/evidence/golden";
+    const files = [
+      "migration/release-report.md",
+      ...readdirSync(new URL(`../${dir}`, import.meta.url)).map(
+        (name) => `${dir}/${name}`,
+      ),
+    ];
+    for (const file of files) {
+      expect(read(file), file).not.toMatch(/\/home\/|\/tmp\/|@gmail/);
+    }
   });
 });
