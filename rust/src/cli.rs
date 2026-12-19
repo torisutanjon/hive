@@ -6,7 +6,7 @@ use std::process::{Command as Process, ExitCode, Stdio};
 
 use clap::{ArgGroup, Parser, Subcommand};
 
-use crate::collab::Published;
+use crate::collab::{Holding, Published};
 use crate::config;
 use crate::domain::{
     self, Author, DeleteRequest, DomainError, Project, ReadRequest, WriteRequest, WriteResult,
@@ -111,6 +111,9 @@ enum RunCommand {
     },
     Claim {
         run: String,
+        /// Take over another holder's run without being asked
+        #[arg(long)]
+        yes: bool,
         #[arg(long)]
         op: Option<String>,
     },
@@ -628,26 +631,33 @@ fn run_command(command: RunCommand) -> Result<ExitCode, String> {
         owner: format!("{} <{}>", author.name, author.email),
         now: &now,
     };
-    // Only `Start` publishes so far; with no origin every command stays local.
-    let (output, code) = match &command {
-        RunCommand::Start { ticket, op } if repo.shared().map_err(|e| text(e.into()))? => {
-            let branch = manifest
-                .map(|m| m.context.branch)
-                .ok_or("run commands need a schema-2 project manifest")?;
-            let op_id = match op {
-                Some(op) => op.clone(),
-                None => onboard::new_uuid().map_err(text)?,
-            };
-            let shared = runtime::Shared {
-                project: &project,
-                branch: &branch,
-                actor: &author,
-                op_id: &op_id,
-            };
-            let published = runtime::start_shared(&env, &shared, ticket).map_err(text)?;
-            show_published(published)
-        }
-        _ => (run_op(&env, command).map_err(text)?, ExitCode::SUCCESS),
+    // With no origin every command stays local.
+    let publishes = matches!(
+        command,
+        RunCommand::Start { .. }
+            | RunCommand::Claim { .. }
+            | RunCommand::Advance { .. }
+            | RunCommand::Block { .. }
+            | RunCommand::Unblock { .. }
+            | RunCommand::Abandon { .. }
+    );
+    let (output, code) = if publishes && repo.shared().map_err(|e| text(e.into()))? {
+        let branch = manifest
+            .map(|m| m.context.branch)
+            .ok_or("run commands need a schema-2 project manifest")?;
+        let op_id = match command.op() {
+            Some(op) => op.to_string(),
+            None => onboard::new_uuid().map_err(text)?,
+        };
+        let shared = runtime::Shared {
+            project: &project,
+            branch: &branch,
+            actor: &author,
+            op_id: &op_id,
+        };
+        run_shared(&env, &shared, command)?
+    } else {
+        (run_op(&env, command).map_err(text)?, ExitCode::SUCCESS)
     };
     std::io::stdout()
         .write_all(output.as_bytes())
@@ -655,8 +665,79 @@ fn run_command(command: RunCommand) -> Result<ExitCode, String> {
     Ok(code)
 }
 
+impl RunCommand {
+    fn op(&self) -> Option<&str> {
+        match self {
+            Self::Start { op, .. }
+            | Self::Claim { op, .. }
+            | Self::Advance { op, .. }
+            | Self::Block { op, .. }
+            | Self::Unblock { op, .. }
+            | Self::Abandon { op, .. } => op.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// The ops that reach origin.
+fn run_shared(
+    env: &Env,
+    sh: &runtime::Shared,
+    command: RunCommand,
+) -> Result<(String, ExitCode), String> {
+    let advance = |run: &str, rev, epoch, mv| {
+        runtime::advance_shared(env, sh, run, rev, epoch, mv)
+            .map(|published| show_published(published, show))
+            .map_err(text)
+    };
+    match command {
+        RunCommand::Start { ticket, .. } => runtime::start_shared(env, sh, &ticket)
+            .map(|published| show_published(published, show))
+            .map_err(text),
+        RunCommand::Claim { run, yes, .. } => {
+            let holding = runtime::holding(env, Some(sh), &run).map_err(text)?;
+            let holder = confirm_takeover(holding, yes)?;
+            let published =
+                runtime::claim_shared(env, sh, &run, holder.as_deref()).map_err(text)?;
+            Ok(show_published(published, |t| {
+                format!(
+                    "run: {}\nowner: {}\nepoch: {}\nfrom: {}\n",
+                    t.run,
+                    printable(&t.owner),
+                    t.epoch,
+                    printable(t.from.as_deref().unwrap_or_default())
+                )
+            }))
+        }
+        RunCommand::Advance {
+            run,
+            rev,
+            epoch,
+            to,
+            rework,
+            complete,
+            ..
+        } => advance(
+            &run,
+            rev,
+            epoch,
+            chosen(to, rework, complete).map_err(text)?,
+        ),
+        RunCommand::Block {
+            run, rev, epoch, ..
+        } => advance(&run, rev, epoch, Move::Block),
+        RunCommand::Unblock {
+            run, rev, epoch, ..
+        } => advance(&run, rev, epoch, Move::Unblock),
+        RunCommand::Abandon {
+            run, rev, epoch, ..
+        } => advance(&run, rev, epoch, Move::Abandon),
+        _ => Err(text(DomainError::Internal)),
+    }
+}
+
 /// An outcome origin has not confirmed exits 75 (try again), naming the op id to replay.
-fn show_published(published: Published<RunView>) -> (String, ExitCode) {
+fn show_published<R>(published: Published<R>, show: impl Fn(&R) -> String) -> (String, ExitCode) {
     let unconfirmed = |status: &str, op_id: String| {
         let op_id = serde_json::Value::from(op_id);
         let line = format!("{{\"status\":\"{status}\",\"op_id\":{op_id}}}\n");
@@ -672,11 +753,54 @@ fn show_published(published: Published<RunView>) -> (String, ExitCode) {
     }
 }
 
+/// Names from the shared repo reach a terminal without control characters.
+fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// The holder the user agreed to replace, or `None` when the run is already theirs.
+fn confirm_takeover(holding: Holding, yes: bool) -> Result<Option<String>, String> {
+    let (ticket, owner) = match holding {
+        Holding::Mine => return Ok(None),
+        Holding::Replay(from) => return Ok(from),
+        Holding::Other { ticket, owner } => (ticket, owner),
+    };
+    if yes {
+        return Ok(Some(owner));
+    }
+    let who = format!("{ticket} is being worked on by {}", printable(&owner));
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err(format!("{who}; pass --yes to take over"));
+    }
+    eprint!("{who}. Take over? (y/N) ");
+    let mut typed = String::new();
+    stdin
+        .read_line(&mut typed)
+        .map_err(|_| "cannot read stdin")?;
+    matches!(typed.trim(), "y" | "yes")
+        .then_some(Some(owner))
+        .ok_or_else(|| "not taken over".into())
+}
+
+fn chosen(to: Option<String>, rework: Option<String>, complete: bool) -> Result<Move, DomainError> {
+    match (to, rework, complete) {
+        (Some(stage), None, false) => Ok(Move::Advance(stage)),
+        (None, Some(stage), false) => Ok(Move::Rework(stage)),
+        (None, None, true) => Ok(Move::Complete),
+        _ => Err(domain::context("choose one of --to, --rework, --complete")),
+    }
+}
+
 fn run_op(env: &Env, command: RunCommand) -> Result<String, DomainError> {
     let view = match command {
         RunCommand::Start { ticket, .. } => runtime::start(env, &ticket)?,
         RunCommand::Status { ticket } => runtime::status(env, &ticket)?,
-        RunCommand::Claim { run, .. } => runtime::claim(env, &run)?,
+        RunCommand::Claim { run, yes, .. } => {
+            let holder = confirm_takeover(runtime::holding(env, None, &run)?, yes)
+                .map_err(DomainError::Context)?;
+            runtime::claim(env, &run, holder.as_deref())?
+        }
         RunCommand::Advance {
             run,
             rev,
@@ -686,12 +810,7 @@ fn run_op(env: &Env, command: RunCommand) -> Result<String, DomainError> {
             complete,
             ..
         } => {
-            let mv = match (to, rework, complete) {
-                (Some(stage), None, false) => Move::Advance(stage),
-                (None, Some(stage), false) => Move::Rework(stage),
-                (None, None, true) => Move::Complete,
-                _ => return Err(domain::context("choose one of --to, --rework, --complete")),
-            };
+            let mv = chosen(to, rework, complete)?;
             runtime::advance(env, &run, rev, epoch, mv)?
         }
         RunCommand::Verify {

@@ -183,7 +183,7 @@ fn no_receipt_refused_before_any_effect() {
         verify(&e, &v.run, 1, "mutate", &cancel).map(|_| ())
     ));
     assert!(missing(approve(&e, &v.run, 1)));
-    assert!(missing(claim(&e, &v.run).map(|_| ())));
+    assert!(missing(claim(&e, &v.run, None).map(|_| ())));
     assert!(missing(status(&e, TICKET).map(|_| ())));
     assert_eq!(f.journal.read().unwrap(), before);
     // The mutating command never ran.
@@ -715,10 +715,12 @@ fn holder_claim_is_noop_other_owner_takes_over() {
     let mine = env(&f, "standard", Some(&r), &now);
     let journal = f.state_dir.join(PROJECT).join("journal.jsonl");
     let before = std::fs::read(&journal).ok();
-    assert_eq!(claim(&mine, &v.run).unwrap().epoch, 1);
+    assert_eq!(claim(&mine, &v.run, None).unwrap().epoch, 1);
     assert_eq!(std::fs::read(&journal).ok(), before);
     let other = as_owner(env(&f, "standard", Some(&r), &now), "other");
-    assert_eq!(claim(&other, &v.run).unwrap().epoch, 2);
+    let unconfirmed = claim(&other, &v.run, None);
+    assert_eq!(run_err(unconfirmed), RunError::HolderChanged);
+    assert_eq!(claim(&other, &v.run, Some("me")).unwrap().epoch, 2);
     // The new holder with the old epoch is fenced, for advance and for verify.
     let to_done = || Move::Advance("04-done".into());
     let stale = advance(&other, &v.run, v.revision, 1, to_done());
@@ -890,4 +892,104 @@ fn two_clones_claim_one_ticket_one_winner() {
         (run.id.as_str(), run.current_stage.as_str()),
         ("t-1-r1", "01-intake")
     );
+}
+
+/// Runs `f` as `dev` against the shared context repo, with a fresh trust receipt.
+fn shared_op<T>(dev: &Dev, op_id: &str, f: impl FnOnce(&Env, &super::Shared) -> T) -> T {
+    let (_app, project) = ungated();
+    let receipt = receipt_for(PROJECT, bundle_digest(&bundle_snapshot(&dev.ctx).unwrap()));
+    let env = Env {
+        ctx: &dev.ctx,
+        app: &dev.app,
+        project_id: PROJECT,
+        workflow: "standard",
+        journal: &dev.journal,
+        receipt: Some(&receipt),
+        owner: format!("{} <{}>", dev.actor.name, dev.actor.email),
+        now: &now,
+    };
+    let shared = super::Shared {
+        project: &project,
+        branch: "main",
+        actor: &dev.actor,
+        op_id,
+    };
+    f(&env, &shared)
+}
+
+/// Ada starts the run of T-1.
+fn ada_starts(a: &Dev) {
+    shared_op(a, "start", |env, sh| {
+        set_ticket_status(env, TICKET, TicketStatus::Ready).unwrap();
+        start_shared(env, sh, TICKET).unwrap();
+    });
+}
+
+fn result<R>(published: Result<Published<R>, DomainError>) -> R {
+    match published {
+        Ok(Published::Committed { result, .. }) => result,
+        _ => panic!("not committed"),
+    }
+}
+
+#[test]
+fn takeover_fences_the_old_epoch() {
+    let (tmp, a, b) = pair();
+    let origin = tmp.path().join("origin.git");
+    let ada = format!("{} <{}>", a.actor.name, a.actor.email);
+    ada_starts(&a);
+    let moved = shared_op(&a, "to-plan", |env, sh| {
+        let mv = Move::Advance("02-plan".into());
+        result(advance_shared(env, sh, "t-1-r1", 0, 1, mv))
+    });
+    assert_eq!((moved.stage.as_str(), moved.revision), ("02-plan", 1));
+    let taken = shared_op(&b, "take", |env, sh| {
+        result(claim_shared(env, sh, "t-1-r1", Some(&ada)))
+    });
+    assert_eq!((taken.epoch, taken.from), (2, Some(ada.clone())));
+    let author = ["log", "-1", "--format=%an", "main"];
+    assert_eq!(out(&origin, &author), "Bob");
+    let record = out(&origin, &["show", "main:ops/take.json"]);
+    assert!(record.contains("\"actor\": \"Bob <"), "{record}");
+    assert!(b.journal.read().unwrap().runs.is_empty());
+    let tip = out(&origin, &["rev-parse", "main"]);
+    let got = shared_op(&a, "block", |env, sh| {
+        advance_shared(env, sh, "t-1-r1", 1, 1, Move::Block).map(|_| ())
+    });
+    assert!(
+        matches!(got, Err(DomainError::Run(RunError::Fenced))),
+        "{got:?}"
+    );
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+    let run = a.journal.read().unwrap().runs["t-1-r1"].clone();
+    assert_eq!((run.revision, run.status), (1, RunStatus::Active));
+}
+
+#[test]
+fn same_owner_claim_makes_no_commit() {
+    let (tmp, a, _b) = pair();
+    let origin = tmp.path().join("origin.git");
+    ada_starts(&a);
+    let tip = out(&origin, &["rev-parse", "main"]);
+    let journal = a.journal.read().unwrap();
+    let taken = shared_op(&a, "again", |env, sh| {
+        result(claim_shared(env, sh, "t-1-r1", None))
+    });
+    assert_eq!((taken.epoch, taken.from), (1, None));
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+    assert_eq!(a.journal.read().unwrap(), journal);
+}
+
+#[test]
+fn shared_abandon_frees_the_ticket_and_the_journal_follows() {
+    let (tmp, a, _b) = pair();
+    let origin = tmp.path().join("origin.git");
+    ada_starts(&a);
+    let gone = shared_op(&a, "drop", |env, sh| {
+        result(advance_shared(env, sh, "t-1-r1", 0, 1, Move::Abandon))
+    });
+    assert_eq!(gone.status, RunStatus::Abandoned);
+    let ticket = out(&origin, &["show", "main:tickets/T-1.md"]);
+    assert!(ticket.contains("\nstatus: \"ready\"\n"), "{ticket}");
+    assert!(ticket.contains("\nactive_run: null"), "{ticket}");
 }

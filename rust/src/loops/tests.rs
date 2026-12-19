@@ -669,11 +669,11 @@ fn g8_one_mutator_and_fenced_takeover() {
         owner: "other".into(),
         ..env(&f, "looping", Some(&r), &now)
     };
-    let err = runtime::claim(&other, &v.run).unwrap_err();
+    let err = runtime::claim(&other, &v.run, Some("me")).unwrap_err();
     assert_eq!(err.to_string(), "a prior dispatch is still running");
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(runtime::claim(&other, &v.run).unwrap().epoch, 2);
+    assert_eq!(runtime::claim(&other, &v.run, Some("me")).unwrap().epoch, 2);
 
     let mock_b = mocks(&f).unwrap();
     let fenced = run_loop(

@@ -1531,3 +1531,230 @@ fn g8_onboarding_without_node() {
     ok(run(hive(&clone, &["detach"]), ""));
     assert_eq!(f.git(&clone, &["status", "--porcelain"]), "");
 }
+
+/// A context repo with the runtime bundle and ticket T-1 on origin, and a trusted app repo.
+struct Team {
+    f: Fixture,
+    state: PathBuf,
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("mkdir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_tree(&entry.path(), &target);
+            continue;
+        }
+        fs::copy(entry.path(), target).expect("copy");
+    }
+}
+
+fn commit_all(f: &Fixture, dir: &Path) {
+    f.git(dir, &["add", "-A"]);
+    let identity = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "change"];
+    f.git(dir, &[&identity[..], &commit[..]].concat());
+}
+
+const ANN: &str = "Ann <ann@example.com>";
+const CY: &str = "Cy <cy@example.com>";
+
+impl Team {
+    /// Ann has started `t-1-r1`; the app's identity is then switched to Cy, with Cy's own state.
+    fn new() -> Self {
+        let f = Fixture::new();
+        f.manifest(MANIFEST);
+        let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/icm/runtime");
+        copy_tree(&bundle, &f.context);
+        fs::create_dir_all(f.context.join("tickets")).expect("mkdir");
+        let ticket = "---\ntitle: \"t\"\nstatus: todo\nassignee: \"\"\n---\n";
+        fs::write(f.context.join("tickets/T-1.md"), ticket).expect("ticket");
+        commit_all(&f, &f.context);
+        f.git(&f.context, &["push", "-q", "origin", "main"]);
+        f.ssh_origin();
+        // Run moves fingerprint the app repo, so it needs a commit.
+        commit_all(&f, &f.app);
+        let ann = state(&f);
+        trust(&f, &ann);
+        ok(with_state(
+            &f,
+            &["run", "ticket-status", "T-1", "ready"],
+            "",
+            &ann,
+        ));
+        ok(with_state(&f, &["run", "start", "T-1"], "", &ann));
+        Self { f, state: ann }
+    }
+
+    fn switched_to_cy(mut self) -> Self {
+        self.f.git(&self.f.app, &["config", "user.name", "Cy"]);
+        self.f
+            .git(&self.f.app, &["config", "user.email", "cy@example.com"]);
+        self.state = self.f.tmp.path().join("cy-state");
+        trust(&self.f, &self.state);
+        self
+    }
+
+    fn hive(&self, args: &[&str]) -> Output {
+        with_state(&self.f, args, "", &self.state)
+    }
+
+    fn origin(&self, args: &[&str]) -> String {
+        self.f.git(&self.f.tmp.path().join("origin.git"), args)
+    }
+
+    fn owner(&self) -> String {
+        let run = self.origin(&["show", "main:runs/t-1-r1/run.md"]);
+        field(&run, "owner").trim_matches('"').into()
+    }
+
+    /// `hive run claim` on a real terminal: `answer` is typed once the prompt shows, after
+    /// `meanwhile` has run.
+    #[cfg(target_os = "linux")]
+    fn claim_on_tty(&self, answer: &str, meanwhile: impl FnOnce()) -> (bool, String) {
+        use std::io::Read;
+        let line = format!("'{}' run claim t-1-r1", env!("CARGO_BIN_EXE_hive"));
+        let mut command = Command::new("script");
+        command
+            .args(["-qec", &line, "/dev/null"])
+            .current_dir(&self.f.app);
+        isolated(&mut command, self.f.tmp.path());
+        command
+            .env("HIVE_CONTEXT_DIR", &self.f.context)
+            .env("HIVE_STATE_DIR", &self.state)
+            .env("SHELL", "/bin/sh")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = command.spawn().expect("script");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut seen = Vec::new();
+        let mut byte = [0];
+        while !seen.ends_with(b"(y/N) ") && stdout.read(&mut byte).expect("read") == 1 {
+            seen.push(byte[0]);
+        }
+        meanwhile();
+        let mut stdin = child.stdin.take().expect("stdin");
+        let _ = stdin.write_all(format!("{answer}\n").as_bytes());
+        stdout.read_to_end(&mut seen).expect("read");
+        drop(stdin);
+        let status = child.wait().expect("wait");
+        (
+            status.success(),
+            String::from_utf8_lossy(&seen).into_owned(),
+        )
+    }
+}
+
+#[test]
+fn claim_of_your_own_run_asks_nothing() {
+    let team = Team::new();
+    let tip = team.origin(&["rev-parse", "main"]);
+    let out = team.hive(&["run", "claim", "t-1-r1"]);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let out = ok(out);
+    assert_eq!((field(&out, "owner"), field(&out, "epoch")), (ANN, "1"));
+    assert_eq!(team.origin(&["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn claim_of_another_holders_run_without_a_terminal_needs_yes() {
+    let team = Team::new().switched_to_cy();
+    let tip = team.origin(&["rev-parse", "main"]);
+    let refused = fails(with_state(
+        &team.f,
+        &["run", "claim", "t-1-r1"],
+        "y\n",
+        &team.state,
+    ));
+    assert!(
+        refused.contains(&format!("T-1 is being worked on by {ANN}")) && refused.contains("--yes"),
+        "{refused}"
+    );
+    assert_eq!(team.origin(&["rev-parse", "main"]), tip);
+    let out = ok(team.hive(&["run", "claim", "t-1-r1", "--yes", "--op", "take-1"]));
+    assert_eq!((field(&out, "owner"), field(&out, "epoch")), (CY, "2"));
+    assert_eq!(field(&out, "from"), ANN);
+    assert_eq!(team.owner(), CY);
+    // Replaying the same op reports the same takeover and asks nothing.
+    let tip = team.origin(&["rev-parse", "main"]);
+    let again = ok(team.hive(&["run", "claim", "t-1-r1", "--op", "take-1"]));
+    assert_eq!(again, out);
+    assert_eq!(team.origin(&["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn a_fenced_holder_cannot_publish_a_block() {
+    let mut team = Team::new();
+    let ann = team.state.clone();
+    team = team.switched_to_cy();
+    ok(team.hive(&["run", "claim", "t-1-r1", "--yes"]));
+    let tip = team.origin(&["rev-parse", "main"]);
+    team.f.git(&team.f.app, &["config", "user.name", "Ann"]);
+    team.f
+        .git(&team.f.app, &["config", "user.email", "ann@example.com"]);
+    let block = ["run", "block", "t-1-r1", "--rev", "0", "--epoch", "1"];
+    let refused = fails(with_state(&team.f, &block, "", &ann));
+    assert!(refused.contains("fenced by a newer lease"), "{refused}");
+    assert_eq!(team.origin(&["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn claim_without_origin_asks_before_a_local_takeover() {
+    let team = Team::new();
+    team.f.git(&team.f.context, &["remote", "remove", "origin"]);
+    team.f.git(&team.f.app, &["config", "user.name", "Cy"]);
+    team.f
+        .git(&team.f.app, &["config", "user.email", "cy@example.com"]);
+    let refused = fails(team.hive(&["run", "claim", "t-1-r1"]));
+    assert!(refused.contains("--yes"), "{refused}");
+    let out = ok(team.hive(&["run", "claim", "t-1-r1", "--yes"]));
+    assert_eq!(field(&out, "epoch"), "2");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claim_on_a_terminal_takes_over_only_on_y_or_yes() {
+    let team = Team::new().switched_to_cy();
+    let tip = team.origin(&["rev-parse", "main"]);
+    for no in ["", "n", "Y", "yess"] {
+        let (success, seen) = team.claim_on_tty(no, || {});
+        assert!(!success, "{no:?}: {seen}");
+        let prompt = format!("T-1 is being worked on by {ANN}. Take over? (y/N)");
+        assert!(seen.contains(&prompt), "{seen}");
+        assert!(seen.contains("not taken over"), "{seen}");
+    }
+    assert_eq!(team.origin(&["rev-parse", "main"]), tip);
+    let (success, seen) = team.claim_on_tty("y", || {});
+    assert!(success, "{seen}");
+    assert_eq!(team.owner(), CY);
+    let team = Team::new().switched_to_cy();
+    let (success, seen) = team.claim_on_tty("yes", || {});
+    assert!(success, "{seen}");
+    assert_eq!(team.owner(), CY);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claim_writes_nothing_when_the_holder_changed_at_the_prompt() {
+    let team = Team::new().switched_to_cy();
+    let mut tip = String::new();
+    let (success, seen) = team.claim_on_tty("y", || {
+        let other = team.f.tmp.path().join("eve");
+        let origin = team.f.tmp.path().join("origin.git");
+        team.f.git(
+            team.f.tmp.path(),
+            &["clone", "-q", &origin.display().to_string(), "eve"],
+        );
+        let path = other.join("runs/t-1-r1/run.md");
+        let run = fs::read_to_string(&path).expect("run.md");
+        fs::write(&path, run.replace(ANN, "Eve <eve@example.com>")).expect("write");
+        commit_all(&team.f, &other);
+        team.f.git(&other, &["push", "-q", "origin", "main"]);
+        tip = team.origin(&["rev-parse", "main"]);
+    });
+    assert!(!success, "{seen}");
+    assert!(seen.contains("the run holder changed"), "{seen}");
+    assert_eq!(team.origin(&["rev-parse", "main"]), tip);
+}

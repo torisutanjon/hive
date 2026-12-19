@@ -5,7 +5,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::agents;
-use crate::collab::{self, Claim, OpRequest, Published};
+use crate::collab::{
+    self, Checkpoint, Checkpointed, Claim, Holding, OpRequest, Published, TakenOver,
+};
 use crate::commands::{self, CommandError, Outcome};
 use crate::context::{self, Stage, bundle_digest, bundle_snapshot};
 use crate::domain::{Author, DomainError, Project, author_line};
@@ -251,13 +253,8 @@ pub fn start_shared(
     })
 }
 
-pub fn advance(
-    env: &Env,
-    run: &str,
-    rev: u64,
-    epoch: u64,
-    mv: Move,
-) -> Result<RunView, DomainError> {
+/// The bundle, its stages and what `machine::decide` needs to see to move `run`.
+fn prepare(env: &Env, run: &str) -> Result<(Vec<Stage>, Live), DomainError> {
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
     let current = env.journal.read()?;
@@ -278,6 +275,17 @@ pub fn advance(
         subjects: BTreeMap::new(),
         now: (env.now)(),
     };
+    Ok((stages, live))
+}
+
+pub fn advance(
+    env: &Env,
+    run: &str,
+    rev: u64,
+    epoch: u64,
+    mv: Move,
+) -> Result<RunView, DomainError> {
+    let (stages, live) = prepare(env, run)?;
     let caller = Caller {
         owner: env.owner.clone(),
         epoch,
@@ -288,17 +296,126 @@ pub fn advance(
     view_of(&state, run, &stages)
 }
 
-/// A no-op for the holder; any other owner takes the run over with a bumped epoch.
-pub fn claim(env: &Env, run: &str) -> Result<RunView, DomainError> {
+/// `advance` for a shared context repo: origin records the move before the local journal.
+pub fn advance_shared(
+    env: &Env,
+    sh: &Shared,
+    run: &str,
+    rev: u64,
+    epoch: u64,
+    mv: Move,
+) -> Result<Published<RunView>, DomainError> {
+    let (stages, live) = prepare(env, run)?;
+    let actor = author_line(sh.actor)?;
+    let caller = Caller {
+        owner: env.owner.clone(),
+        epoch,
+    };
+    // A dry run on the journal: what the move would leave is what gets published.
+    let mut after = env.journal.read()?;
+    for event in machine::decide(&after, &stages, run, rev, &caller, &mv, &live)? {
+        after.apply(&event)?;
+    }
+    let r = after.runs.get(run).ok_or(RunError::UnknownRun)?;
+    let request = OpRequest {
+        branch: sh.branch,
+        actor: sh.actor,
+        op: "run.advance",
+        op_id: sh.op_id,
+        input: &serde_json::json!({
+            "run": run, "rev": rev, "epoch": epoch, "stage": r.stage, "status": r.status,
+        }),
+    };
+    let checkpoint = Checkpoint {
+        run,
+        actor: &actor,
+        epoch,
+        rev,
+        stage: &r.stage,
+        revision: r.revision,
+        status: r.status,
+    };
+    let published = collab::publish(env.ctx, sh.project, env.receipt, request, |repo| {
+        collab::checkpoint(repo, &checkpoint)
+    })?;
+    published.map(|done: Checkpointed| {
+        let state = env.journal.transact(|st| {
+            // A replay appends only what is missing.
+            if st
+                .runs
+                .get(run)
+                .is_some_and(|r| r.revision >= done.revision)
+            {
+                return Ok(vec![]);
+            }
+            machine::decide(st, &stages, run, rev, &caller, &mv, &live)
+        })?;
+        view_of(&state, run, &stages)
+    })
+}
+
+/// Who holds `run`: on origin's tip when shared, else in the journal.
+pub fn holding(env: &Env, sh: Option<&Shared>, run: &str) -> Result<Holding, DomainError> {
+    trust(env)?;
+    if let Some(sh) = sh {
+        let actor = author_line(sh.actor)?;
+        return collab::holding(env.ctx, sh.branch, run, &actor, sh.op_id);
+    }
+    let state = env.journal.read()?;
+    let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
+    if !matches!(r.status, RunStatus::Active | RunStatus::Blocked) {
+        return Err(RunError::NotActive.into());
+    }
+    Ok(if r.lease.owner == env.owner {
+        Holding::Mine
+    } else {
+        Holding::Other {
+            ticket: r.ticket.clone(),
+            owner: r.lease.owner.clone(),
+        }
+    })
+}
+
+/// A no-op for the holder; any other owner takes the run over with a bumped epoch, and only
+/// from the `holder` it confirmed.
+pub fn claim(env: &Env, run: &str, holder: Option<&str>) -> Result<RunView, DomainError> {
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
     let state = env.journal.transact(|st| {
         if prior_child_alive(st, run, &env.owner) {
             return Err(RunError::ChildAlive);
         }
+        let current = st.runs.get(run).map(|r| r.lease.owner.as_str());
+        if current.is_some_and(|owner| owner != env.owner && Some(owner) != holder) {
+            return Err(RunError::HolderChanged);
+        }
         machine::take_lease(st, run, &env.owner)
     })?;
     view_of(&state, run, &stages)
+}
+
+/// `claim` on origin. The local journal is not written: importing a run is HIVE-031 G5.
+pub fn claim_shared(
+    env: &Env,
+    sh: &Shared,
+    run: &str,
+    holder: Option<&str>,
+) -> Result<Published<TakenOver>, DomainError> {
+    trust(env)?;
+    let actor = author_line(sh.actor)?;
+    if prior_child_alive(&env.journal.read()?, run, &env.owner) {
+        return Err(RunError::ChildAlive.into());
+    }
+    let request = OpRequest {
+        branch: sh.branch,
+        actor: sh.actor,
+        op: "run.takeover",
+        op_id: sh.op_id,
+        input: &serde_json::json!({ "run": run, "holder": holder }),
+    };
+    collab::publish(env.ctx, sh.project, env.receipt, request, |repo| {
+        collab::take_over(repo, run, &actor, holder)
+    })
 }
 
 /// A takeover never kills the prior owner's dispatch group; it refuses while that group lives.

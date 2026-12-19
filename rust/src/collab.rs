@@ -194,6 +194,49 @@ pub fn take_over(
     Ok((taken, vec![run_change(&r)?, ticket]))
 }
 
+/// Who holds a run, as `actor` is about to claim it.
+#[derive(Debug, PartialEq)]
+pub enum Holding {
+    Mine,
+    /// This op already took the run over from the named holder.
+    Replay(Option<String>),
+    Other {
+        ticket: String,
+        owner: String,
+    },
+}
+
+/// Reads the holder from the up to date tip; writes nothing.
+pub fn holding(
+    repo: &ContextRepo,
+    branch: &str,
+    run: &str,
+    actor: &str,
+    op_id: &str,
+) -> Result<Holding, DomainError> {
+    if !run_id_ok(op_id) {
+        return Err(context("operation id must be 1 to 64 of a-z, 0-9 or -"));
+    }
+    let (holding, _) = repo.transact(branch, || {
+        if let Some(record) = recorded(repo, op_id)?.filter(|r| r.op == "run.takeover") {
+            let taken: TakenOver =
+                serde_json::from_value(record.result).map_err(|_| DomainError::Internal)?;
+            return Ok::<_, DomainError>((Holding::Replay(taken.from), None));
+        }
+        let r = live_run(repo, run)?;
+        let holding = if r.owner == actor {
+            Holding::Mine
+        } else {
+            Holding::Other {
+                ticket: r.ticket,
+                owner: r.owner,
+            }
+        };
+        Ok((holding, None))
+    })?;
+    Ok(holding)
+}
+
 pub struct Checkpoint<'a> {
     pub run: &'a str,
     pub actor: &'a str,
