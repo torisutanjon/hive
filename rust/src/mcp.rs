@@ -3,6 +3,7 @@ mod resources;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -37,6 +38,7 @@ pub struct State {
     pub project: Project,
     pub ticket_key: String,
     pub last_pull: Mutex<Option<Instant>>,
+    pub state_dir: PathBuf,
 }
 
 #[derive(Clone)]
@@ -203,7 +205,7 @@ fn failed(text: String) -> CallToolResponse {
     CallToolResult::error(vec![ContentBlock::text(text)]).into()
 }
 
-enum Failure {
+pub(crate) enum Failure {
     Input(String),
     Domain(DomainError),
 }
@@ -230,7 +232,7 @@ struct WhoAmI<'a> {
 
 /// Ok = JSON of the domain result, or the workflow's raw text. Every field of a tool is
 /// checked before the domain is called.
-fn dispatch(
+pub(crate) fn dispatch(
     state: &State,
     tool: &str,
     args: &JsonObject,
@@ -270,7 +272,12 @@ fn dispatch(
                 base,
                 author: author(dev)?,
             };
-            json(&domain::write(repo, project, None, request)?)
+            json(&domain::write(
+                repo,
+                project,
+                domain::receipt(project, &state.state_dir)?.as_ref(),
+                request,
+            )?)
         }
         "hive_delete" => {
             let path = req_str(args, "path")?;
@@ -280,7 +287,12 @@ fn dispatch(
                 message,
                 author: author(dev)?,
             };
-            json(&domain::delete(repo, project, None, request)?)
+            json(&domain::delete(
+                repo,
+                project,
+                domain::receipt(project, &state.state_dir)?.as_ref(),
+                request,
+            )?)
         }
         "hive_history" => {
             let path = opt_str(args, "path")?;
@@ -293,7 +305,12 @@ fn dispatch(
                 commit,
                 author: author(dev)?,
             };
-            json(&domain::revert(repo, project, None, request)?)
+            json(&domain::revert(
+                repo,
+                project,
+                domain::receipt(project, &state.state_dir)?.as_ref(),
+                request,
+            )?)
         }
         "hive_new_ticket" => {
             let title = req_str(args, "title")?;
@@ -302,7 +319,12 @@ fn dispatch(
                 title,
                 author: author(dev)?,
             };
-            json(&domain::new_ticket(repo, project, None, request)?)
+            json(&domain::new_ticket(
+                repo,
+                project,
+                domain::receipt(project, &state.state_dir)?.as_ref(),
+                request,
+            )?)
         }
         "hive_workflow" => {
             let name = req_str(args, "name")?;

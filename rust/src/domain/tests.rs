@@ -85,6 +85,73 @@ fn manifest_gates_every_mutation_before_any_git() {
 }
 
 #[test]
+fn a_pulled_bundle_change_is_refused_before_any_mutation() {
+    let s = basic();
+    let (_app, project) = app(Some(MANIFEST));
+    let receipt = TrustReceipt {
+        project_id: ID.into(),
+        bundle_hash: crate::context::bundle_digest(
+            &crate::context::bundle_snapshot(&s.repo).unwrap(),
+        ),
+    };
+    let seed = head(&s.local, "%H");
+    git(s.tmp.path(), &["clone", "-q", "origin.git", "other"]);
+    let other = s.tmp.path().join("other");
+    std::fs::create_dir(other.join("commands")).unwrap();
+    std::fs::write(other.join("commands/x.yaml"), "new\n").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "bundle"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+    let remote = head(&other, "%H");
+
+    // Each mutation starts from the approved clone, so each one has to pull the change.
+    let rewind = || git(&s.local, &["reset", "-q", "--hard", &seed]);
+    for i in 0..4 {
+        rewind();
+        let (repo, receipt) = (&s.repo, Some(&receipt));
+        let result = match i {
+            0 => write(repo, &project, receipt, write_request("notes/b.md", None)).map(drop),
+            1 => delete(repo, &project, receipt, delete_request("notes/a.md")).map(drop),
+            2 => revert(repo, &project, receipt, revert_request(&seed, author())).map(drop),
+            _ => new_ticket(
+                repo,
+                &project,
+                receipt,
+                ticket_request("HIVE", "t", author()),
+            )
+            .map(drop),
+        };
+        assert_eq!(
+            message(result),
+            "trust receipt is not valid",
+            "mutation {i}"
+        );
+        assert_eq!(head(&s.local, "%H"), remote, "mutation {i}");
+        assert_eq!(head(&s.origin, "%H"), remote, "mutation {i}");
+        assert_clean(&s);
+    }
+}
+
+#[test]
+fn g4_matching_receipt_allows_write() {
+    let (_tools, _dir, _log, repo) = gated_repo();
+    let (_app, project) = app(Some(MANIFEST));
+    let receipt = TrustReceipt {
+        project_id: ID.into(),
+        bundle_hash: crate::context::bundle_digest(
+            &crate::context::bundle_snapshot(&repo).unwrap(),
+        ),
+    };
+    write(
+        &repo,
+        &project,
+        Some(&receipt),
+        write_request("notes/b.md", None),
+    )
+    .unwrap();
+}
+
+#[test]
 fn gate_is_read_on_every_call() {
     let (_tools, _dir, _log, repo) = gated_repo();
     let (app_dir, project) = app(None);

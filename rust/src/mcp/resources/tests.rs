@@ -21,6 +21,7 @@ fn state(ctx: &Path, app: &Path) -> State {
         project: Project::locate(app).unwrap(),
         ticket_key: "WALK".into(),
         last_pull: std::sync::Mutex::new(None),
+        state_dir: app.join("state"),
     }
 }
 

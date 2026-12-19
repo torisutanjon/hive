@@ -27,3 +27,4 @@ stages:
     approval: true
   - id: 07-handoff
     contract: workflows/standard/07-handoff/STAGE.md
+    approval: true

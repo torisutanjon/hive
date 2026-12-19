@@ -2,11 +2,13 @@
 #![cfg_attr(not(test), allow(dead_code))] // wired by HIVE-027 (active_run/validate/stages have no non-test caller until then)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use regex::Regex;
+use rustix::fs::OFlags;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -98,14 +100,17 @@ fn read_bytes(repo: &ContextRepo, rel: &str) -> Result<Vec<u8>, DomainError> {
         ErrorKind::NotFound => context("not found"),
         _ => DomainError::Internal,
     };
-    // Checked before opening: opening a FIFO would block.
-    if !std::fs::metadata(&abs).map_err(io)?.is_file() {
+    // NONBLOCK, then fstat: a FIFO swapped in after a check cannot block the open.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .open(&abs)
+        .map_err(io)?;
+    if !file.metadata().map_err(io)?.is_file() {
         return Err(context("not a file"));
     }
     let mut buf = Vec::new();
-    File::open(&abs)
-        .map_err(io)?
-        .take(RECORD_LIMIT + 1)
+    file.take(RECORD_LIMIT + 1)
         .read_to_end(&mut buf)
         .map_err(io)?;
     if buf.len() as u64 > RECORD_LIMIT {
