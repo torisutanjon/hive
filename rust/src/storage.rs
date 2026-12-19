@@ -545,6 +545,10 @@ impl ContextRepo {
             };
             if push.status.success() {
                 let landed = self.confirm(&made, head, &tracking);
+                if matches!(landed, Landed::Unknown) {
+                    // A failed rollback must not hide the outcome.
+                    let _ = self.roll_back(&made, &tip);
+                }
                 return Ok((result, landed));
             }
             if !self.succeeds(&["fetch", "-q", "origin", head]) {

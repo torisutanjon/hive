@@ -4,7 +4,7 @@
 #![cfg_attr(not(test), allow(dead_code))] // wired by HIVE-031 G3
 
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,10 @@ pub fn publish<I: Serialize, R: Serialize + DeserializeOwned>(
             return Ok(((result, last_commit(repo, &path)?), None));
         }
         let (result, mut changes) = validate(repo)?;
+        // `ops/` holds the op records: only this function writes there.
+        if changes.iter().any(|(path, _)| under_ops(repo, path)) {
+            return Err(DomainError::Internal);
+        }
         let record = OpRecord {
             v: 1,
             op: req.op.into(),
@@ -117,6 +121,19 @@ fn recorded(repo: &ContextRepo, op_id: &str) -> Result<Option<OpRecord>, DomainE
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|_| DomainError::Internal)
+}
+
+/// Whether `path`, as spelled or once resolved, is under `ops/`. A path that does not
+/// resolve is left for `write_all` to refuse.
+fn under_ops(repo: &ContextRepo, path: &str) -> bool {
+    let is_ops = |path: &Path| {
+        let first = path.components().find(|part| *part != Component::CurDir);
+        first.is_some_and(|part| part.as_os_str().eq_ignore_ascii_case("ops"))
+    };
+    is_ops(Path::new(path))
+        || repo
+            .resolve_for_write(Path::new(path))
+            .is_ok_and(|(_, rel)| is_ops(&rel))
 }
 
 /// The last commit that touched `rel`.

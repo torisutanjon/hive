@@ -10,7 +10,7 @@ use crate::storage::tests::{
     Shared, assert_only_plain_pushes, calls, commit_count, commit_file, git, on_push, racing,
     real_git, reject_pushes, shared, write_script,
 };
-use crate::storage::{ContextRepo, Git};
+use crate::storage::{ContextRepo, Git, StorageError};
 
 const UNREACHABLE: &str = "can't reach origin; nothing written";
 
@@ -152,15 +152,17 @@ fn behind_clone_refuses_bad_actor_stale_rev_bad_epoch_and_reused_op_id() {
         assert_eq!(git(&s.local, &["status", "--porcelain"]), "", "{text}");
         assert_eq!(ops(), files, "{text}");
     };
-    // First, because it pulls: a bad actor is refused before the engine syncs the clone.
-    refuses("A", "a", 0, 1, "stale revision");
-    refuses(
-        "",
-        "a",
-        1,
-        1,
-        "author name and email must be non-empty, without <, > or line breaks",
+    let head = git(&s.local, &["rev-parse", "HEAD"]);
+    let tip = git(&s.origin, &["rev-parse", "main"]);
+    let error = run_as(&s.repo, &s, "", "main", "a", 1, 1).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "author name and email must be non-empty, without <, > or line breaks"
     );
+    assert_eq!(git(&s.local, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&s.origin, &["rev-parse", "main"]), tip);
+    assert_eq!(git(&s.local, &["status", "--porcelain"]), "");
+    refuses("A", "a", 0, 1, "stale revision");
     refuses("A", "a", 1, 0, "bad epoch");
     run(&s, "a", 1).unwrap();
     refuses(
@@ -320,4 +322,70 @@ fn unpublished_commit_and_wrong_branch_are_refused() {
         run(&s, "op-1", 0).unwrap_err().to_string(),
         "context repo has local commits that are not on origin; push or remove them by hand first"
     );
+}
+
+fn publish_paths(s: &Shared, paths: &[&str]) -> Result<Published<u64>, DomainError> {
+    let actor = author("A");
+    let request = OpRequest {
+        branch: "main",
+        actor: &actor,
+        op: "test.bump",
+        op_id: "op-1",
+        input: &"x",
+    };
+    publish(&s.repo, &s.project, None, request, |_| {
+        let changes = paths.iter().map(|p| (p.to_string(), b"x".to_vec()));
+        Ok((1, changes.collect()))
+    })
+}
+
+#[test]
+fn a_refused_later_change_puts_the_earlier_ones_back() {
+    let s = shared();
+    let tip = git(&s.origin, &["rev-parse", "main"]);
+    let error = publish_paths(&s, &["new/a.md", ".git/x"]).unwrap_err();
+    let inside_git = DomainError::from(StorageError::InsideGit);
+    assert_eq!(error.to_string(), inside_git.to_string());
+    assert_eq!(git(&s.local, &["status", "--porcelain"]), "");
+    assert!(!s.local.join("new").exists());
+    assert_eq!(git(&s.origin, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn a_change_under_ops_is_refused_before_anything_is_written() {
+    let s = shared();
+    let before = s.state();
+    for path in [
+        "ops/x.json",
+        "OPS/x.json",
+        "./ops/x.json",
+        "new/../ops/x.json",
+    ] {
+        let outcome = publish_paths(&s, &["new/a.md", path]);
+        assert!(
+            matches!(outcome, Err(DomainError::Internal)),
+            "{path}: {outcome:?}"
+        );
+        assert_eq!(s.state(), before, "{path}");
+    }
+}
+
+#[test]
+fn pushed_commit_that_origin_dropped_is_unknown_and_rolled_back() {
+    let s = shared();
+    seed(&s);
+    let hook = s.origin.join("hooks/post-receive");
+    write_script(
+        &hook,
+        "#!/bin/sh\nread old new ref\ngit update-ref \"$ref\" \"$old\"\n",
+    );
+    let tip = git(&s.local, &["rev-parse", "HEAD"]);
+    let published = run(&s, "op-1", 0).unwrap();
+    assert!(
+        matches!(&published, Published::Unknown { op_id } if op_id == "op-1"),
+        "{published:?}"
+    );
+    assert_eq!(git(&s.local, &["rev-parse", "HEAD"]), tip);
+    std::fs::remove_file(hook).unwrap();
+    assert_eq!(committed(run(&s, "op-1", 0).unwrap()).1, 1);
 }
