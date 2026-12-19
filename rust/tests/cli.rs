@@ -1484,6 +1484,8 @@ fn g6_doctor_names_missing_codex() {
     let git = PathBuf::from(String::from_utf8(git.stdout).expect("utf8").trim());
     std::os::unix::fs::symlink(git, bin.join("git")).expect("symlink git");
     std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).expect("symlink sh");
+    // HIVE-032: onboarding runs on this PATH, which has no FUSE helper.
+    assert!(!bin.join("fusermount3").exists());
     fake_bin(&f, "bin/claude", "2.1.348 (Claude Code)");
     let doctor = || {
         let mut command = f.command(&["doctor"]);
@@ -1562,6 +1564,71 @@ fn g8_onboarding_without_node() {
     ok(run(hive(&clone, &["doctor"]), ""));
     ok(run(hive(&clone, &["detach"]), ""));
     assert_eq!(f.git(&clone, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn g1_mount_without_experimental_spawns_and_creates_nothing() {
+    let f = Fixture::new();
+    let (bin, runtime, mnt) = fake_fuse(&f);
+    let before = tree(f.tmp.path());
+    let mut command = f.command(&["mount", "--mcpfs-src", "."]);
+    command
+        .arg(&mnt)
+        .env("PATH", &bin)
+        .env("XDG_RUNTIME_DIR", &runtime);
+    let err = fails(run(command, ""));
+    assert!(err.contains("--experimental"), "{err}");
+    assert_eq!(tree(f.tmp.path()), before);
+}
+
+#[test]
+fn g6_unmount_refusals_never_call_fusermount3() {
+    let f = Fixture::new();
+    let (bin, runtime, mnt) = fake_fuse(&f);
+    let unmount = |target: &Path| {
+        let mut command = f.command(&["unmount"]);
+        command
+            .arg(target)
+            .env("PATH", &bin)
+            .env("XDG_RUNTIME_DIR", &runtime);
+        fails(run(command, ""))
+    };
+    // A plain directory, then a system mount that hive did not make.
+    for target in [mnt.as_path(), Path::new("/proc")] {
+        let err = unmount(target);
+        assert!(err.contains("not a mount that"), "{err}");
+    }
+    // A stale record: the mount it names is gone.
+    let real = mnt.canonicalize().expect("canonical");
+    let records = runtime.join("hive/mounts");
+    fs::create_dir_all(&records).expect("mkdir");
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(real.as_os_str().as_encoded_bytes());
+    let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    let name = format!("{hex}.json");
+    let record = serde_json::json!({"v": 1, "target": real, "mount_id": 1});
+    fs::write(records.join(name), record.to_string()).expect("record");
+    let err = unmount(&mnt);
+    assert!(err.contains("not a mount that"), "{err}");
+    assert!(!f.tmp.path().join("called").exists());
+}
+
+/// A PATH whose fusermount3 leaves a `called` marker, a runtime dir and an empty mountpoint.
+fn fake_fuse(f: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
+    let root = f.tmp.path();
+    let [bin, runtime, mnt] = ["bin", "runtime", "mnt"].map(|name| root.join(name));
+    for dir in [&bin, &runtime, &mnt] {
+        fs::create_dir(dir).expect("mkdir");
+    }
+    let called = root.join("called");
+    let script = format!("#!/bin/sh\n: > '{}'\n", called.display());
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(bin.join("fusermount3"))
+        .arg(script)
+        .status()
+        .expect("write script");
+    assert!(status.success());
+    (bin, runtime, mnt)
 }
 
 /// A context repo with the runtime bundle and ticket T-1 on origin, and a trusted app repo.

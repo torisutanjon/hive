@@ -12,6 +12,7 @@ mod loops;
 mod machine;
 mod mcp;
 mod migrate;
+mod mount;
 mod onboard;
 mod runtime;
 mod security;
