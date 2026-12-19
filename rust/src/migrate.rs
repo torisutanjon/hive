@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
@@ -10,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::collab;
 use crate::context::{self, Diagnostic, RECORD_LIMIT};
 use crate::domain::{self, Author, DomainError};
+use crate::journal::private_dir;
 use crate::onboard::SEED;
 use crate::storage::{ContextRepo, Git, StorageError};
 use crate::workflow::FRONT;
 
-#[allow(dead_code)] // apply (G3) and rollback (G6) read the plan ids
+#[allow(dead_code)] // rollback (G6) reads its plan id
 pub enum Mode {
     DryRun,
     Status,
@@ -22,7 +26,6 @@ pub enum Mode {
     Rollback(String),
 }
 
-#[allow(dead_code)] // apply (G3) and status (G4) read the rest
 pub struct Site<'a> {
     pub git: OsString, // "git"; tests inject a wrapper
     pub ctx: &'a Path,
@@ -124,11 +127,7 @@ struct Front {
 pub fn run(site: &Site, mode: Mode) -> Result<serde_json::Value, DomainError> {
     let plan = match mode {
         Mode::DryRun => dry_run(site)?,
-        Mode::Apply(_) => {
-            // An unsupported source refuses before anything else.
-            source_version(&git(site, site.ctx), "HEAD")?;
-            return Err(domain::context("not implemented yet"));
-        }
+        Mode::Apply(approved) => apply(site, &approved)?,
         Mode::Status | Mode::Rollback(_) => return Err(domain::context("not implemented yet")),
     };
     serde_json::to_value(plan).map_err(|_| DomainError::Internal)
@@ -388,8 +387,8 @@ pub(crate) fn target_files(files: &[Tracked], out: &Outcome) -> Vec<Tracked> {
     target.into_values().collect()
 }
 
-#[allow(dead_code)] // apply (G3) commits through `git`
 pub(crate) struct Stage {
+    #[allow(dead_code)] // `unstage_all` finds worktrees by name
     pub root: PathBuf,
     pub repo: ContextRepo,
     pub git: Git,
@@ -436,6 +435,12 @@ fn stage(site: &Site, main: &Git, source: &str, out: &Outcome) -> Result<Stage, 
         std::fs::write(&abs, bytes).map_err(|_| DomainError::Internal)?;
     }
     git_in_stage.output(&["add", "-A"])?;
+    // The context's .gitignore must not drop a written file from the commit.
+    if !out.writes.is_empty() {
+        let mut args = vec!["add", "-f", "--"];
+        args.extend(out.writes.keys().map(String::as_str));
+        git_in_stage.output(&args)?;
+    }
     Ok(Stage {
         root,
         repo,
@@ -547,6 +552,264 @@ fn dry_run(site: &Site) -> Result<Plan, DomainError> {
     actions.push("after merge: run hive setup on every machine to approve the new bundle".into());
     p.required_actions = actions;
     Ok(p)
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub(crate) struct Journal {
+    pub v: u32,
+    pub plan_id: String,
+    pub source: String,
+    pub source_digest: String,
+    pub target_digest: String,
+    pub branch: String,
+    pub commit: Option<String>,
+    pub state: String,
+}
+
+const JOURNAL: &str = "journal.json";
+
+fn branch_name(source: &str) -> String {
+    format!("hive/migrate-{}", &source[..12])
+}
+
+/// `<state_dir>/migrate/<project_id>`, 0700, canonical (git runs in another directory).
+fn migrate_dir(site: &Site) -> Result<PathBuf, DomainError> {
+    let failed = |_| domain::context("cannot prepare the private migrate state directory");
+    let base = site.state_dir.join("migrate");
+    private_dir(site.state_dir, &base).map_err(failed)?;
+    let dir = base.join(site.project_id);
+    private_dir(&base, &dir).map_err(failed)?;
+    dir.canonicalize().map_err(|_| DomainError::Internal)
+}
+
+pub(crate) fn read_journal(dir: &Path) -> Result<Option<Journal>, DomainError> {
+    let bytes = match fs::read(dir.join(JOURNAL)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(DomainError::Internal),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| domain::context("migrate journal is corrupt"))
+}
+
+fn write_journal(dir: &Path, journal: &Journal) -> Result<(), DomainError> {
+    let bytes = serde_json::to_vec(journal).map_err(|_| DomainError::Internal)?;
+    let tmp = dir.join("journal.json.tmp");
+    let write = || -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, dir.join(JOURNAL))
+    };
+    write().map_err(|_| DomainError::Internal)
+}
+
+pub(crate) fn trailer(git: &Git, commit: &str, key: &str) -> Result<Option<String>, DomainError> {
+    let format = format!("--format=%(trailers:key={key},valueonly)");
+    let value = git.output(&["log", "-1", &format, commit])?;
+    let value = value.trim();
+    Ok((!value.is_empty()).then(|| value.into()))
+}
+
+/// Sha of `name` on origin (fetched, so it can be read) or, without origin, of refs/heads/<name>.
+fn branch_sha(main: &Git, name: &str) -> Result<Option<String>, DomainError> {
+    let full = format!("refs/heads/{name}");
+    if origin_url(main) {
+        let sha = origin_tip(main, name)?;
+        if sha.is_some() {
+            main.output(&["fetch", "-q", "origin", &full])
+                .map_err(|_| StorageError::Unreachable)?;
+        }
+        return Ok(sha);
+    }
+    let found = main.call(&["rev-parse", "--verify", "--quiet", &full])?;
+    Ok(found
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&found.stdout).trim().into()))
+}
+
+/// Bundles `branch` once, then checks it holds `source`. An existing file is never replaced.
+fn backup(main: &Git, dir: &Path, source: &str, branch: &str) -> Result<(), DomainError> {
+    let failed = || domain::context("backup failed verification; nothing published");
+    let path = dir.join(format!("{source}.bundle"));
+    let file = path.to_str().ok_or_else(failed)?;
+    let head = format!("refs/heads/{branch}");
+    if let Err(e) = fs::symlink_metadata(&path) {
+        if e.kind() != ErrorKind::NotFound {
+            return Err(failed());
+        }
+        main.output(&["bundle", "create", "-q", file, &head])
+            .map_err(|_| failed())?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).map_err(|_| failed())?;
+    }
+    main.output(&["bundle", "verify", "-q", file])
+        .map_err(|_| failed())?;
+    let heads = main
+        .output(&["bundle", "list-heads", file])
+        .map_err(|_| failed())?;
+    let wanted = format!("{source} {head}");
+    heads
+        .lines()
+        .any(|l| l == wanted)
+        .then_some(())
+        .ok_or_else(failed)
+}
+
+fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
+    let main = git(site, site.ctx);
+    let repo = ContextRepo::new(git(site, site.ctx))?;
+    let _lock = repo.lock()?;
+    repo.check_clean()?;
+    let head = format!("refs/heads/{}", site.branch);
+    if main.output(&["symbolic-ref", "-q", "HEAD"]).ok() != Some(head.clone()) {
+        return Err(StorageError::WrongBranch.into());
+    }
+    let source = repo.head()?;
+    // Before any fetch or state write.
+    let version = source_version(&main, "HEAD")?;
+    if origin_url(&main) {
+        main.output(&["fetch", "-q", "origin", &head])
+            .map_err(|_| StorageError::Unreachable)?;
+        let tracking = format!("refs/remotes/origin/{}", site.branch);
+        if main.output(&["rev-parse", "--verify", &tracking]).ok() != Some(source.clone()) {
+            return Err(domain::context(
+                "context repo differs from origin; pull or push first",
+            ));
+        }
+    }
+    let files = tree_files(&main, "HEAD")?;
+    let out = transform(&files, version);
+    let mut p = plan(&files, &source, version, &out);
+    if p.plan_id != approved {
+        return Err(domain::context(
+            "plan changed since approval; run hive migrate --dry-run again",
+        ));
+    }
+    let dir = migrate_dir(site)?;
+    let name = branch_name(&source);
+    let mut journal = Journal {
+        v: 1,
+        plan_id: p.plan_id.clone(),
+        source: source.clone(),
+        source_digest: p.source_digest.clone(),
+        target_digest: p.target_digest.clone(),
+        branch: name.clone(),
+        commit: None,
+        state: "staged".into(),
+    };
+
+    let published = match branch_sha(&main, &name)? {
+        Some(c) if trailer(&main, &c, "Hive-Migrate-Source")?.as_ref() == Some(&source) => Some(c),
+        _ => None,
+    };
+    let commit = match published {
+        Some(commit) => commit,
+        None if out.writes.is_empty() && out.removes.is_empty() => {
+            if let Some(mut done) = read_journal(&dir)? {
+                done.state = "complete".into();
+                write_journal(&dir, &done)?;
+            }
+            p.state = Some("complete");
+            return Ok(p);
+        }
+        None => {
+            unstage_all(&main);
+            let made = publish(site, &main, &out, &dir, &journal);
+            unstage_all(&main);
+            made?
+        }
+    };
+    journal.commit = Some(commit.clone());
+    journal.state = "published".into();
+    write_journal(&dir, &journal)?;
+
+    let branch = site.branch;
+    p.required_actions = vec![
+        format!("open a PR from {name} into {branch} and merge it without squash"),
+        format!(
+            "before merging: every v1 client on the HIVE-034 release and {branch} protected \
+             (see docs/migrate-runbook.md); otherwise cutover is blocked"
+        ),
+        "after merge: run hive setup on every machine to approve the new bundle".into(),
+    ];
+    p.branch = Some(name);
+    p.commit = Some(commit);
+    p.backup = Some(format!("migrate/{}/{source}.bundle", site.project_id));
+    p.state = Some("published");
+    Ok(p)
+}
+
+/// Stages, validates, backs up, commits and pushes the review branch. Returns the commit.
+/// The caller removes the stage, whatever happens.
+fn publish(
+    site: &Site,
+    main: &Git,
+    out: &Outcome,
+    dir: &Path,
+    journal: &Journal,
+) -> Result<String, DomainError> {
+    let source = journal.source.as_str();
+    let st = stage(site, main, source, out)?;
+    let blocked: BTreeSet<String> = out
+        .records
+        .iter()
+        .cloned()
+        .chain(validate_stage(&st))
+        .filter(|r| r.disposition == "unresolved")
+        .map(|r| r.path)
+        .chain(out.conflicts.iter().cloned())
+        .collect();
+    if !blocked.is_empty() {
+        let paths = blocked.into_iter().collect::<Vec<_>>().join(", ");
+        return Err(domain::context(&format!(
+            "unresolved records block migration: {paths}"
+        )));
+    }
+    backup(main, dir, source, site.branch)?;
+    write_journal(dir, journal)?;
+
+    let author = domain::author_line(site.author)?;
+    let trailers = format!(
+        "Hive-Migrate-Source: {source}\nHive-Migrate-Source-Digest: {}\nHive-Migrate-Target-Digest: {}",
+        journal.source_digest, journal.target_digest
+    );
+    st.git.output(&[
+        "commit",
+        "-q",
+        "--author",
+        &author,
+        "-m",
+        "hive migrate: context schema 1 to 2",
+        "-m",
+        &trailers,
+    ])?;
+    let commit = st.git.output(&["rev-parse", "--verify", "HEAD"])?;
+    // Hooks or content filters must not change what was approved.
+    if digest(&tree_files(&st.git, &commit)?) != journal.target_digest {
+        return Err(domain::context(
+            "migration commit does not match the approved plan; nothing published",
+        ));
+    }
+    if !origin_url(main) {
+        main.output(&["branch", &journal.branch, &commit])?;
+        return Ok(commit);
+    }
+    if origin_tip(main, site.branch)?.as_deref() != Some(source) {
+        return Err(domain::context(
+            "origin moved since approval; nothing published",
+        ));
+    }
+    let refspec = format!("{commit}:refs/heads/{}", journal.branch);
+    main.output(&["push", "-q", "origin", &refspec])
+        .map_err(|_| domain::context("origin refused the review branch; nothing published"))?;
+    Ok(commit)
 }
 
 #[cfg(test)]

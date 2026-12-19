@@ -1959,3 +1959,301 @@ fn mig_g1_dry_run_plans_v1_and_refuses_unsupported_versions() {
     );
     assert_eq!(mig_snapshot(&f, &state), before);
 }
+
+fn dry_run_id(f: &Fixture, state: &Path) -> String {
+    let plan = mig_json(with_state(f, &["migrate", "--dry-run"], "", state));
+    plan["plan_id"].as_str().expect("plan_id").into()
+}
+
+fn mig_apply(f: &Fixture, state: &Path, id: &str) -> serde_json::Value {
+    let args = ["migrate", "--apply", "--approve", id];
+    mig_json(with_state(f, &args, "", state))
+}
+
+/// Merges the review branch without squash, as the runbook says.
+fn merge_review(f: &Fixture, branch: &str) {
+    f.git(&f.context, &["fetch", "-q", "origin", branch]);
+    let message = format!("Merge {branch}");
+    let identity = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let merge = [
+        "-c",
+        "commit.gpgsign=false",
+        "merge",
+        "--no-ff",
+        "-q",
+        "FETCH_HEAD",
+        "-m",
+        &message,
+    ];
+    f.git(&f.context, &[&identity[..], &merge[..]].concat());
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn blob(f: &Fixture, dir: &Path, spec: &str) -> Vec<u8> {
+    let mut command = Command::new("git");
+    command.args(["cat-file", "blob", spec]).current_dir(dir);
+    isolated(&mut command, f.tmp.path());
+    let out = command.output().expect("run git");
+    assert!(out.status.success(), "{spec}: {out:?}");
+    out.stdout
+}
+
+fn tree_paths(f: &Fixture, dir: &Path, rev: &str) -> Vec<String> {
+    f.git(dir, &["ls-tree", "-r", "--name-only", "--full-tree", rev])
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn tree_digest(f: &Fixture, dir: &Path, rev: &str) -> String {
+    let mut paths = tree_paths(f, dir, rev);
+    paths.sort();
+    let text: String = paths
+        .iter()
+        .map(|p| format!("{p}\0{}\n", sha_hex(&blob(f, dir, &format!("{rev}:{p}")))))
+        .collect();
+    sha_hex(text.as_bytes())
+}
+
+fn trailer(f: &Fixture, dir: &Path, commit: &str, key: &str) -> String {
+    let format = format!("--format=%(trailers:key={key},valueonly)");
+    f.git(dir, &["log", "-1", &format, commit])
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+}
+
+#[test]
+fn mig_g3_apply_publishes_a_review_branch() {
+    let (f, state) = v1_fixture();
+    let origin = f.tmp.path().join("origin.git");
+    let source = f.git(&f.context, &["rev-parse", "HEAD"]);
+    let id = dry_run_id(&f, &state);
+
+    let report = mig_apply(&f, &state, &id);
+    let branch = format!("hive/migrate-{}", &source[..12]);
+    assert_eq!(report["state"], "published", "{report}");
+    assert_eq!(report["branch"], branch.as_str());
+    let commit = f.git(&origin, &["rev-parse", &branch]);
+    assert_eq!(report["commit"], commit.as_str());
+    assert_eq!(f.git(&origin, &["rev-parse", "main"]), source);
+    assert_eq!(f.git(&f.context, &["rev-parse", "HEAD"]), source);
+    assert_eq!(
+        f.git(&origin, &["rev-parse", &format!("{commit}^")]),
+        source
+    );
+    let worktrees = f.git(&f.context, &["worktree", "list", "--porcelain"]);
+    assert!(!worktrees.contains("hive-migrate-"), "{worktrees}");
+
+    let source_digest = tree_digest(&f, &origin, &source);
+    let target_digest = tree_digest(&f, &origin, &commit);
+    for (key, value) in [
+        ("Hive-Migrate-Source", &source),
+        ("Hive-Migrate-Source-Digest", &source_digest),
+        ("Hive-Migrate-Target-Digest", &target_digest),
+    ] {
+        assert_eq!(&trailer(&f, &origin, &commit, key), value, "{key}");
+    }
+    let input = format!("hive-migrate-v1\0{source}\0{source_digest}\0{target_digest}");
+    assert_eq!(&sha_hex(input.as_bytes())[..16], id);
+
+    let before = tree_paths(&f, &origin, &source);
+    let after = tree_paths(&f, &origin, &commit);
+    for path in [
+        ".env",
+        "keys/deploy.pem",
+        "sessions/agent.log",
+        ".obsidian/workspace.json",
+    ] {
+        assert!(!after.iter().any(|p| p == path), "{path}: {after:?}");
+    }
+    for path in &before {
+        if !after.contains(path) {
+            continue;
+        }
+        let old = blob(&f, &origin, &format!("{source}:{path}"));
+        let new = blob(&f, &origin, &format!("{commit}:{path}"));
+        let record = ["tickets/", "decisions/", "specs/"]
+            .iter()
+            .any(|d| path.starts_with(d))
+            && !path.ends_with("README.md");
+        if !record {
+            assert_eq!(old, new, "{path}");
+            continue;
+        }
+        // Only id/summary/title/status lines (and the fences around them) are added.
+        let new = String::from_utf8(new).expect("utf8");
+        let old = String::from_utf8(old).expect("utf8");
+        let mut kept = old.lines().peekable();
+        for line in new.lines() {
+            if kept.next_if_eq(&line).is_some() {
+                continue;
+            }
+            assert!(
+                line == "---"
+                    || ["id: ", "summary: ", "title: ", "status: "]
+                        .iter()
+                        .any(|k| line.starts_with(k)),
+                "{path}: {line}"
+            );
+        }
+        assert_eq!(kept.next(), None, "{path}");
+    }
+
+    let dir = state.join("migrate").join(ID);
+    let journal = dir.join("journal.json");
+    assert_eq!(mode_of(&dir), 0o700);
+    assert_eq!(mode_of(&journal), 0o600);
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal).expect("journal")).expect("json");
+    assert_eq!(journal["source"], source.as_str());
+    assert_eq!(journal["source_digest"], source_digest.as_str());
+    assert_eq!(journal["target_digest"], target_digest.as_str());
+    assert_eq!(journal["commit"], commit.as_str());
+    assert_eq!(journal["state"], "published");
+    let backup = format!("migrate/{ID}/{source}.bundle");
+    assert_eq!(report["backup"], backup.as_str());
+    let bundle = state.join(backup);
+    assert_eq!(mode_of(&bundle), 0o600);
+    f.git(
+        &f.context,
+        &["bundle", "verify", &bundle.display().to_string()],
+    );
+}
+
+#[test]
+fn mig_g3_apply_keeps_written_files_the_context_ignores() {
+    let (f, state) = v1_fixture();
+    put(&f.context.join(".gitignore"), "AGENTS.md\nschema.json\n");
+    commit_all(&f, &f.context);
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+    let origin = f.tmp.path().join("origin.git");
+
+    let report = mig_apply(&f, &state, &dry_run_id(&f, &state));
+    let commit = report["commit"].as_str().expect("commit");
+    let after = tree_paths(&f, &origin, commit);
+    for path in ["AGENTS.md", "schema.json"] {
+        assert!(after.iter().any(|p| p == path), "{path}: {after:?}");
+    }
+    assert_eq!(report["target_digest"], tree_digest(&f, &origin, commit));
+}
+
+#[test]
+fn mig_g3_apply_twice_and_after_merge_is_a_no_op() {
+    let (f, state) = v1_fixture();
+    let origin = f.tmp.path().join("origin.git");
+    let id = dry_run_id(&f, &state);
+    let first = mig_apply(&f, &state, &id);
+    let branch = first["branch"].as_str().expect("branch").to_owned();
+    let tip = f.git(&origin, &["rev-parse", &branch]);
+
+    let second = mig_apply(&f, &state, &id);
+    assert_eq!(second["commit"], first["commit"]);
+    assert_eq!(second["target_digest"], first["target_digest"]);
+    assert_eq!(f.git(&origin, &["rev-parse", &branch]), tip);
+
+    merge_review(&f, &branch);
+    let main = f.git(&origin, &["rev-parse", "main"]);
+    let plan = mig_json(with_state(&f, &["migrate", "--dry-run"], "", &state));
+    assert_eq!(plan["source_version"], 2, "{plan}");
+    assert_eq!(plan["changed"], serde_json::json!([]), "{plan}");
+    let done = mig_apply(&f, &state, plan["plan_id"].as_str().expect("plan_id"));
+    assert_eq!(done["state"], "complete", "{done}");
+    assert_eq!(f.git(&origin, &["rev-parse", "main"]), main);
+    let journal = state.join("migrate").join(ID).join("journal.json");
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(journal).expect("journal")).expect("json");
+    assert_eq!(journal["state"], "complete");
+}
+
+#[test]
+fn mig_g3_apply_refusals() {
+    let refused = |want: &str, arrange: &dyn Fn(&Fixture, &Path, &str)| {
+        let (f, state) = v1_fixture();
+        let origin = f.tmp.path().join("origin.git");
+        let id = dry_run_id(&f, &state);
+        let source = f.git(&f.context, &["rev-parse", "HEAD"]);
+        arrange(&f, &state, &source);
+        let refs = f.git(&origin, &["for-each-ref"]);
+        let args = ["migrate", "--apply", "--approve", &id];
+        let error = fails(with_state(&f, &args, "", &state));
+        assert!(error.contains(want), "{want}: {error}");
+        assert_eq!(f.git(&origin, &["for-each-ref"]), refs, "{want}");
+        assert!(!refs.contains("refs/heads/hive/"), "{refs}");
+    };
+    let backups = |state: &Path| {
+        let dir = state.join("migrate").join(ID);
+        fs::create_dir_all(&dir).expect("mkdir");
+        for dir in [state.join("migrate"), dir.clone()] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        dir
+    };
+
+    refused("uncommitted changes", &|f, _, _| {
+        put(&f.context.join("x.md"), "x\n");
+    });
+    refused("backup failed verification", &|_, state, source| {
+        let bundle = backups(state).join(format!("{source}.bundle"));
+        put(&bundle, "garbage");
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o600)).expect("chmod");
+    });
+    refused("backup failed verification", &|_, state, source| {
+        fs::create_dir(backups(state).join(format!("{source}.bundle"))).expect("mkdir");
+    });
+    refused("plan changed since approval", &|f, _, _| {
+        put(
+            &f.context.join("tickets/HIVE-003.md"),
+            "---\ntitle: \"Late\"\nstatus: todo\n---\n",
+        );
+        commit_all(f, &f.context);
+        f.git(&f.context, &["push", "-q", "origin", "main"]);
+    });
+    refused("context repo differs from origin", &|f, _, _| {
+        let root = f.tmp.path();
+        f.git(root, &["clone", "-q", "origin.git", "other"]);
+        let other = root.join("other");
+        put(&other.join("notes/late.md"), "late\n");
+        commit_all(f, &other);
+        f.git(&other, &["push", "-q", "origin", "main"]);
+    });
+
+    // The garbage bundle is never overwritten.
+    let (f, state) = v1_fixture();
+    let id = dry_run_id(&f, &state);
+    let source = f.git(&f.context, &["rev-parse", "HEAD"]);
+    let bundle = backups(&state).join(format!("{source}.bundle"));
+    put(&bundle, "garbage");
+    let args = ["migrate", "--apply", "--approve", &id];
+    fails(with_state(&f, &args, "", &state));
+    assert_eq!(fs::read_to_string(bundle).expect("bundle"), "garbage");
+}
+
+#[test]
+fn mig_g3_competing_applies_are_serialized() {
+    let (f, state) = v1_fixture();
+    let origin = f.tmp.path().join("origin.git");
+    let id = dry_run_id(&f, &state);
+    let children = [(), ()].map(|()| {
+        f.command(&["migrate", "--apply", "--approve", &id])
+            .env("HIVE_STATE_DIR", &state)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run hive")
+    });
+    let [a, b] = children.map(|c| mig_json(c.wait_with_output().expect("wait for hive")));
+    assert_eq!(a["commit"], b["commit"]);
+    let range = format!("main..{}", a["branch"].as_str().expect("branch"));
+    assert_eq!(f.git(&origin, &["rev-list", "--count", &range]), "1");
+}

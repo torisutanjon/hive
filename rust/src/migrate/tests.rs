@@ -4,7 +4,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::storage::tests::{real_git, shared};
+use crate::storage::tests::{Shared, calls, instrumented_git, real_git, shared, write_script};
 
 fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = Command::new(real_git())
@@ -218,4 +218,94 @@ fn mig_g1_digest_recomputes_from_git() {
     let text: String = lines.iter().map(|(p, h)| format!("{p}\0{h}\n")).collect();
     let files = tree_files(&main_git(&s.local), "HEAD").unwrap();
     assert_eq!(digest(&files), hex(text.as_bytes()));
+}
+
+/// Dry-run then apply on `s` with `program` as git.
+fn dry_run_and_apply(s: &Shared, program: &Path) -> Result<serde_json::Value, DomainError> {
+    let state = s.tmp.path().join("state");
+    let author = Author {
+        name: "Ann".into(),
+        email: "ann@example.com".into(),
+    };
+    let mut site = Site {
+        git: real_git().into(),
+        ctx: &s.local,
+        state_dir: &state,
+        project_id: "8caa9d62-963a-4d9b-8f13-16b7f10c7b80",
+        branch: "main",
+        author: &author,
+    };
+    let id = run(&site, Mode::DryRun).unwrap()["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    site.git = program.into();
+    run(&site, Mode::Apply(id))
+}
+
+fn origin_refs(s: &Shared) -> String {
+    let refs = git_bytes(&s.local, &["ls-remote", "--heads", "origin"]);
+    String::from_utf8(refs).unwrap()
+}
+
+#[test]
+fn mig_g3_injected_errors_block_publishing() {
+    let s = shared();
+    put(&s.local, "decisions/bad.md", "---\ntitle: [\n---\n");
+    put(
+        &s.local,
+        "tickets/T-1.md",
+        "---\ntitle: \"t\"\nlinks: [\"specs/missing.md\"]\n---\n",
+    );
+    commit(&s.local);
+    git_bytes(&s.local, &["push", "-q", "origin", "main"]);
+    let before = origin_refs(&s);
+    let error = dry_run_and_apply(&s, &real_git()).unwrap_err().to_string();
+    for path in ["decisions/bad.md", "tickets/T-1.md"] {
+        assert!(error.contains(path), "{path}: {error}");
+    }
+    assert_eq!(origin_refs(&s), before);
+    assert!(!before.contains("refs/heads/hive/"));
+}
+
+#[test]
+fn mig_g3_moved_source_aborts_publishing() {
+    let s = shared();
+    let tmp = s.tmp.path();
+    let wrapper = tmp.join("git-moving");
+    let script = format!(
+        "#!/bin/sh\nif [ \"${{7-}}\" = ls-remote ] && [ ! -e '{tmp}/moved' ]; then\ncase \"$*\" in *refs/heads/main*)\n\
+         touch '{tmp}/moved'\n(\nset -e\n'{git}' clone -q \"$('{git}' config --get remote.origin.url)\" '{tmp}/late'\ncd '{tmp}/late'\n\
+         mkdir notes\necho late > notes/late.md\n'{git}' add -A\n\
+         '{git}' -c user.name=Bob -c user.email=bob@example.com -c commit.gpgsign=false commit -qm late\n\
+         '{git}' push -q origin HEAD:main\n) >/dev/null 2>&1 || exit 99\n;;\nesac\nfi\nexec '{git}' \"$@\"\n",
+        tmp = tmp.display(),
+        git = real_git().display(),
+    );
+    write_script(&wrapper, &script);
+    let error = dry_run_and_apply(&s, &wrapper).unwrap_err().to_string();
+    assert!(error.contains("origin moved since approval"), "{error}");
+    assert!(tmp.join("late").exists());
+    assert!(!origin_refs(&s).contains("refs/heads/hive/"));
+}
+
+#[test]
+fn mig_g3_pushes_are_plain() {
+    let s = shared();
+    let tools = s.tmp.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let log = tools.join("log");
+    let program = instrumented_git(&tools, &log, "");
+    dry_run_and_apply(&s, &program).unwrap();
+    let pushes: Vec<_> = calls(&log)
+        .into_iter()
+        .filter(|(_, argv)| argv[6] == b"push")
+        .collect();
+    assert_eq!(pushes.len(), 1);
+    for arg in &pushes[0].1 {
+        let forced = ["--force", "-f", "--mirror", "+"]
+            .iter()
+            .any(|p| arg.starts_with(p.as_bytes()));
+        assert!(!forced, "{:?}", String::from_utf8_lossy(arg));
+    }
 }
