@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::SystemTime;
 
 const ID: &str = "8caa9d62-963a-4d9b-8f13-16b7f10c7b80";
+const REMOTE: &str = "git@github.com:example/app-context.git";
+const MANIFEST: &str = "schema_version: 2\nproject_id: 8caa9d62-963a-4d9b-8f13-16b7f10c7b80\nproject_key: APP\ncontext:\n  remote: git@github.com:example/app-context.git\n  branch: main\nruntime:\n  minimum_version: 2.0.0\nworkflow:\n  profile: standard\n  policy_ref: policy/PROJECT.md\n";
 
 /// Keeps the developer's own git config and environment out of every child.
 fn isolated(command: &mut Command, home: &Path) {
@@ -75,6 +79,14 @@ impl Fixture {
         fs::write(self.app.join(".hive/project.yaml"), text).expect("manifest");
     }
 
+    /// Maps REMOTE to the local bare origin, and points the context's origin at REMOTE.
+    fn ssh_origin(&self) {
+        let origin = self.tmp.path().join("origin.git");
+        let mapping = format!("url.{}.insteadOf", origin.display());
+        self.git(self.tmp.path(), &["config", "--global", &mapping, REMOTE]);
+        self.git(&self.context, &["remote", "set-url", "origin", REMOTE]);
+    }
+
     /// Both heads and the worktree status.
     fn state(&self) -> [String; 3] {
         let origin = self.tmp.path().join("origin.git");
@@ -129,9 +141,208 @@ fn help_exits_zero_and_hides_the_storage_commands() {
         .expect("run hive");
     let help = ok(out);
     assert!(help.contains("Usage: hive"));
-    for hidden in ["Commands", "read", "write", "delete"] {
+    for hidden in ["read", "write", "delete"] {
         assert!(!help.contains(hidden), "{hidden}: {help}");
     }
+}
+
+#[test]
+fn g1_help_lists_onboarding_commands() {
+    let bin = env!("CARGO_BIN_EXE_hive");
+    let top = ok(Command::new(bin).arg("--help").output().expect("run hive"));
+    for name in ["init", "setup", "attach", "detach", "doctor"] {
+        assert!(top.contains(name), "{name}: {top}");
+    }
+    let setup = ok(Command::new(bin)
+        .args(["setup", "--help"])
+        .output()
+        .expect("run hive"));
+    assert!(setup.contains("--dry-run"), "{setup}");
+    let attach = ok(Command::new(bin)
+        .args(["attach", "--help"])
+        .output()
+        .expect("run hive"));
+    assert!(attach.contains("claude-code|codex"), "{attach}");
+}
+
+#[test]
+fn g1_detach_without_agent_detaches_every_agent() {
+    let f = Fixture::new();
+    let claude = fake_bin(&f, "claude", "2.1.348 (Claude Code)");
+    let codex = fake_bin(&f, "codex", "codex-cli 0.178.0");
+    let mut attach_claude = f.command(&["attach", "--agent", "claude-code"]);
+    attach_claude
+        .env("HIVE_STATE_DIR", state(&f))
+        .env("CLAUDE_BIN", &claude);
+    ok(run(attach_claude, ""));
+    let mut attach_codex = f.command(&["attach", "--agent", "codex"]);
+    attach_codex
+        .env("HIVE_STATE_DIR", state(&f))
+        .env("CODEX_BIN", &codex);
+    ok(run(attach_codex, ""));
+    let mut detach = f.command(&["detach"]);
+    detach
+        .env("HIVE_STATE_DIR", state(&f))
+        .env("CLAUDE_BIN", &claude)
+        .env("CODEX_BIN", &codex);
+    let out = ok(run(detach, ""));
+    assert!(
+        out.contains("detached claude: .claude/settings.local.json"),
+        "{out}"
+    );
+    assert!(out.contains("detached codex: .codex/hooks.json"), "{out}");
+    assert!(!target(&f, "claude").exists());
+    assert!(!target(&f, "codex").exists());
+}
+
+#[test]
+fn g2_init_then_commit_and_load() {
+    let f = Fixture::new();
+    let remote = "git@github.com:example/new-context.git";
+    let root = f.tmp.path();
+    f.git(root, &["init", "-q", "--bare", "-b", "main", "new.git"]);
+    let bare = root.join("new.git");
+    let mapping = format!("url.{}.insteadOf", bare.display());
+    f.git(root, &["config", "--global", &mapping, remote]);
+    let init = || {
+        let mut command = f.command(&["init", "--project-key", "APP", "--context-remote", remote]);
+        command.env_remove("HIVE_CONTEXT_DIR");
+        command
+    };
+    ok(run(init(), ""));
+    f.git(&f.app, &["add", ".hive/project.yaml"]);
+    f.git(&f.app, &["commit", "-qm", "manifest"]);
+    let mut dry_run = f.command(&["setup", "--dry-run"]);
+    dry_run.env_remove("HIVE_CONTEXT_DIR");
+    let preview = ok(run(dry_run, ""));
+    assert!(preview.contains("bundle: "), "{preview}");
+    let listed = f.git(&bare, &["ls-tree", "-r", "main", "--name-only"]);
+    for path in [
+        "AGENTS.md",
+        "policy/PROJECT.md",
+        "workflows/standard/workflow.yaml",
+    ] {
+        assert!(listed.lines().any(|line| line == path), "{path}: {listed}");
+    }
+    let err = fails(run(init(), ""));
+    assert!(err.contains(".hive already exists"), "{err}");
+}
+
+/// A bare `new.git` behind the returned remote, with one commit on `branch` if given.
+fn new_remote(f: &Fixture, branch: Option<&str>) -> (&'static str, PathBuf) {
+    let remote = "git@github.com:example/new-context.git";
+    let root = f.tmp.path();
+    f.git(root, &["init", "-q", "--bare", "-b", "main", "new.git"]);
+    let bare = root.join("new.git");
+    let mapping = format!("url.{}.insteadOf", bare.display());
+    f.git(root, &["config", "--global", &mapping, remote]);
+    if let Some(branch) = branch {
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        let new = bare.to_str().expect("utf8");
+        f.git(&f.context, &["push", "-q", new, &refspec]);
+    }
+    (remote, bare)
+}
+
+fn init_at(f: &Fixture, remote: &str, branch: &str) -> (Output, PathBuf) {
+    let ctx = f.tmp.path().join("new-context");
+    let args = ["init", "--project-key", "APP", "--context-remote", remote];
+    let mut command = f.command(&args);
+    command
+        .args(["--branch", branch])
+        .env("HIVE_CONTEXT_DIR", &ctx);
+    (run(command, ""), ctx)
+}
+
+#[test]
+fn init_refuses_a_missing_branch_on_a_non_empty_remote() {
+    // HEAD of the bare repo is `main`: unborn after clone when only `dev` exists.
+    for existing in ["dev", "main"] {
+        let f = Fixture::new();
+        let (remote, bare) = new_remote(&f, Some(existing));
+        let before = f.git(&bare, &["for-each-ref"]);
+        let (out, ctx) = init_at(&f, remote, "other");
+        let err = fails(out);
+        assert!(err.contains("has no branch other"), "{err}");
+        assert!(!ctx.exists());
+        assert!(!f.app.join(".hive").exists());
+        assert_eq!(f.git(&bare, &["for-each-ref"]), before);
+    }
+}
+
+#[test]
+fn init_checks_out_the_requested_existing_branch() {
+    let f = Fixture::new();
+    let (remote, bare) = new_remote(&f, Some("dev"));
+    let before = f.git(&bare, &["for-each-ref"]);
+    let (out, ctx) = init_at(&f, remote, "dev");
+    let out = ok(out);
+    assert!(out.contains("seed skipped"), "{out}");
+    assert_eq!(f.git(&ctx, &["symbolic-ref", "--short", "HEAD"]), "dev");
+    assert!(ctx.join("project.md").is_file());
+    assert_eq!(f.git(&bare, &["for-each-ref"]), before);
+}
+
+#[test]
+fn setup_syncs_an_existing_clone_before_trusting_it() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    f.ssh_origin();
+    let state = state(&f);
+    let hive = |args: &[&str]| {
+        let mut command = Command::new("/usr/bin/setsid");
+        command
+            .args(["-w", env!("CARGO_BIN_EXE_hive")])
+            .args(args)
+            .current_dir(&f.app);
+        isolated(&mut command, f.tmp.path());
+        command
+            .env("HIVE_CONTEXT_DIR", &f.context)
+            .env("HIVE_STATE_DIR", &state);
+        run(command, "")
+    };
+    let root = f.tmp.path();
+    f.git(root, &["clone", "-q", "origin.git", "publisher"]);
+    let publisher = root.join("publisher");
+    fs::write(publisher.join("project.md"), "published\n").expect("write");
+    let identity = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-qam", "new"];
+    f.git(&publisher, &[&identity[..], &commit[..]].concat());
+    f.git(&publisher, &["push", "-q", "origin", "main"]);
+
+    let before = tree(root);
+    let out = ok(hive(&["setup", "--dry-run"]));
+    assert!(out.contains("may be stale"), "{out}");
+    assert_eq!(tree(root), before);
+
+    fs::write(f.context.join("stray"), "x").expect("write");
+    let err = fails(hive(&["setup"]));
+    assert!(err.contains("uncommitted changes"), "{err}");
+    fs::remove_file(f.context.join("stray")).expect("remove");
+
+    let err = fails(hive(&["setup"]));
+    assert!(err.contains("approval needs a terminal"), "{err}");
+    let [origin, local, _] = f.state();
+    assert_eq!(local, origin);
+}
+
+#[test]
+fn g3_setup_without_tty_refuses() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    f.ssh_origin();
+    let state = f.tmp.path().join("state");
+    let mut command = Command::new("/usr/bin/setsid");
+    command
+        .args(["-w", env!("CARGO_BIN_EXE_hive"), "setup"])
+        .current_dir(&f.app);
+    isolated(&mut command, f.tmp.path());
+    command
+        .env("HIVE_CONTEXT_DIR", &f.context)
+        .env("HIVE_STATE_DIR", &state);
+    let err = fails(run(command, ""));
+    assert!(err.contains("approval needs a terminal"), "{err}");
+    assert!(!state.join("trust").exists());
 }
 
 #[test]
@@ -165,6 +376,21 @@ fn write_read_delete_round_trip() {
     assert!(!deleted.contains("version:"), "{deleted}");
     assert_eq!(field(&deleted, "commit"), f.state()[0]);
     assert_eq!(fails(f.hive(&["read", "notes/a.md"], "")), "not found\n");
+}
+
+#[test]
+fn write_and_delete_without_manifest_need_no_state_dir() {
+    let f = Fixture::new();
+    f.git(&f.context, &["config", "user.name", "Bob"]);
+    f.git(&f.context, &["config", "user.email", "bob@example.com"]);
+    for args in [
+        &["write", "b.md", "--message", "m"][..],
+        &["delete", "b.md", "--message", "m"][..],
+    ] {
+        let mut command = f.command(args);
+        command.env_remove("HOME").env_remove("HIVE_STATE_DIR");
+        ok(run(command, "x"));
+    }
 }
 
 /// Write and delete fail with `error` and change nothing; read still works.
@@ -328,6 +554,89 @@ fn run_subcommands_are_hidden() {
         .output()
         .expect("run hive"));
     assert!(!help.contains("run"), "{help}");
+}
+
+const LINT: &str = r#"schema_version: 1
+id: "lint"
+executable: "/usr/bin/printf"
+argv: ["{\"decision\":\"allow\"}"]
+timeout_seconds: 5
+max_output_bytes: 4096
+allowed_stages: []
+env: ["PATH"]
+"#;
+
+/// Writes the receipt `hive setup` writes after approval. The hash is the `bundle:` line of
+/// `setup --dry-run`.
+fn trust(f: &Fixture, state: &Path) {
+    let preview = ok(with_state(f, &["setup", "--dry-run"], "", state));
+    let hash = field(&preview, "bundle");
+    let dir = state.join("trust");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let text = format!(
+        "{{\"project_id\":\"{ID}\",\"context_remote\":\"{REMOTE}\",\"context_branch\":\"main\",\"bundle_hash\":\"{hash}\"}}"
+    );
+    let receipt = dir.join(format!("{ID}.json"));
+    fs::write(&receipt, text).expect("receipt");
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+fn with_state(f: &Fixture, args: &[&str], stdin: &str, state: &Path) -> Output {
+    let mut command = f.command(args);
+    command.env("HIVE_STATE_DIR", state);
+    run(command, stdin)
+}
+
+#[test]
+fn g4_consumers_need_the_receipt() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    let state = state(&f);
+    hook_policy(&f, ADVISORY_POLICY);
+    fs::create_dir_all(f.context.join("commands")).expect("mkdir");
+    fs::write(f.context.join("commands/lint.yaml"), LINT).expect("command");
+    // write refuses a dirty context, so the bundle is committed before anything is trusted.
+    f.git(&f.context, &["add", "-A"]);
+    let identity = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "hooks"];
+    f.git(&f.context, &[&identity[..], &commit[..]].concat());
+    // A verdict is cached per tool_use_id, so each call gets its own id.
+    let hook = |f: &Fixture, id: &str| {
+        let mut command = f.command(&["hook", "dispatch", "--adapter", "claude"]);
+        command.env("HIVE_STATE_DIR", &state);
+        let payload = hook_fixture("claude-edit.json").replace("toolu_02", id);
+        let out = run(command, &payload);
+        String::from_utf8(out.stdout).expect("utf8")
+    };
+
+    let refused = fails(with_state(
+        &f,
+        &["write", "b.md", "--message", "m"],
+        "x",
+        &state,
+    ));
+    assert!(refused.contains("trust receipt required"), "{refused}");
+    let out = with_state(&f, &["run", "status", "T-1"], "", &state);
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).expect("utf8");
+    assert!(stderr.contains("trust receipt required"), "{stderr}");
+    let stdout = hook(&f, "toolu_refused");
+    assert!(stdout.contains("trust receipt required"), "{stdout}");
+
+    trust(&f, &state);
+
+    ok(with_state(
+        &f,
+        &["write", "b.md", "--message", "m"],
+        "x",
+        &state,
+    ));
+    let out = with_state(&f, &["run", "status", "T-1"], "", &state);
+    let stderr = String::from_utf8(out.stderr).expect("utf8");
+    assert!(!stderr.contains("trust receipt"), "{stderr}");
+    let stdout = hook(&f, "toolu_trusted");
+    assert!(!stdout.contains("trust receipt required"), "{stdout}");
 }
 
 const GUARD_POLICY: &str = "version: 1\nmode: strict\nhands: [\"hands-careful\", \"hands-mechanical\"]\nhandlers:\n  - id: \"guard\"\n    builtin: \"guard_tool\"\n    blocking: true\n";
@@ -1004,4 +1313,221 @@ fn no_hive_files_in_app_repo() {
         let leftovers = app_leftovers(&f.app);
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
+}
+
+/// Path to bytes (link target for a symlink) and mode, for everything under `root`.
+fn tree(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(root).expect("read dir") {
+        let path = entry.expect("entry").path();
+        let meta = fs::symlink_metadata(&path).expect("metadata");
+        let bytes = if meta.is_symlink() {
+            let link = fs::read_link(&path).expect("link");
+            link.into_os_string().into_encoded_bytes()
+        } else if meta.is_dir() {
+            found.extend(tree(&path));
+            Vec::new()
+        } else {
+            fs::read(&path).expect("read")
+        };
+        found.insert(path, (bytes, meta.permissions().mode()));
+    }
+    found
+}
+
+#[test]
+fn g5_setup_preserves_and_previews() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    f.git(&f.app, &["add", ".hive/project.yaml"]);
+    f.git(&f.app, &["commit", "-qm", "manifest"]);
+    let claude_text = r#"{"permissions":{"allow":["Bash(ls)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"my-lint"}]}]}}"#;
+    let codex_text = "{\n  \"hooks\": {\n    \"PreToolUse\": [ { \"matcher\": \"Bash\", \"hooks\": [ { \"type\": \"command\", \"command\": \"mine\" } ] } ]\n  }\n}\n";
+    let home_text = "{ \"model\": \"sonnet\" }\n";
+    let home_settings = f.tmp.path().join(".claude/settings.json");
+    put(&target(&f, "claude"), claude_text);
+    put(&target(&f, "codex"), codex_text);
+    put(&home_settings, home_text);
+    f.ssh_origin();
+    let state = state(&f);
+    let dry_run = || {
+        let mut command = f.command(&["setup", "--dry-run"]);
+        command
+            .env_remove("HIVE_CONTEXT_DIR")
+            .env("HIVE_STATE_DIR", &state);
+        ok(run(command, ""))
+    };
+    let setup = || {
+        let mut command = Command::new("/usr/bin/setsid");
+        command
+            .args(["-w", env!("CARGO_BIN_EXE_hive"), "setup"])
+            .current_dir(&f.app);
+        isolated(&mut command, f.tmp.path());
+        command.env("HIVE_STATE_DIR", &state);
+        run(command, "")
+    };
+    let clone = f.tmp.path().join(".hive/contexts").join(ID);
+
+    let before = tree(f.tmp.path());
+    let out = dry_run();
+    assert!(out.contains("would clone"), "{out}");
+    assert_eq!(tree(f.tmp.path()), before);
+
+    let err = fails(setup());
+    assert!(err.contains("approval needs a terminal"), "{err}");
+    assert!(clone.join(".git").is_dir());
+    assert!(!state.join("trust").exists());
+
+    let before = tree(f.tmp.path());
+    let out = dry_run();
+    for want in [
+        "bundle: ",
+        "would exclude /.claude/settings.local.json",
+        "trust: would ask for approval",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    assert_eq!(tree(f.tmp.path()), before);
+
+    trust(&f, &state);
+    let out = ok(setup());
+    assert!(out.contains("trust: reused"), "{out}");
+    assert!(
+        out.contains("excluded /.claude/settings.local.json"),
+        "{out}"
+    );
+
+    let claude = fake_bin(&f, "claude", "2.1.348 (Claude Code)");
+    let codex = fake_bin(&f, "codex", "codex-cli 0.178.0");
+    let hive = |args: &[&str]| {
+        let mut command = f.command(args);
+        command
+            .env_remove("HIVE_CONTEXT_DIR")
+            .env("HIVE_STATE_DIR", &state)
+            .env("CLAUDE_BIN", &claude)
+            .env("CODEX_BIN", &codex);
+        ok(run(command, ""))
+    };
+    hive(&["attach", "--agent", "claude-code"]);
+    hive(&["attach", "--agent", "codex"]);
+    assert_ne!(
+        fs::read_to_string(target(&f, "claude")).expect("read"),
+        claude_text
+    );
+    assert_eq!(f.git(&f.app, &["status", "--porcelain"]), "");
+
+    hive(&["detach"]);
+    for (path, want) in [
+        (target(&f, "claude"), claude_text),
+        (target(&f, "codex"), codex_text),
+        (home_settings.clone(), home_text),
+    ] {
+        assert_eq!(fs::read_to_string(&path).expect("read"), want, "{path:?}");
+    }
+}
+
+#[test]
+fn g6_doctor_names_missing_codex() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    f.git(&f.app, &["add", ".hive/project.yaml"]);
+    f.git(&f.app, &["commit", "-qm", "manifest"]);
+    f.ssh_origin();
+    let state = state(&f);
+    let mut command = Command::new("/usr/bin/setsid");
+    command
+        .args(["-w", env!("CARGO_BIN_EXE_hive"), "setup"])
+        .current_dir(&f.app);
+    isolated(&mut command, f.tmp.path());
+    command.env("HIVE_STATE_DIR", &state);
+    fails(run(command, ""));
+    trust(&f, &state);
+
+    let bin = f.tmp.path().join("bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let git = Command::new("which")
+        .arg("git")
+        .output()
+        .expect("which git");
+    let git = PathBuf::from(String::from_utf8(git.stdout).expect("utf8").trim());
+    std::os::unix::fs::symlink(git, bin.join("git")).expect("symlink git");
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).expect("symlink sh");
+    fake_bin(&f, "bin/claude", "2.1.348 (Claude Code)");
+    let doctor = || {
+        let mut command = f.command(&["doctor"]);
+        command
+            .env("HIVE_STATE_DIR", &state)
+            .env("PATH", &bin)
+            .env_remove("CLAUDE_BIN")
+            .env_remove("CODEX_BIN");
+        run(command, "")
+    };
+
+    let out = doctor();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    for want in ["missing Codex", "ok trust", "Claude Code 2.1.348"] {
+        assert!(stdout.contains(want), "{want}: {stdout}");
+    }
+
+    fake_bin(&f, "bin/codex", "codex-cli 0.178.0");
+    let out = doctor();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn g8_onboarding_without_node() {
+    let f = Fixture::new();
+    let root = f.tmp.path();
+    let remote = "git@github.com:example/new-context.git";
+    f.git(root, &["init", "-q", "--bare", "-b", "main", "new.git"]);
+    let mapping = format!("url.{}.insteadOf", root.join("new.git").display());
+    f.git(root, &["config", "--global", &mapping, remote]);
+
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let git = Command::new("which")
+        .arg("git")
+        .output()
+        .expect("which git");
+    let git = PathBuf::from(String::from_utf8(git.stdout).expect("utf8").trim());
+    std::os::unix::fs::symlink(git, bin.join("git")).expect("symlink git");
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).expect("symlink sh");
+    fake_bin(&f, "bin/claude", "2.1.348 (Claude Code)");
+    fake_bin(&f, "bin/codex", "codex-cli 0.178.0");
+    let hive = |dir: &Path, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hive"));
+        command.args(args).current_dir(dir).env("PATH", &bin);
+        isolated(&mut command, root);
+        command
+    };
+
+    let app = f.app.clone();
+    ok(run(
+        hive(
+            &app,
+            &["init", "--project-key", "APP", "--context-remote", remote],
+        ),
+        "",
+    ));
+    f.git(&app, &["add", ".hive/project.yaml"]);
+    f.git(&app, &["commit", "-qm", "manifest"]);
+
+    let clone = root.join("b");
+    f.git(root, &["clone", "-q", app.to_str().expect("utf8"), "b"]);
+    let call = format!("{} setup", env!("CARGO_BIN_EXE_hive"));
+    let mut setup = Command::new("/usr/bin/script");
+    setup
+        .args(["-qec", call.as_str(), "/dev/null"])
+        .current_dir(&clone)
+        .env("PATH", &bin)
+        .env("SHELL", "/bin/sh");
+    isolated(&mut setup, root);
+    let out = ok(run(setup, "yes\n"));
+    assert!(out.contains("trust: approved"), "{out}");
+
+    ok(run(hive(&clone, &["attach", "--agent", "codex"]), ""));
+    ok(run(hive(&clone, &["doctor"]), ""));
+    ok(run(hive(&clone, &["detach"]), ""));
+    assert_eq!(f.git(&clone, &["status", "--porcelain"]), "");
 }

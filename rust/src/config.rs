@@ -264,7 +264,7 @@ fn is_project_key(key: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
-fn is_uuid(id: &str) -> bool {
+pub(crate) fn is_uuid(id: &str) -> bool {
     id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
         && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f' | '-'))
 }

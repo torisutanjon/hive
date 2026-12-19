@@ -235,6 +235,60 @@ pub(super) fn notices(
     std::iter::once(first).chain(second).collect()
 }
 
+/// Doctor's lines for one agent; false when its binary is missing.
+pub(crate) fn doctor(
+    a: Adapter,
+    app_root: &Path,
+    home: &Path,
+    provider_bin: Option<PathBuf>,
+    path_env: Option<&OsStr>,
+) -> (bool, Vec<String>) {
+    let t = target(a);
+    let Some(bin) = provider_bin.or_else(|| which(t.bin_name, path_env)) else {
+        return (
+            false,
+            vec![format!(
+                "missing {}: {} not on PATH (set {}); needed only to attach it",
+                t.label, t.bin_name, t.bin_env
+            )],
+        );
+    };
+    let version = probe_version(Some(&bin), app_root, path_env, home);
+    let v = version.as_deref();
+    let support = matrix::lookup(a, v, "PreToolUse");
+    let mut lines = notices(
+        a,
+        v,
+        support,
+        on_failure_block(a, v),
+        matrix::live_pass(a, v, "PreToolUse"),
+    );
+    let line = match read_target(app_root, t.rel) {
+        Err(_) => format!("cannot read {}", t.rel),
+        Ok((_, bytes)) if bytes.as_deref().is_some_and(names_dispatch) => {
+            format!("attached {}: {}", id(a), t.rel)
+        }
+        Ok(_) => format!("not attached {}", id(a)),
+    };
+    lines.push(line);
+    (true, lines)
+}
+
+/// True when a PreToolUse hook command in this config runs `hook dispatch`.
+fn names_dispatch(bytes: &[u8]) -> bool {
+    let Ok(json) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    json["hooks"]["PreToolUse"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group["hooks"].as_array())
+        .flatten()
+        .filter_map(|hook| hook["command"].as_str())
+        .any(|command| command.contains("hook dispatch"))
+}
+
 pub const MAX_CONFIG: usize = 1 << 20;
 
 #[derive(Debug, thiserror::Error)]

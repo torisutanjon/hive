@@ -162,7 +162,7 @@ impl Git {
         command.output().map_err(StorageError::Spawn)
     }
 
-    fn call(&self, args: &[&str]) -> Result<Output, StorageError> {
+    pub(crate) fn call(&self, args: &[&str]) -> Result<Output, StorageError> {
         self.run(&args.iter().map(OsStr::new).collect::<Vec<_>>())
     }
 
@@ -176,7 +176,7 @@ impl Git {
     }
 
     /// Stdout without the trailing newline; a non-zero exit is an error.
-    fn output(&self, args: &[&str]) -> Result<String, StorageError> {
+    pub(crate) fn output(&self, args: &[&str]) -> Result<String, StorageError> {
         let output = self.call(args)?;
         if !output.status.success() {
             return Err(StorageError::Git);

@@ -88,6 +88,10 @@ pub fn run() -> ExitCode {
             project,
             ticket_key: config.ticket_key,
             last_pull: Mutex::new(None),
+            state_dir: match cli::state_dir() {
+                Ok(dir) => dir,
+                Err(e) => return fail(&e),
+            },
         }),
         tools: Arc::new(tools),
     };
@@ -621,6 +625,7 @@ mod tests {
             project: Project::locate(app.path()).unwrap(),
             ticket_key: "HIVE".into(),
             last_pull: Mutex::new(None),
+            state_dir: app.path().join("state"),
         };
         let handler = Handler {
             state: Arc::new(state),
@@ -636,6 +641,52 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         (dir, app, handler, developers, listener)
+    }
+
+    #[test]
+    fn g4_serve_write_needs_receipt() {
+        let (_dir, _app, handler, _developers, _listener) = server();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(_dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        // The fixture's `.git` is an empty dir; a write needs a real, committed repo.
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Ada"]);
+        git(&["config", "user.email", "ada@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "seed"]);
+        let state = &handler.state;
+        let args = serde_json::json!({"path": "notes/b.md", "content": "x", "message": "m"});
+        let args = args.as_object().unwrap();
+        let dev = || {
+            Some(Developer {
+                name: "Ada".into(),
+                email: "ada@example.com".into(),
+            })
+        };
+        let refused = mcp::dispatch(state, "hive_write", args, dev());
+        assert!(matches!(
+            refused,
+            Err(mcp::Failure::Domain(DomainError::Trust(
+                crate::security::TrustError::Missing
+            )))
+        ));
+        let receipt = crate::security::Receipt {
+            project_id: "8caa9d62-963a-4d9b-8f13-16b7f10c7b80".into(),
+            context_remote: "git@github.com:example/app-context.git".into(),
+            context_branch: "main".into(),
+            bundle_hash: crate::context::bundle_digest(
+                &crate::context::bundle_snapshot(&state.repo).unwrap(),
+            ),
+        };
+        crate::security::save_receipt(&state.state_dir, &receipt).unwrap();
+        assert!(mcp::dispatch(state, "hive_write", args, dev()).is_ok());
     }
 
     /// Production passes Node's 60 s; a short one shows it is applied. No paused clock: it

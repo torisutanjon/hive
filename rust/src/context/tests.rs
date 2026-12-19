@@ -222,6 +222,26 @@ fn bounds_record_limit() {
 }
 
 #[test]
+fn g3_read_record_fifo_is_not_a_file() {
+    let (dir, repo) = fixture("valid");
+    std::fs::create_dir_all(dir.path().join("specs")).unwrap();
+    let fifo = dir.path().join("specs/f.md");
+    let status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read(&repo, "specs/f.md").map(|_| ()));
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("read must not block on a FIFO");
+    assert_eq!(result.unwrap_err().to_string(), "not a file");
+}
+
+#[test]
 fn bounds_page_limit() {
     let (dir, repo) = fixture("valid");
     fifty_one(dir.path());
@@ -363,13 +383,13 @@ fn seed_rework_edges() {
 }
 
 #[test]
-fn seed_approval_on_02_and_06() {
+fn seed_approval_on_02_06_07() {
     let approved: Vec<String> = seed_stages()
         .into_iter()
         .filter(|s| s.approval)
         .map(|s| s.id)
         .collect();
-    assert_eq!(approved, ["02-plan", "06-review"]);
+    assert_eq!(approved, ["02-plan", "06-review", "07-handoff"]);
 }
 
 #[test]
