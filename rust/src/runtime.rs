@@ -157,7 +157,6 @@ pub fn start(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
     valid_ticket(ticket)?;
     let stages = bundle.stages(env)?;
     let first = stages.first().ok_or(DomainError::Internal)?.id.clone();
-    let expires = (env.now)() + machine::LEASE_TTL;
     let mut started = String::new();
     let state = env.journal.transact(|st| {
         if st.ticket_status(ticket) != TicketStatus::Ready {
@@ -174,7 +173,7 @@ pub fn start(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
             stage: first.clone(),
             workflow: bundle.digest.clone(),
             owner: env.owner.clone(),
-            expires,
+            expires: None,
         }])
     })?;
     view_of(&state, &started, &stages)
@@ -226,7 +225,6 @@ pub fn start_shared(
     })?;
     // The local journal follows only once origin has the claim.
     published.map(|claimed| {
-        let expires = (env.now)() + machine::LEASE_TTL;
         let state = env
             .journal
             .transact(|st| {
@@ -240,7 +238,7 @@ pub fn start_shared(
                     stage: first.clone(),
                     workflow: bundle.digest.clone(),
                     owner: env.owner.clone(),
-                    expires,
+                    expires: None,
                 }])
             })
             .map_err(|e| {
@@ -290,16 +288,15 @@ pub fn advance(
     view_of(&state, run, &stages)
 }
 
-/// Renews the caller's own lease, or takes an expired one over with a bumped epoch.
+/// A no-op for the holder; any other owner takes the run over with a bumped epoch.
 pub fn claim(env: &Env, run: &str) -> Result<RunView, DomainError> {
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
-    let now = (env.now)();
     let state = env.journal.transact(|st| {
         if prior_child_alive(st, run, &env.owner) {
             return Err(RunError::ChildAlive);
         }
-        machine::take_lease(st, run, &env.owner, now)
+        machine::take_lease(st, run, &env.owner)
     })?;
     view_of(&state, run, &stages)
 }
@@ -370,10 +367,9 @@ pub(crate) fn verify_within(
         owner: env.owner.clone(),
         epoch,
     };
-    let now = (env.now)();
     // The intent is durable before anything is spawned.
     let started = env.journal.transact(|st| {
-        machine::start_attempt(st, run, &caller, rev, command, &prepared.def_hash, now)
+        machine::start_attempt(st, run, &caller, rev, command, &prepared.def_hash)
     })?;
     // The transaction applied our event last, so the newest attempt is ours.
     let attempt = started

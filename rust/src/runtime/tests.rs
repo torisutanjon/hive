@@ -296,9 +296,7 @@ fn interrupted_attempt_reads_interrupted_and_does_not_satisfy() {
         epoch: 1,
     };
     f.journal
-        .transact(|st| {
-            crate::machine::start_attempt(st, &v.run, &who, v.revision, "check", "h", 100)
-        })
+        .transact(|st| crate::machine::start_attempt(st, &v.run, &who, v.revision, "check", "h"))
         .unwrap();
     let (r, n) = (good_receipt(&f), &now);
     let e = env(&f, "standard", Some(&r), n);
@@ -695,10 +693,6 @@ fn ops_never_reread_the_working_tree_for_stages_or_commands() {
     }
 }
 
-fn expired() -> u64 {
-    100 + machine::LEASE_TTL + 1
-}
-
 fn as_owner<'a>(e: Env<'a>, owner: &str) -> Env<'a> {
     Env {
         owner: owner.into(),
@@ -714,64 +708,36 @@ fn run_err(r: Result<RunView, DomainError>) -> RunError {
 }
 
 #[test]
-fn holder_renews_after_expiry_with_the_same_epoch() {
-    let f = fix();
-    let v = begin(&f, "standard");
-    let (r, late) = (good_receipt(&f), &expired);
-    let e = env(&f, "standard", Some(&r), late);
-    let to_plan = || advance(&e, &v.run, 0, 1, Move::Advance("02-plan".into()));
-    assert_eq!(run_err(to_plan()), RunError::LeaseExpired);
-    let c = claim(&e, &v.run).unwrap();
-    assert_eq!((c.epoch, c.revision), (1, 0));
-    assert_eq!(to_plan().unwrap().stage, "02-plan");
-}
-
-#[test]
-fn verify_needs_no_claim_while_the_lease_is_valid_and_fails_once_expired() {
-    let f = fix();
-    let v = to_gate(&f);
-    assert_eq!(verify_check(&f, &v.run).outcome, Outcome::Passed);
-    let r = good_receipt(&f);
-    let e = env(&f, "standard", Some(&r), &expired);
-    let got = verify(&e, &v.run, 1, "check", &AtomicBool::new(false));
-    assert!(matches!(got, Err(DomainError::Run(RunError::LeaseExpired))));
-    claim(&e, &v.run).unwrap();
-    verify(&e, &v.run, 1, "check", &AtomicBool::new(false)).unwrap();
-}
-
-#[test]
-fn another_owner_takes_over_only_after_expiry_and_fences_the_old_epoch() {
+fn holder_claim_is_noop_other_owner_takes_over() {
     let f = fix();
     let v = to_gate(&f);
     let r = good_receipt(&f);
-    let early = as_owner(env(&f, "standard", Some(&r), &now), "other");
-    assert_eq!(run_err(claim(&early, &v.run)), RunError::NotOwner);
-    let late = as_owner(env(&f, "standard", Some(&r), &expired), "other");
-    let c = claim(&late, &v.run).unwrap();
-    assert_eq!(c.epoch, 2);
+    let mine = env(&f, "standard", Some(&r), &now);
+    let journal = f.state_dir.join(PROJECT).join("journal.jsonl");
+    let before = std::fs::read(&journal).ok();
+    assert_eq!(claim(&mine, &v.run).unwrap().epoch, 1);
+    assert_eq!(std::fs::read(&journal).ok(), before);
+    let other = as_owner(env(&f, "standard", Some(&r), &now), "other");
+    assert_eq!(claim(&other, &v.run).unwrap().epoch, 2);
     // The new holder with the old epoch is fenced, for advance and for verify.
-    let stale = advance(
-        &late,
-        &v.run,
-        v.revision,
-        1,
-        Move::Advance("04-done".into()),
-    );
+    let to_done = || Move::Advance("04-done".into());
+    let stale = advance(&other, &v.run, v.revision, 1, to_done());
     assert_eq!(run_err(stale), RunError::Fenced);
-    let got = verify(&late, &v.run, 1, "check", &AtomicBool::new(false));
+    let got = verify(&other, &v.run, 1, "check", &AtomicBool::new(false));
     assert!(matches!(got, Err(DomainError::Run(RunError::Fenced))));
     // The previous owner is no longer the holder at all.
-    let old = env(&f, "standard", Some(&r), &expired);
-    assert_eq!(
-        run_err(advance(
-            &old,
-            &v.run,
-            v.revision,
-            1,
-            Move::Advance("04-done".into())
-        )),
-        RunError::NotOwner
-    );
+    let old = advance(&mine, &v.run, v.revision, 1, to_done());
+    assert_eq!(run_err(old), RunError::NotOwner);
+}
+
+#[test]
+fn verify_works_at_any_clock() {
+    let f = fix();
+    let v = to_gate(&f);
+    let r = good_receipt(&f);
+    let e = env(&f, "standard", Some(&r), &|| u64::MAX);
+    let got = verify(&e, &v.run, 1, "check", &AtomicBool::new(false)).unwrap();
+    assert_eq!(got.outcome, Outcome::Passed);
 }
 
 #[test]

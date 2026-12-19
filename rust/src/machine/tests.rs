@@ -126,7 +126,6 @@ fn fixture(at: &str) -> (State, Live) {
         lease: Lease {
             owner: "me".into(),
             epoch: 2,
-            expires: 1000,
         },
         attempts,
         approvals,
@@ -279,30 +278,27 @@ fn wrong_owner_rejected() {
 }
 
 #[test]
-fn expired_lease_rejected() {
+fn no_expiry_at_any_clock() {
     let (state, mut live) = fixture("01-intake");
-    live.now = 1000;
-    assert_eq!(
+    live.now = u64::MAX;
+    assert_ne!(
         decide_at(&state, &live, 3, &me(), &adv("02-plan")),
-        Err(RunError::LeaseExpired)
+        Err(RunError::NotOwner)
     );
+    assert!(check_lease(&state.runs["r1"].lease, &me()).is_ok());
 }
 
 #[test]
-fn takeover_after_expiry_bumps_epoch() {
+fn takeover_is_immediate() {
     let (mut state, _) = fixture("01-intake");
-    assert_eq!(
-        take_lease(&state, "r1", "you", 999),
-        Err(RunError::NotOwner)
-    );
-    let events = take_lease(&state, "r1", "you", 1000).unwrap();
+    let events = take_lease(&state, "r1", "you").unwrap();
     assert_eq!(
         events,
         vec![Event::LeaseTaken {
             run: "r1".into(),
             owner: "you".into(),
             epoch: 3,
-            expires: 1000 + LEASE_TTL
+            expires: None
         }]
     );
     for e in &events {
@@ -312,12 +308,10 @@ fn takeover_after_expiry_bumps_epoch() {
         state.runs["r1"].lease,
         Lease {
             owner: "you".into(),
-            epoch: 3,
-            expires: 1000 + LEASE_TTL
+            epoch: 3
         }
     );
-    let (_, mut live) = fixture("01-intake");
-    live.now = 1001;
+    let (_, live) = fixture("01-intake");
     // the old holder is out; the new owner with the old epoch is fenced
     assert_eq!(
         decide_at(&state, &live, 3, &me(), &adv("02-plan")),
@@ -331,15 +325,10 @@ fn takeover_after_expiry_bumps_epoch() {
         decide_at(&state, &live, 3, &stale, &adv("02-plan")),
         Err(RunError::Fenced)
     );
-    // same owner renews without a new epoch
-    let renew = take_lease(&state, "r1", "you", 1002).unwrap();
-    assert_eq!(
-        renew,
-        vec![Event::LeaseRenewed {
-            run: "r1".into(),
-            expires: 1002 + LEASE_TTL
-        }]
-    );
+    // the same owner's claim is a no-op
+    assert_eq!(take_lease(&state, "r1", "you"), Ok(vec![]));
+    state.runs.get_mut("r1").unwrap().status = RunStatus::Complete;
+    assert_eq!(take_lease(&state, "r1", "me"), Err(RunError::NotActive));
 }
 
 #[test]
@@ -472,18 +461,12 @@ fn allowed_bumps_revision_once() {
     let events = decide_at(&state, &live, 3, &me(), &adv("06-review")).unwrap();
     assert_eq!(
         events,
-        vec![
-            Event::Transition {
-                run: "r1".into(),
-                rev: 4,
-                to_stage: "06-review".into(),
-                run_status: R::Active
-            },
-            Event::LeaseRenewed {
-                run: "r1".into(),
-                expires: 10 + LEASE_TTL
-            },
-        ]
+        vec![Event::Transition {
+            run: "r1".into(),
+            rev: 4,
+            to_stage: "06-review".into(),
+            run_status: R::Active
+        },]
     );
     for e in &events {
         state.apply(e).unwrap();
@@ -564,7 +547,7 @@ fn apply_violation_is_corrupt() {
         run: "r1".into(),
         owner: "x".into(),
         epoch: 9,
-        expires: 5,
+        expires: None,
     });
     bad(Event::AttemptFinished {
         run: "r1".into(),
@@ -631,7 +614,7 @@ fn one_active_run_per_ticket() {
         stage: "01-intake".into(),
         workflow: "wf".into(),
         owner: "me".into(),
-        expires: 100,
+        expires: None,
     };
     state.apply(&start("r1")).unwrap();
     assert_eq!(state.ticket_status("k1"), T::InProgress);
@@ -699,7 +682,7 @@ fn interrupted_latest_attempt_does_not_satisfy() {
 #[test]
 fn start_attempt_is_fenced_and_applies() {
     let (mut state, _) = fixture("05-verify");
-    let events = start_attempt(&state, "r1", &me(), 3, "v", "d2", 10).unwrap();
+    let events = start_attempt(&state, "r1", &me(), 3, "v", "d2").unwrap();
     assert_eq!(
         events,
         vec![Event::AttemptStarted {
@@ -716,22 +699,18 @@ fn start_attempt_is_fenced_and_applies() {
         epoch: 2,
     };
     assert_eq!(
-        start_attempt(&state, "r1", &other, 3, "v", "d", 10),
+        start_attempt(&state, "r1", &other, 3, "v", "d"),
         Err(RunError::NotOwner)
     );
     assert_eq!(
-        start_attempt(&state, "r1", &me(), 3, "v", "d", 1000),
-        Err(RunError::LeaseExpired)
-    );
-    assert_eq!(
-        start_attempt(&state, "nope", &me(), 3, "v", "d", 10),
+        start_attempt(&state, "nope", &me(), 3, "v", "d"),
         Err(RunError::UnknownRun)
     );
     events.iter().for_each(|e| state.apply(e).unwrap());
     assert_eq!(run_mut(&mut state).attempts.last().unwrap().finished, None);
     run_mut(&mut state).status = R::Blocked;
     assert_eq!(
-        start_attempt(&state, "r1", &me(), 3, "v", "d", 10),
+        start_attempt(&state, "r1", &me(), 3, "v", "d"),
         Err(RunError::NotActive)
     );
 }
@@ -811,7 +790,7 @@ fn in_review_to_done_needs_a_complete_latest_run() {
 
 fn started_event(state: &State) -> Event {
     let who = me();
-    let mut events = start_attempt(state, "r1", &who, 3, "v", "d", 10).unwrap();
+    let mut events = start_attempt(state, "r1", &who, 3, "v", "d").unwrap();
     events.remove(0)
 }
 
@@ -870,7 +849,7 @@ fn start_attempt_refuses_a_stale_revision() {
     let (state, _) = fixture("05-verify");
     for stale in [2, 4] {
         assert_eq!(
-            start_attempt(&state, "r1", &me(), stale, "v", "d", 10),
+            start_attempt(&state, "r1", &me(), stale, "v", "d"),
             Err(RunError::StaleRevision { current: 3 })
         );
     }
@@ -985,8 +964,8 @@ fn g2_loop_guard_and_admit() {
         on_exhaustion: OnExhaustion::RequireHuman,
     };
     let (mut s, _) = fixture("04-implement");
-    let guarded = |s: &State, who: &Caller, now| loop_guard(s, "r1", who, now).cloned();
-    let admit = |s: &State, who: &Caller, now| loop_admit(s, "r1", who, now, &budgets, "w");
+    let guarded = |s: &State, who: &Caller| loop_guard(s, "r1", who).cloned();
+    let admit = |s: &State, who: &Caller| loop_admit(s, "r1", who, &budgets, "w");
     let other = Caller {
         owner: "you".into(),
         epoch: 2,
@@ -995,47 +974,39 @@ fn g2_loop_guard_and_admit() {
         owner: "me".into(),
         epoch: 1,
     };
-    for (who, now, want) in [
-        (&other, 10, RunError::NotOwner),
-        (&old, 10, RunError::Fenced),
-        (&me(), 1000, RunError::LeaseExpired),
-    ] {
-        assert_eq!(guarded(&s, who, now).unwrap_err(), want);
-        assert_eq!(admit(&s, who, now).unwrap_err(), want);
+    for (who, want) in [(&other, RunError::NotOwner), (&old, RunError::Fenced)] {
+        assert_eq!(guarded(&s, who).unwrap_err(), want);
+        assert_eq!(admit(&s, who).unwrap_err(), want);
     }
-    assert_eq!(guarded(&s, &me(), 10), Err(RunError::Corrupt));
+    assert_eq!(guarded(&s, &me()), Err(RunError::Corrupt));
     assert_eq!(
-        loop_guard(&s, "nope", &me(), 10).err(),
+        loop_guard(&s, "nope", &me()).err(),
         Some(RunError::UnknownRun)
     );
     assert_eq!(
-        loop_admit(&s, "nope", &me(), 10, &budgets, "w"),
+        loop_admit(&s, "nope", &me(), &budgets, "w"),
         Err(RunError::UnknownRun)
     );
 
-    let renewed = Event::LeaseRenewed {
-        run: "r1".into(),
-        expires: 10 + LEASE_TTL,
-    };
     let started = Event::LoopStarted {
         run: "r1".into(),
         epoch: 2,
         budgets,
         worktree: "w".into(),
     };
-    let fresh = admit(&s, &me(), 10).unwrap();
-    assert_eq!(fresh, vec![started, renewed.clone()]);
+    let fresh = admit(&s, &me()).unwrap();
+    assert_eq!(fresh, vec![started]);
     for e in &fresh {
         s.apply(e).unwrap();
     }
-    assert_eq!(admit(&s, &me(), 10), Ok(vec![renewed]));
-    assert!(guarded(&s, &me(), 10).is_ok());
+    assert_eq!(admit(&s, &me()), Ok(vec![]));
+    assert!(guarded(&s, &me()).is_ok());
 
     run_mut(&mut s).loop_state.as_mut().unwrap().stopped = Some(StopReason::Cancelled);
-    assert_eq!(guarded(&s, &me(), 10), Err(RunError::NotActive));
+    assert_eq!(guarded(&s, &me()), Err(RunError::NotActive));
     run_mut(&mut s).status = R::Blocked;
-    assert_eq!(guarded(&s, &me(), 10), Err(RunError::NotActive));
-    assert_eq!(admit(&s, &me(), 10), Err(RunError::NotActive));
+    assert_eq!(guarded(&s, &me()), Err(RunError::NotActive));
+    assert_eq!(admit(&s, &me()), Err(RunError::NotActive));
 }
 
 #[test]
@@ -1175,7 +1146,7 @@ fn g8_admit_refuses_busy_worktree() {
     other.id = "r2".into();
     other.loop_state = None;
     s.runs.insert("r2".into(), other);
-    let admit = |s: &State, run: &str, wt: &str| loop_admit(s, run, &me(), 10, &budgets, wt);
+    let admit = |s: &State, run: &str, wt: &str| loop_admit(s, run, &me(), &budgets, wt);
     let started = |run: &str, wt: &str| Event::LoopStarted {
         run: run.into(),
         epoch: 2,

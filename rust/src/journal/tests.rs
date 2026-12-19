@@ -10,7 +10,7 @@ use crate::commands::Outcome;
 use crate::context::Stage;
 use crate::domain::sha256;
 use crate::evidence::Fingerprint;
-use crate::machine::{Approval, Caller, Live, Move, RunStatus, TicketStatus, decide};
+use crate::machine::{self, Approval, Caller, Live, Move, RunStatus, TicketStatus, decide};
 
 struct Fix {
     _state: TempDir,
@@ -54,7 +54,7 @@ fn started() -> Event {
         stage: "01-intake".into(),
         workflow: "wf".into(),
         owner: "o".into(),
-        expires: 100,
+        expires: None,
     }
 }
 
@@ -316,10 +316,11 @@ fn next_writer_truncates_torn_tail() {
     let f = fix();
     three(&f.journal);
     let good = fs::read(&f.journal.path).unwrap();
+    let before = f.journal.read().unwrap();
     let mut torn = good.clone();
     torn.extend_from_slice(b"{\"v\":1,\"seq\":4,\"su");
     fs::write(&f.journal.path, &torn).unwrap();
-    assert_eq!(f.journal.read().unwrap().runs["r"].lease.expires, 200);
+    assert_eq!(f.journal.read().unwrap(), before);
     assert_eq!(
         fs::read(&f.journal.path).unwrap(),
         torn,
@@ -382,4 +383,37 @@ fn inside_repo_refusal_creates_nothing() {
     let r = Journal::open(&outer.path().join("state"), "p", &[&nested]);
     assert_eq!(r.err(), Some(RunError::InsideRepo));
     assert!(!outer.path().join("state/p/journal.jsonl").exists());
+}
+
+#[test]
+fn legacy_expires_journal_replays() {
+    let f = fix();
+    let bodies = [
+        r#"[{"ticket_moved":{"ticket":"T","to":"ready"}}]"#,
+        r#"[{"run_started":{"run":"r","ticket":"T","stage":"01-intake","workflow":"wf","owner":"o","expires":100}}]"#,
+        r#"[{"lease_renewed":{"run":"r","expires":200}}]"#,
+        r#"[{"lease_taken":{"run":"r","owner":"b","epoch":2,"expires":300}}]"#,
+    ];
+    let lines: String = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, body)| {
+            format!(
+                "{{\"v\":1,\"seq\":{},\"sum\":\"{}\",\"body\":{body}}}\n",
+                i + 1,
+                sha256(body.as_bytes())
+            )
+        })
+        .collect();
+    fs::write(&f.journal.path, &lines).unwrap();
+    let state = f.journal.read().unwrap();
+    let lease = &state.runs["r"].lease;
+    assert_eq!((lease.owner.as_str(), lease.epoch), ("b", 2));
+    f.journal
+        .transact(|st| machine::take_lease(st, "r", "c"))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&f.journal.path).unwrap().lines().count(),
+        5
+    );
 }
