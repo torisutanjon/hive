@@ -719,9 +719,9 @@ mod tests {
         assert!(start.elapsed() >= timeout, "{:?}", start.elapsed());
     }
 
-    /// Over a real socket: the protocol cap and rmcp's `Host` allow list.
+    /// Over a real socket: protocol negotiation, auth and rmcp's `Host` allow list.
     #[test]
-    fn protocol_is_capped() {
+    fn protocol_2026_07_28_is_served() {
         let (_dir, _app, handler, developers, listener) = server();
         let port = listener.local_addr().unwrap().port();
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -739,8 +739,7 @@ mod tests {
                 .unwrap();
             write!(
                 stream,
-                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\n\
-                 Content-Type: application/json\r\n\
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
                  Accept: application/json, text/event-stream\r\n{headers}\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -751,32 +750,50 @@ mod tests {
             reply
         };
         let local = format!("127.0.0.1:{port}");
+        let auth = format!("Authorization: Bearer {TOKEN}\r\n");
 
         let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
-        let reply = post(&local, "", initialize);
+        // `initialize` cannot name 2026-07-28; that revision is offered by `server/discover`.
+        let reply = post(&local, &auth, initialize);
         assert!(
             reply.contains(r#""protocolVersion":"2025-11-25""#),
             "{reply}"
         );
+        for version in ["2025-11-25", "2025-06-18"] {
+            let reply = post(&local, &auth, &initialize.replace("2026-07-28", version));
+            assert!(
+                reply.contains(&format!(r#""protocolVersion":"{version}""#)),
+                "{reply}"
+            );
+        }
 
-        let per_request = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"t","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let discover = r#"{"jsonrpc":"2.0","id":4,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"t","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
         let reply = post(
             &local,
-            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n",
-            per_request,
+            &format!("{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\n"),
+            discover,
         );
-        assert!(!reply.contains("hive_read"), "{reply}");
-        assert!(reply.contains("-32022"), "{reply}");
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.contains(r#""supportedVersions""#), "{reply}");
+        assert!(reply.contains(r#""2026-07-28""#), "{reply}");
+
+        let per_request = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"t","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let listing = "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n";
+        let reply = post(&local, &format!("{auth}{listing}"), per_request);
+        assert!(reply.contains("hive_read"), "{reply}");
+
+        let reply = post(&local, listing, per_request);
+        assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
 
         // The header alone, without the per-request `_meta`.
         let reply = post(
             &local,
-            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n",
+            &format!("{auth}{listing}"),
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
         );
         assert!(!reply.contains("hive_read"), "{reply}");
 
-        let reply = post("evil.example", "", initialize);
+        let reply = post("evil.example", &auth, initialize);
         assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
     }
 
