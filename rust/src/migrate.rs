@@ -14,6 +14,7 @@ use crate::collab;
 use crate::context::{self, Diagnostic, RECORD_LIMIT};
 use crate::domain::{self, Author, DomainError};
 use crate::journal::private_dir;
+use crate::machine::RunStatus;
 use crate::onboard::SEED;
 use crate::storage::{ContextRepo, Git, StorageError};
 use crate::workflow::FRONT;
@@ -521,6 +522,60 @@ fn origin_tip(main: &Git, branch: &str) -> Result<Option<String>, DomainError> {
         .map(|(sha, _)| sha.into()))
 }
 
+#[derive(Deserialize)]
+struct RunFront {
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct TicketFront {
+    #[serde(default)]
+    active_run: Option<String>,
+}
+
+/// Run ids that are not complete or abandoned: in `files` and in the local run journal.
+pub(crate) fn open_runs(site: &Site, files: &[Tracked]) -> Result<Vec<String>, DomainError> {
+    let mut ids = Vec::new();
+    for t in files {
+        match (
+            t.path.split('/').collect::<Vec<_>>().as_slice(),
+            record_shelf(&t.path),
+        ) {
+            (["runs", id, "run.md"], _) => match context::meta_of::<RunFront>(&t.path, &t.bytes) {
+                Ok(run) if matches!(run.status.as_str(), "active" | "blocked") => {
+                    ids.push(id.to_string())
+                }
+                Ok(_) => {}
+                Err(_) => ids.push(format!("{id} (unreadable run.md)")),
+            },
+            (_, Some("tickets")) => ids.extend(
+                context::meta_of::<TicketFront>(&t.path, &t.bytes)
+                    .ok()
+                    .and_then(|f| f.active_run)
+                    .filter(|run| !run.is_empty()),
+            ),
+            _ => {}
+        }
+    }
+    let file = site.state_dir.join(site.project_id).join("journal.jsonl");
+    if file.exists() {
+        let journal = crate::journal::Journal::open(site.state_dir, site.project_id, &[site.ctx])
+            .map_err(|_| DomainError::Internal)?;
+        let state = journal.read().map_err(|_| DomainError::Internal)?;
+        ids.extend(
+            state
+                .runs
+                .values()
+                .filter(|r| matches!(r.status, RunStatus::Active | RunStatus::Blocked))
+                .map(|r| r.id.clone()),
+        );
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
 fn dry_run(site: &Site) -> Result<Plan, DomainError> {
     let main = git(site, site.ctx);
     let repo = ContextRepo::new(git(site, site.ctx))?;
@@ -534,6 +589,7 @@ fn dry_run(site: &Site) -> Result<Plan, DomainError> {
     let out = transform(&files, version);
     let mut p = plan(&files, &source, version, &out);
     p.behind_origin = behind_origin;
+    p.open_runs = open_runs(site, &files)?;
     unstage_all(&main);
     let found = stage(site, &main, &source, &out).map(|st| validate_stage(&st));
     unstage_all(&main);
@@ -550,6 +606,11 @@ fn dry_run(site: &Site) -> Result<Plan, DomainError> {
             .iter()
             .filter(|r| r.disposition == "removed" && r.reason.starts_with("credential"))
             .map(|r| format!("rotate {}: it stays in history", r.path)),
+    );
+    actions.extend(
+        p.open_runs
+            .iter()
+            .map(|id| format!("complete or abandon run {id}")),
     );
     if behind_origin {
         actions.push("pull or push first".into());
@@ -693,6 +754,13 @@ fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
         }
     }
     let files = tree_files(&main, "HEAD")?;
+    let runs = open_runs(site, &files)?;
+    if !runs.is_empty() {
+        return Err(domain::context(&format!(
+            "open runs block migration: {}; complete or abandon them first",
+            runs.join(", ")
+        )));
+    }
     let out = transform(&files, version);
     let mut p = plan(&files, &source, version, &out);
     if p.plan_id != approved {
@@ -861,7 +929,8 @@ fn status(site: &Site) -> Result<Status, DomainError> {
     let repo = ContextRepo::new(git(site, site.ctx))?;
     let head = repo.head()?;
     let version = source_version(&main, "HEAD")?;
-    let out = transform(&tree_files(&main, "HEAD")?, version);
+    let files = tree_files(&main, "HEAD")?;
+    let out = transform(&files, version);
     let mixed = version == 2 && !(out.writes.is_empty() && out.removes.is_empty());
     // A mixed tip fails validation until apply repairs it, so validate only a whole one.
     // ponytail: validates the working tree, not HEAD; status must not stage.
@@ -882,7 +951,7 @@ fn status(site: &Site) -> Result<Status, DomainError> {
         false => None,
     };
     let leftover_stage = !stages(&main).is_empty();
-    let open_runs: Vec<String> = Vec::new(); // G5
+    let open_runs = open_runs(site, &files)?;
 
     let merged = |j: &Journal| {
         j.commit.as_deref().is_some_and(|c| {

@@ -2416,3 +2416,32 @@ fn mig_g4_published_but_unrecorded_converges() {
     no_stage(&f);
     assert_eq!(mig_status(&f, &state)["pending"], serde_json::json!([]));
 }
+
+#[test] // HIVE-033 ticket-level red test (G5 goal test)
+fn mig_g5_open_runs_block_apply_until_abandoned() {
+    let team = Team::new();
+    let before = tree(&team.state);
+    let refused = fails(team.hive(&["migrate", "--apply", "--approve", "0000000000000000"]));
+    assert!(
+        refused.contains("open runs block migration: t-1-r1"),
+        "{refused}"
+    );
+    assert_eq!(tree(&team.state), before, "refused apply changed state");
+
+    let plan = mig_json(team.hive(&["migrate", "--dry-run"]));
+    assert_eq!(plan["open_runs"], serde_json::json!(["t-1-r1"]), "{plan}");
+    let status = mig_json(team.hive(&["migrate", "--status"]));
+    assert_eq!(
+        status["open_runs"],
+        serde_json::json!(["t-1-r1"]),
+        "{status}"
+    );
+    assert!(
+        pending_has(&status, "open runs block migration"),
+        "{status}"
+    );
+
+    ok(team.hive(&["run", "abandon", "t-1-r1", "--rev", "0", "--epoch", "1"]));
+    let plan = mig_json(team.hive(&["migrate", "--dry-run"]));
+    assert_eq!(plan["open_runs"], serde_json::json!([]), "{plan}");
+}

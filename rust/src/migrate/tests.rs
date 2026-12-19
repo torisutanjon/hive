@@ -309,3 +309,66 @@ fn mig_g3_pushes_are_plain() {
         assert!(!forced, "{:?}", String::from_utf8_lossy(arg));
     }
 }
+
+#[test]
+fn mig_g5_run_records_block_and_are_not_replayed() {
+    let s = shared();
+    let run_md = "---\nstatus: active\n---\n# Run\n";
+    put(&s.local, "runs/r1/run.md", run_md);
+    put(
+        &s.local,
+        "tickets/T-2.md",
+        "---\ntitle: \"t\"\nstatus: todo\nactive_run: \"r2\"\n---\n",
+    );
+    commit(&s.local);
+    git_bytes(&s.local, &["push", "-q", "origin", "main"]);
+    let state = s.tmp.path().join("state");
+    let author = Author {
+        name: "Ann".into(),
+        email: "ann@example.com".into(),
+    };
+    let site = Site {
+        git: real_git().into(),
+        ctx: &s.local,
+        state_dir: &state,
+        project_id: "8caa9d62-963a-4d9b-8f13-16b7f10c7b80",
+        branch: "main",
+        author: &author,
+    };
+    let plan = run(&site, Mode::DryRun).unwrap();
+    assert_eq!(plan["open_runs"], serde_json::json!(["r1", "r2"]), "{plan}");
+    assert_eq!(
+        run(&site, Mode::Status).unwrap()["open_runs"],
+        serde_json::json!(["r1", "r2"])
+    );
+    let blocked = run(&site, Mode::Apply(plan["plan_id"].as_str().unwrap().into())).unwrap_err();
+    assert!(
+        blocked
+            .to_string()
+            .contains("open runs block migration: r1, r2"),
+        "{blocked}"
+    );
+
+    put(
+        &s.local,
+        "runs/r1/run.md",
+        "---\nstatus: complete\n---\n# Run\n",
+    );
+    put(
+        &s.local,
+        "tickets/T-2.md",
+        "---\ntitle: \"t\"\nstatus: todo\n---\n",
+    );
+    commit(&s.local);
+    git_bytes(&s.local, &["push", "-q", "origin", "main"]);
+    let plan = run(&site, Mode::DryRun).unwrap();
+    assert_eq!(plan["open_runs"], serde_json::json!([]), "{plan}");
+    let published = run(&site, Mode::Apply(plan["plan_id"].as_str().unwrap().into())).unwrap();
+    let commit_sha = published["commit"].as_str().unwrap();
+    let kept = git_bytes(&s.local, &["show", &format!("{commit_sha}:runs/r1/run.md")]);
+    assert_eq!(kept, "---\nstatus: complete\n---\n# Run\n".as_bytes());
+    assert_eq!(
+        run(&site, Mode::Status).unwrap()["open_runs"],
+        serde_json::json!([])
+    );
+}
