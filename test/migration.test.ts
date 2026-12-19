@@ -162,3 +162,58 @@ describe('citations', () => {
     expect(bad).toEqual([]);
   });
 });
+
+describe('benchmarks', () => {
+  interface Stat {
+    unit: string;
+    n: number;
+    median: number;
+    p95: number;
+  }
+  interface Results {
+    v1_commit: string;
+    v2_commit: string;
+    env: { cpu?: string; os?: string };
+    fixture_seed_commit: string;
+    metrics: Record<string, Record<string, Stat | undefined> | undefined>;
+  }
+  const METRICS = ['cli_cold', 'cli_warm', 'mcp_init', 'context_lookup', 'mutation', 'hook_allow', 'hook_deny', 'idle_rss', 'peak_rss', 'idle_cpu', 'binary_size', 'installed_size'];
+  const results = (): Results => JSON.parse(read('migration/bench/results.json')) as Results;
+  const stat = (version: string, m: string): Stat => {
+    const s = results().metrics[version]?.[m];
+    expect(s, `${version}.${m}`).toBeDefined();
+    return s as Stat;
+  };
+
+  it('results name both commits, the machine and the fixture', () => {
+    const r = results();
+    for (const id of [r.v1_commit, r.v2_commit, r.fixture_seed_commit]) expect(id).toMatch(/^[0-9a-f]{40}$/);
+    expect(r.env.cpu).toBeTruthy();
+    expect(r.env.os).toBeTruthy();
+  });
+
+  it('has every metric for both versions', () => {
+    for (const version of ['v1', 'v2']) {
+      for (const m of METRICS) {
+        const s = stat(version, m);
+        expect(s.n, `${version}.${m}`).toBeGreaterThan(0);
+        expect(Number.isFinite(s.median) && Number.isFinite(s.p95), `${version}.${m}`).toBe(true);
+        if (m.endsWith('_size')) expect(s.median, `${version}.${m}`).toBe(s.p95);
+      }
+    }
+  });
+
+  it('report rows match results and flag medians over 20%', () => {
+    const report = read('migration/benchmarks.md');
+    const block = /<!-- bench:start -->([\s\S]*?)<!-- bench:end -->/.exec(report)?.[1] ?? '';
+    for (const m of METRICS) {
+      const a = stat('v1', m);
+      const b = stat('v2', m);
+      const flag = b.median > 1.2 * a.median ? 'over 20%' : 'ok';
+      const rows = block.split('\n').filter((l) => l.startsWith(`| ${m} |`));
+      expect(rows, m).toEqual([`| ${m} | ${a.median} | ${a.p95} | ${b.median} | ${b.p95} | ${flag} |`]);
+    }
+    expect(report).toContain(results().v1_commit);
+    expect(report).toContain(results().v2_commit);
+  });
+});
