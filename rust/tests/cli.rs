@@ -1790,3 +1790,172 @@ fn claim_writes_nothing_when_the_holder_changed_at_the_prompt() {
     assert!(seen.contains("the run holder changed"), "{seen}");
     assert_eq!(team.origin(&["rev-parse", "main"]), tip);
 }
+
+const V1_EXTRAS: [(&str, &str); 5] = [
+    (".obsidian/workspace.json", "{}\n"),
+    ("sessions/agent.log", "agent log line\n"),
+    (".env", "FAKE_TOKEN=not-a-real-secret\n"),
+    ("keys/deploy.pem", "not a real key\n"),
+    ("notes/nested/idea.md", "# Idea\n"),
+];
+
+/// The v1 fixture plus generated log, cache, credential and unknown files, pushed to origin.
+/// The app repo has a schema-2 manifest: an unmigrated context with a manifest still writes.
+fn v1_fixture() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    let v1 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/migrate/v1");
+    copy_tree(&v1, &f.context);
+    for (rel, text) in V1_EXTRAS {
+        put(&f.context.join(rel), text);
+    }
+    commit_all(&f, &f.context);
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+    let state = state(&f);
+    (f, state)
+}
+
+type MigSnapshot = (
+    String,
+    String,
+    String,
+    String,
+    BTreeMap<PathBuf, (Vec<u8>, u32)>,
+);
+
+/// Refs (context and origin), worktree status, index and the whole state dir.
+fn mig_snapshot(f: &Fixture, state: &Path) -> MigSnapshot {
+    let origin = f.tmp.path().join("origin.git");
+    let files = if state.exists() {
+        tree(state)
+    } else {
+        BTreeMap::new()
+    };
+    (
+        f.git(&f.context, &["for-each-ref"]),
+        f.git(&origin, &["for-each-ref"]),
+        f.git(&f.context, &["status", "--porcelain", "-uall"]),
+        f.git(&f.context, &["ls-files", "-s"]),
+        files,
+    )
+}
+
+fn mig_json(out: Output) -> serde_json::Value {
+    serde_json::from_str(&ok(out)).expect("json report")
+}
+
+fn disposition<'a>(plan: &'a serde_json::Value, path: &str) -> &'a serde_json::Value {
+    plan["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .find(|r| r["path"] == path)
+        .unwrap_or_else(|| panic!("no record for {path}: {plan}"))
+}
+
+#[test] // HIVE-033 ticket-level red test (G1 goal test)
+fn mig_g1_dry_run_plans_v1_and_refuses_unsupported_versions() {
+    let (f, state) = v1_fixture();
+    let before = mig_snapshot(&f, &state);
+
+    let plan = mig_json(with_state(&f, &["migrate", "--dry-run"], "", &state));
+    assert_eq!(plan["source_version"], 1, "{plan}");
+    assert_eq!(plan["target_version"], 2, "{plan}");
+    assert_eq!(
+        plan["source_commit"],
+        f.git(&f.context, &["rev-parse", "HEAD"]).as_str()
+    );
+    let id = plan["plan_id"].as_str().expect("plan_id").to_owned();
+    assert!(
+        id.len() == 16
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{id}"
+    );
+    assert_eq!(plan["behind_origin"], false);
+    assert_eq!(
+        plan["counts"],
+        serde_json::json!({"decisions": 2, "specs": 1, "tickets": 3})
+    );
+    assert_eq!(plan["conflicts"], serde_json::json!([]));
+    let changed: Vec<&str> = plan["changed"]
+        .as_array()
+        .expect("changed")
+        .iter()
+        .filter_map(|p| p.as_str())
+        .collect();
+    for path in [
+        "schema.json",
+        "AGENTS.md",
+        "tickets/HIVE-001.md",
+        "decisions/0002-keep-v1-statuses.md",
+        ".env",
+    ] {
+        assert!(changed.contains(&path), "{path}: {changed:?}");
+    }
+    for path in [
+        "project.md",
+        "claims/rollbar-7.md",
+        "workflow/start.md",
+        "tickets/README.md",
+    ] {
+        assert!(!changed.contains(&path), "{path}: {changed:?}");
+    }
+    for (path, kind) in [
+        (".env", "removed"),
+        ("keys/deploy.pem", "removed"),
+        ("sessions/agent.log", "removed"),
+        (".obsidian/workspace.json", "removed"),
+        ("notes/nested/idea.md", "kept"),
+    ] {
+        assert_eq!(disposition(&plan, path)["disposition"], kind, "{path}");
+    }
+    let reason = disposition(&plan, ".env")["reason"]
+        .as_str()
+        .expect("reason");
+    assert!(reason.contains("rotate"), "{reason}");
+    assert_eq!(
+        mig_snapshot(&f, &state),
+        before,
+        "dry run changed something"
+    );
+
+    // Conflicting modes are clap errors; apply without approval refuses.
+    let both = run(f.command(&["migrate", "--dry-run", "--status"]), "");
+    assert_eq!(both.status.code(), Some(2), "{both:?}");
+    let refused = fails(with_state(&f, &["migrate", "--apply"], "", &state));
+    assert!(refused.contains("--approve"), "{refused}");
+    assert_eq!(mig_snapshot(&f, &state), before);
+
+    // An unsupported source marker refuses before any write.
+    put(&f.context.join("schema.json"), "{\"schema_version\":3}\n");
+    commit_all(&f, &f.context);
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+    let before = mig_snapshot(&f, &state);
+    for args in [
+        &["migrate", "--dry-run"][..],
+        &["migrate", "--apply", "--approve", &id],
+    ] {
+        let refused = fails(with_state(&f, args, "", &state));
+        assert!(
+            refused.contains("schema.json: unsupported context schema"),
+            "{refused}"
+        );
+        assert_eq!(mig_snapshot(&f, &state), before, "{args:?}");
+    }
+
+    // An unsupported target (the manifest's schema_version) refuses the same way.
+    f.manifest(&MANIFEST.replace("schema_version: 2", "schema_version: 3"));
+    let refused = fails(with_state(
+        &f,
+        &["migrate", "--apply", "--approve", &id],
+        "",
+        &state,
+    ));
+    assert!(
+        refused.contains("schema_version 3 is not supported"),
+        "{refused}"
+    );
+    assert_eq!(mig_snapshot(&f, &state), before);
+}

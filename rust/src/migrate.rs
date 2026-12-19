@@ -1,0 +1,553 @@
+//! `hive migrate` (HIVE-033): context schema 1 → 2 as one commit on a review branch.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::collab;
+use crate::context::{self, Diagnostic, RECORD_LIMIT};
+use crate::domain::{self, Author, DomainError};
+use crate::onboard::SEED;
+use crate::storage::{ContextRepo, Git, StorageError};
+use crate::workflow::FRONT;
+
+#[allow(dead_code)] // apply (G3) and rollback (G6) read the plan ids
+pub enum Mode {
+    DryRun,
+    Status,
+    Apply(String),
+    Rollback(String),
+}
+
+#[allow(dead_code)] // apply (G3) and status (G4) read the rest
+pub struct Site<'a> {
+    pub git: OsString, // "git"; tests inject a wrapper
+    pub ctx: &'a Path,
+    pub state_dir: &'a Path,
+    pub project_id: &'a str,
+    pub branch: &'a str, // manifest context.branch
+    pub author: &'a Author,
+}
+
+pub(crate) const UNSUPPORTED: &str = "schema.json: unsupported context schema";
+const RECORD_SHELVES: [&str; 3] = ["tickets", "decisions", "specs"];
+const KNOWN_DIRS: [&str; 14] = [
+    "tickets",
+    "decisions",
+    "specs",
+    "sessions",
+    "claims",
+    "workflow",
+    "runs",
+    "ops",
+    "policy",
+    "workflows",
+    "commands",
+    "skills",
+    "context",
+    "hooks",
+];
+const KNOWN_FILES: [&str; 3] = ["project.md", "schema.json", "AGENTS.md"];
+pub(crate) const STAGE_PREFIX: &str = "hive-migrate-";
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Tracked {
+    pub path: String,
+    pub mode: String,
+    pub bytes: Vec<u8>,
+}
+
+/// disposition ∈ "kept" | "removed" | "unresolved"
+#[derive(Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Disposition {
+    pub path: String,
+    pub disposition: &'static str,
+    pub reason: String,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Outcome {
+    pub writes: BTreeMap<String, Vec<u8>>,
+    pub removes: BTreeSet<String>,
+    pub records: Vec<Disposition>,
+    pub conflicts: Vec<String>,
+    pub counts: BTreeMap<String, usize>, // all three shelves present, 0 if empty
+}
+
+#[derive(Serialize, Default, Debug)]
+pub struct Plan {
+    pub source_version: u32,
+    pub target_version: u32,
+    pub source_commit: String,
+    pub source_digest: String,
+    pub target_digest: String,
+    pub plan_id: String,
+    pub behind_origin: bool,
+    pub changed: Vec<String>,
+    pub counts: BTreeMap<String, usize>,
+    pub conflicts: Vec<String>,
+    pub records: Vec<Disposition>,
+    pub open_runs: Vec<String>,
+    pub required_actions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    schema_version: u32,
+}
+
+#[derive(Deserialize, Default)]
+struct Front {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+/// JSON report for the CLI.
+pub fn run(site: &Site, mode: Mode) -> Result<serde_json::Value, DomainError> {
+    let plan = match mode {
+        Mode::DryRun => dry_run(site)?,
+        Mode::Apply(_) => {
+            // An unsupported source refuses before anything else.
+            source_version(&git(site, site.ctx), "HEAD")?;
+            return Err(domain::context("not implemented yet"));
+        }
+        Mode::Status | Mode::Rollback(_) => return Err(domain::context("not implemented yet")),
+    };
+    serde_json::to_value(plan).map_err(|_| DomainError::Internal)
+}
+
+fn git(site: &Site, root: &Path) -> Git {
+    Git {
+        program: site.git.clone(),
+        root: root.into(),
+    }
+}
+
+/// 1 = no schema.json at `rev`; 2 = exactly {"schema_version":2}; anything else is UNSUPPORTED.
+pub(crate) fn source_version(git: &Git, rev: &str) -> Result<u32, DomainError> {
+    let unsupported = || domain::context(UNSUPPORTED);
+    let entry = git.output(&["ls-tree", rev, "--", "schema.json"])?;
+    if entry.is_empty() {
+        return Ok(1);
+    }
+    let sha = entry
+        .strip_prefix("100644 blob ")
+        .and_then(|rest| rest.split_once('\t'))
+        .ok_or_else(unsupported)?
+        .0;
+    let bytes = git.output_bytes(&["cat-file", "blob", sha])?;
+    // serde also reads a struct from a positional array.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(unsupported());
+    }
+    match serde_json::from_slice::<Marker>(&bytes) {
+        Ok(Marker { schema_version: 2 }) => Ok(2),
+        _ => Err(unsupported()),
+    }
+}
+
+/// Every tracked file at `rev`. Submodule entries carry their object id as bytes.
+pub(crate) fn tree_files(git: &Git, rev: &str) -> Result<Vec<Tracked>, DomainError> {
+    let listing = git.output_bytes(&["ls-tree", "-r", "-z", "--full-tree", rev])?;
+    let mut files = Vec::new();
+    for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = std::str::from_utf8(entry)
+            .map_err(|_| domain::context("non-UTF-8 path in context repo"))?;
+        let (meta, path) = entry.split_once('\t').ok_or(DomainError::Internal)?;
+        let mut meta = meta.split(' ');
+        let (Some(mode), Some(kind), Some(sha)) = (meta.next(), meta.next(), meta.next()) else {
+            return Err(DomainError::Internal);
+        };
+        // ponytail: one cat-file per file; switch to `cat-file --batch` if contexts grow past ~10k files
+        let bytes = match kind {
+            "blob" => git.output_bytes(&["cat-file", "blob", sha])?,
+            _ => sha.as_bytes().to_vec(),
+        };
+        files.push(Tracked {
+            path: path.into(),
+            mode: mode.into(),
+            bytes,
+        });
+    }
+    Ok(files)
+}
+
+/// `context::bundle_digest` over (path, bytes) of `files`.
+pub(crate) fn digest(files: &[Tracked]) -> String {
+    let snapshot: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .map(|t| (t.path.clone(), t.bytes.clone()))
+        .collect();
+    context::bundle_digest(&snapshot)
+}
+
+/// First 16 hex chars of sha256("hive-migrate-v1\0" src "\0" source_digest "\0" target_digest).
+pub(crate) fn plan_id(source: &str, source_digest: &str, target_digest: &str) -> String {
+    let input = format!("hive-migrate-v1\0{source}\0{source_digest}\0{target_digest}");
+    let mut id = domain::sha256(input.as_bytes());
+    id.truncate(16);
+    id
+}
+
+/// Removed from the target: Some("log or cache") | Some("credential: still in history, rotate").
+fn excluded(path: &str) -> Option<&'static str> {
+    let path = path.to_ascii_lowercase();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let cached = path
+        .split('/')
+        .any(|s| [".obsidian", ".cache", "node_modules", ".trash"].contains(&s));
+    if cached || name.ends_with(".log") || name == ".ds_store" {
+        return Some("log or cache");
+    }
+    let secret = [".env", "id_rsa", "id_ed25519", "id_ecdsa"]
+        .iter()
+        .any(|p| name.starts_with(p))
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || [".npmrc", ".netrc", "credentials.json"].contains(&name);
+    secret.then_some("credential: still in history, rotate")
+}
+
+/// Some(shelf) for a top-level `<shelf>/<name>.md` in RECORD_SHELVES, excluding README.md and INDEX.md
+/// (ASCII case-insensitive), with the same `.ends_with(".md")` test as `context::records`.
+fn record_shelf(path: &str) -> Option<&'static str> {
+    let (dir, name) = path.split_once('/')?;
+    let record = !name.contains('/')
+        && name.ends_with(".md")
+        && !name.eq_ignore_ascii_case("README.md")
+        && !name.eq_ignore_ascii_case("INDEX.md");
+    RECORD_SHELVES.into_iter().find(|s| record && *s == dir)
+}
+
+/// Front matter added to a record: Ok(None) = already v2.
+fn convert_record(shelf: &str, t: &Tracked) -> Result<Option<Vec<u8>>, String> {
+    if t.bytes.len() as u64 > RECORD_LIMIT {
+        return Err(format!("record exceeds {RECORD_LIMIT} bytes"));
+    }
+    let text = std::str::from_utf8(&t.bytes).map_err(|_| "not UTF-8")?;
+    if text.contains('\r') {
+        return Err("CRLF line endings".into());
+    }
+    let name = t.path.rsplit('/').next().unwrap_or_default();
+    let stem = name.strip_suffix(".md").unwrap_or(name);
+    let caps = Regex::new(FRONT)
+        .map_err(|_| "internal error")?
+        .captures(text);
+    let had_front = caps.is_some();
+    let (front, body) = match caps {
+        Some(caps) => (
+            context::meta_of::<Front>(&t.path, &t.bytes).map_err(|e| e.to_string())?,
+            caps.get(2).map_or("", |m| m.as_str()),
+        ),
+        None if shelf == "tickets" => return Err("missing frontmatter".into()),
+        None => (Front::default(), text),
+    };
+    let filled = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let title = front
+        .title
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            body.lines()
+                .find_map(|l| l.strip_prefix("# "))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| stem.into());
+    let status = if shelf == "tickets" { "todo" } else { "active" };
+    let mut sets = Vec::new();
+    for (key, current, value) in [
+        ("id", &front.id, stem),
+        ("title", &front.title, title.as_str()),
+        ("summary", &front.summary, title.as_str()),
+        ("status", &front.status, status),
+    ] {
+        if !filled(current) {
+            sets.push((
+                key,
+                serde_json::to_string(value).map_err(|e| e.to_string())?,
+            ));
+        }
+    }
+    if sets.is_empty() {
+        return Ok(None);
+    }
+    if had_front {
+        return collab::set_front(&t.path, text, &sets)
+            .map(Some)
+            .map_err(|e| e.to_string());
+    }
+    let lines: Vec<String> = sets.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    Ok(Some(
+        format!("---\n{}\n---\n{text}", lines.join("\n")).into_bytes(),
+    ))
+}
+
+/// Pure. `version` 1 also adds `onboard::SEED` (schema.json included).
+pub(crate) fn transform(files: &[Tracked], version: u32) -> Outcome {
+    let mut out = Outcome {
+        counts: RECORD_SHELVES.iter().map(|s| ((*s).into(), 0)).collect(),
+        ..Outcome::default()
+    };
+    let note = |path: &str, disposition, reason: String| Disposition {
+        path: path.into(),
+        disposition,
+        reason,
+    };
+    for t in files {
+        if let Some(reason) = excluded(&t.path) {
+            out.removes.insert(t.path.clone());
+            out.records.push(note(&t.path, "removed", reason.into()));
+            continue;
+        }
+        if let Some(shelf) = record_shelf(&t.path) {
+            *out.counts.entry(shelf.into()).or_default() += 1;
+            let converted = match t.mode.as_str() {
+                "120000" => Err("symlink".into()),
+                _ => convert_record(shelf, t),
+            };
+            match converted {
+                Ok(Some(bytes)) => {
+                    out.writes.insert(t.path.clone(), bytes);
+                }
+                Ok(None) => {}
+                Err(reason) => out.records.push(note(&t.path, "unresolved", reason)),
+            }
+            continue;
+        }
+        let indexed = match t.path.split_once('/') {
+            None => KNOWN_FILES.contains(&t.path.as_str()),
+            Some((dir, rest)) if RECORD_SHELVES.contains(&dir) => {
+                rest.eq_ignore_ascii_case("README.md")
+            }
+            Some((dir, _)) => KNOWN_DIRS.contains(&dir),
+        };
+        if !indexed {
+            out.records
+                .push(note(&t.path, "kept", "not indexed".into()));
+        }
+    }
+    let under = |path: &str, dir: &str| {
+        path.strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    for (path, bytes) in SEED.iter().filter(|_| version == 1) {
+        let taken = files
+            .iter()
+            .any(|t| t.path == *path || under(&t.path, path) || under(path, &t.path));
+        if taken {
+            out.conflicts.push((*path).into());
+            continue;
+        }
+        out.writes.insert((*path).into(), bytes.to_vec());
+    }
+    out.records.sort();
+    out.records.dedup();
+    out
+}
+
+/// `files` with `out` applied (removes dropped, writes added or replaced), sorted by path.
+pub(crate) fn target_files(files: &[Tracked], out: &Outcome) -> Vec<Tracked> {
+    let mut target: BTreeMap<&str, Tracked> = files
+        .iter()
+        .filter(|t| !out.removes.contains(&t.path))
+        .map(|t| (t.path.as_str(), t.clone()))
+        .collect();
+    for (path, bytes) in &out.writes {
+        let mode = target
+            .get(path.as_str())
+            .map_or_else(|| "100644".into(), |t| t.mode.clone());
+        target.insert(
+            path,
+            Tracked {
+                path: path.clone(),
+                mode,
+                bytes: bytes.clone(),
+            },
+        );
+    }
+    target.into_values().collect()
+}
+
+#[allow(dead_code)] // apply (G3) commits through `git`
+pub(crate) struct Stage {
+    pub root: PathBuf,
+    pub repo: ContextRepo,
+    pub git: Git,
+}
+
+/// Removes every worktree whose base name starts STAGE_PREFIX, then prunes. Errors ignored.
+pub(crate) fn unstage_all(main: &Git) {
+    let list = main
+        .output(&["worktree", "list", "--porcelain"])
+        .unwrap_or_default();
+    let staged = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .filter(|path| {
+            Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(STAGE_PREFIX))
+        });
+    for path in staged {
+        let _ = main.call(&["worktree", "remove", "--force", path]);
+    }
+    let _ = main.call(&["worktree", "prune"]);
+}
+
+/// Detached worktree at `source` in temp_dir, with `out` applied and `git add -A` done.
+fn stage(site: &Site, main: &Git, source: &str, out: &Outcome) -> Result<Stage, DomainError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| DomainError::Internal)?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("{STAGE_PREFIX}{}-{nanos}", std::process::id()));
+    let dir = root.to_str().ok_or(DomainError::Internal)?;
+    main.output(&["worktree", "add", "-q", "--detach", dir, source])?;
+    let git_in_stage = git(site, &root);
+    let repo = ContextRepo::new(git(site, &root))?;
+    for path in &out.removes {
+        git_in_stage.output(&["rm", "-q", "--", path])?;
+    }
+    for (path, bytes) in &out.writes {
+        let (abs, _) = repo.resolve_for_write(Path::new(path))?;
+        let parent = abs.parent().ok_or(DomainError::Internal)?;
+        std::fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
+        std::fs::write(&abs, bytes).map_err(|_| DomainError::Internal)?;
+    }
+    git_in_stage.output(&["add", "-A"])?;
+    Ok(Stage {
+        root,
+        repo,
+        git: git_in_stage,
+    })
+}
+
+/// `context::validate` on the stage → unresolved dispositions keyed by each diagnostic's path.
+fn validate_stage(stage: &Stage) -> Vec<Disposition> {
+    let Err(diagnostics) = context::validate(&stage.repo) else {
+        return Vec::new();
+    };
+    let note = |path, reason| Disposition {
+        path,
+        disposition: "unresolved",
+        reason,
+    };
+    let mut found = Vec::new();
+    for diagnostic in diagnostics {
+        match diagnostic {
+            Diagnostic::Unresolved { from, field, to } => {
+                found.push(note(from, format!("unresolved {field}: {to}")));
+            }
+            Diagnostic::SelfLoop { path } => found.push(note(path, "requires itself".into())),
+            Diagnostic::Cycle { paths } => found.extend(
+                paths
+                    .into_iter()
+                    .map(|path| note(path, "dependency cycle".into())),
+            ),
+            Diagnostic::ShadowedIndex { path } => {
+                found.push(note(path, "shadows the generated catalog".into()));
+            }
+            Diagnostic::Invalid { path, message } => found.push(note(path, message)),
+        }
+    }
+    found
+}
+
+/// Shared by dry-run and apply: plan fields for `source`, plus the outcome. No staging.
+fn plan(files: &[Tracked], source: &str, version: u32, out: &Outcome) -> Plan {
+    let source_digest = digest(files);
+    let target_digest = digest(&target_files(files, out));
+    let changed: BTreeSet<&String> = out.writes.keys().chain(&out.removes).collect();
+    Plan {
+        source_version: version,
+        target_version: 2,
+        source_commit: source.into(),
+        plan_id: plan_id(source, &source_digest, &target_digest),
+        source_digest,
+        target_digest,
+        changed: changed.into_iter().cloned().collect(),
+        counts: out.counts.clone(),
+        conflicts: out.conflicts.clone(),
+        records: out.records.clone(),
+        ..Plan::default()
+    }
+}
+
+fn origin_url(main: &Git) -> bool {
+    main.call(&["config", "--get", "remote.origin.url"])
+        .is_ok_and(|o| o.status.success())
+}
+
+fn origin_tip(main: &Git, branch: &str) -> Result<Option<String>, DomainError> {
+    let name = format!("refs/heads/{branch}");
+    let refs = main
+        .output(&["ls-remote", "origin", &name])
+        .map_err(|_| StorageError::Unreachable)?;
+    Ok(refs
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .find(|(_, found)| *found == name)
+        .map(|(sha, _)| sha.into()))
+}
+
+fn dry_run(site: &Site) -> Result<Plan, DomainError> {
+    let main = git(site, site.ctx);
+    let repo = ContextRepo::new(git(site, site.ctx))?;
+    let _lock = repo.lock()?;
+    repo.check_clean()?;
+    let source = repo.head()?;
+    let version = source_version(&main, "HEAD")?;
+    let behind_origin =
+        origin_url(&main) && origin_tip(&main, site.branch)?.as_deref() != Some(&source);
+    let files = tree_files(&main, "HEAD")?;
+    let out = transform(&files, version);
+    let mut p = plan(&files, &source, version, &out);
+    p.behind_origin = behind_origin;
+    unstage_all(&main);
+    let found = stage(site, &main, &source, &out).map(|st| validate_stage(&st));
+    unstage_all(&main);
+    p.records.extend(found?);
+    p.records.sort();
+    p.records.dedup();
+
+    let mut actions = Vec::new();
+    if !p.conflicts.is_empty() || p.records.iter().any(|r| r.disposition == "unresolved") {
+        actions.push("resolve the unresolved records".into());
+    }
+    actions.extend(
+        p.records
+            .iter()
+            .filter(|r| r.disposition == "removed" && r.reason.starts_with("credential"))
+            .map(|r| format!("rotate {}: it stays in history", r.path)),
+    );
+    if behind_origin {
+        actions.push("pull or push first".into());
+    }
+    actions.push("after merge: run hive setup on every machine to approve the new bundle".into());
+    p.required_actions = actions;
+    Ok(p)
+}
+
+#[cfg(test)]
+mod tests;

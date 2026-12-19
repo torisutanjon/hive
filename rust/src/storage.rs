@@ -660,7 +660,7 @@ impl ContextRepo {
     }
 
     /// Excludes other `hive` processes (and threads) from this repo.
-    fn lock(&self) -> Result<File, StorageError> {
+    pub(crate) fn lock(&self) -> Result<File, StorageError> {
         let path = self.git.output(&["rev-parse", "--git-path", "hive.lock"])?;
         let file = File::options()
             .write(true)
@@ -672,7 +672,7 @@ impl ContextRepo {
         Ok(file)
     }
 
-    fn check_clean(&self) -> Result<(), StorageError> {
+    pub(crate) fn check_clean(&self) -> Result<(), StorageError> {
         // First, so `pull` below never runs `rebase --abort` on someone else's rebase.
         for state in ["rebase-merge", "rebase-apply"] {
             let path = self.git.output(&["rev-parse", "--git-path", state])?;
