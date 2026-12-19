@@ -19,7 +19,6 @@ use crate::onboard::SEED;
 use crate::storage::{ContextRepo, Git, StorageError};
 use crate::workflow::FRONT;
 
-#[allow(dead_code)] // rollback (G6) reads its plan id
 pub enum Mode {
     DryRun,
     Status,
@@ -130,7 +129,7 @@ pub fn run(site: &Site, mode: Mode) -> Result<serde_json::Value, DomainError> {
         Mode::DryRun => serde_json::to_value(dry_run(site)?),
         Mode::Status => serde_json::to_value(status(site)?),
         Mode::Apply(approved) => serde_json::to_value(apply(site, &approved)?),
-        Mode::Rollback(_) => return Err(domain::context("not implemented yet")),
+        Mode::Rollback(approved) => serde_json::to_value(rollback(site, &approved)?),
     };
     report.map_err(|_| DomainError::Internal)
 }
@@ -729,6 +728,15 @@ fn backup(main: &Git, dir: &Path, source: &str, branch: &str) -> Result<(), Doma
         .ok_or_else(failed)
 }
 
+/// The context branch's ref name, refusing when HEAD is elsewhere.
+fn on_branch(main: &Git, branch: &str) -> Result<String, DomainError> {
+    let head = format!("refs/heads/{branch}");
+    if main.output(&["symbolic-ref", "-q", "HEAD"]).ok().as_ref() != Some(&head) {
+        return Err(StorageError::WrongBranch.into());
+    }
+    Ok(head)
+}
+
 fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
     let main = git(site, site.ctx);
     let repo = ContextRepo::new(git(site, site.ctx))?;
@@ -736,10 +744,7 @@ fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
     repo.check_clean()?;
     // Under the lock, so any stage left is from an interrupted run.
     unstage_all(&main);
-    let head = format!("refs/heads/{}", site.branch);
-    if main.output(&["symbolic-ref", "-q", "HEAD"]).ok() != Some(head.clone()) {
-        return Err(StorageError::WrongBranch.into());
-    }
+    let head = on_branch(&main, site.branch)?;
     let source = repo.head()?;
     // Before any fetch or state write.
     let version = source_version(&main, "HEAD")?;
@@ -896,6 +901,104 @@ fn publish(
     main.output(&["push", "-q", "origin", &refspec])
         .map_err(|_| domain::context("origin refused the review branch; nothing published"))?;
     Ok(commit)
+}
+
+#[derive(Serialize, Debug)]
+pub struct Rollback {
+    pub migration: String,
+    pub source: String,
+    pub commit: String,
+    pub branch: String,
+}
+
+/// Publishes a commit restoring the pre-migration tree, only when nothing changed since.
+fn rollback(site: &Site, approved: &str) -> Result<Rollback, DomainError> {
+    let main = git(site, site.ctx);
+    let repo = ContextRepo::new(git(site, site.ctx))?;
+    let _lock = repo.lock()?;
+    repo.check_clean()?;
+    let head = on_branch(&main, site.branch)?;
+    let shared = origin_url(&main);
+    let tip = if shared {
+        main.output(&["fetch", "-q", "origin", &head])
+            .map_err(|_| StorageError::Unreachable)?;
+        let tracking = format!("refs/remotes/origin/{}", site.branch);
+        main.output(&["rev-parse", "--verify", &tracking])?
+    } else {
+        repo.head()?
+    };
+
+    let missing = || domain::context("no migration commit on the context branch");
+    let migration = main.output(&[
+        "log",
+        "-n1",
+        "--format=%H",
+        "--grep=^Hive-Migrate-Source:",
+        &tip,
+    ])?;
+    if migration.is_empty() {
+        return Err(missing());
+    }
+    let read = |key| trailer(&main, &migration, key)?.ok_or_else(missing);
+    let source = read("Hive-Migrate-Source")?;
+    let source_digest = read("Hive-Migrate-Source-Digest")?;
+    let target_digest = read("Hive-Migrate-Target-Digest")?;
+    let parent = format!("{migration}^");
+    if main
+        .output(&["rev-parse", "--verify", &parent])
+        .ok()
+        .as_ref()
+        != Some(&source)
+    {
+        return Err(missing());
+    }
+    if plan_id(&source, &source_digest, &target_digest) != approved {
+        return Err(domain::context(
+            "plan id does not match the migration commit",
+        ));
+    }
+    let tree = |rev: &str| main.output(&["rev-parse", "--verify", &format!("{rev}^{{tree}}")]);
+    if tree(&tip)? != tree(&migration)? {
+        return Err(domain::context(
+            "context changed after the migration; restoring the snapshot would lose those writes; \
+             use forward repair (docs/migrate-runbook.md)",
+        ));
+    }
+
+    domain::author_line(site.author)?;
+    let name = format!("user.name={}", site.author.name);
+    let email = format!("user.email={}", site.author.email);
+    let short = source.get(..12).unwrap_or(&source);
+    let subject = format!("hive migrate: roll back to {short}");
+    let trailers = format!("Hive-Migrate-Rollback: {source}");
+    let commit = main.output(&[
+        "-c",
+        &name,
+        "-c",
+        &email,
+        "commit-tree",
+        &format!("{source}^{{tree}}"),
+        "-p",
+        &tip,
+        "-m",
+        &subject,
+        "-m",
+        &trailers,
+    ])?;
+    let branch = format!("hive/rollback-{short}");
+    if shared {
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        main.output(&["push", "-q", "origin", &refspec])
+            .map_err(|_| domain::context("origin refused the review branch; nothing published"))?;
+    } else {
+        main.output(&["branch", &branch, &commit])?;
+    }
+    Ok(Rollback {
+        migration,
+        source,
+        commit,
+        branch,
+    })
 }
 
 const P_STAGE: &str = "a staging worktree was left behind; run hive migrate --apply again";

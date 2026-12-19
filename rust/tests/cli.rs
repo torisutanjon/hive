@@ -2445,3 +2445,56 @@ fn mig_g5_open_runs_block_apply_until_abandoned() {
     let plan = mig_json(team.hive(&["migrate", "--dry-run"]));
     assert_eq!(plan["open_runs"], serde_json::json!([]), "{plan}");
 }
+
+/// A v1 fixture migrated and merged: state dir, plan id, source commit.
+fn migrated() -> (Fixture, PathBuf, String, String) {
+    let (f, state) = v1_fixture();
+    let source = f.git(&f.context, &["rev-parse", "HEAD"]);
+    let id = dry_run_id(&f, &state);
+    let report = mig_apply(&f, &state, &id);
+    merge_review(&f, report["branch"].as_str().expect("branch"));
+    (f, state, id, source)
+}
+
+#[test]
+fn mig_g6_rollback_without_later_writes_restores_the_snapshot() {
+    let (f, state, id, source) = migrated();
+    let origin = f.tmp.path().join("origin.git");
+    let main = f.git(&origin, &["rev-parse", "main"]);
+    let refs = f.git(&origin, &["for-each-ref"]);
+
+    let wrong = ["migrate", "--rollback", "--approve", "0000000000000000"];
+    let refused = fails(with_state(&f, &wrong, "", &state));
+    assert!(refused.contains("plan id does not match"), "{refused}");
+    assert_eq!(f.git(&origin, &["for-each-ref"]), refs);
+
+    let args = ["migrate", "--rollback", "--approve", &id];
+    let report = mig_json(with_state(&f, &args, "", &state));
+    let branch = format!("hive/rollback-{}", &source[..12]);
+    assert_eq!(report["branch"], branch.as_str(), "{report}");
+    assert_eq!(report["source"], source.as_str(), "{report}");
+    assert_eq!(
+        f.git(&origin, &["rev-parse", &branch]),
+        report["commit"].as_str().expect("commit")
+    );
+    let tree = |rev: &str| f.git(&origin, &["rev-parse", &format!("{rev}^{{tree}}")]);
+    assert_eq!(tree(&branch), tree(&source));
+    assert_eq!(f.git(&origin, &["rev-parse", &format!("{branch}^")]), main);
+    assert_eq!(f.git(&origin, &["rev-parse", "main"]), main);
+}
+
+#[test]
+fn mig_g6_rollback_after_later_writes_is_refused() {
+    let (f, state, id, _) = migrated();
+    let origin = f.tmp.path().join("origin.git");
+    put(&f.context.join("sessions/later.md"), "later\n");
+    commit_all(&f, &f.context);
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+    let refs = f.git(&origin, &["for-each-ref"]);
+
+    let args = ["migrate", "--rollback", "--approve", &id];
+    let refused = fails(with_state(&f, &args, "", &state));
+    assert!(refused.contains("forward repair"), "{refused}");
+    assert_eq!(f.git(&origin, &["for-each-ref"]), refs);
+    assert!(!refs.contains("refs/heads/hive/rollback-"), "{refs}");
+}

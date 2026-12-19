@@ -4,6 +4,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::machine::{Event, TicketStatus};
 use crate::storage::tests::{Shared, calls, instrumented_git, real_git, shared, write_script};
 
 fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
@@ -323,6 +324,36 @@ fn mig_g5_run_records_block_and_are_not_replayed() {
     commit(&s.local);
     git_bytes(&s.local, &["push", "-q", "origin", "main"]);
     let state = s.tmp.path().join("state");
+    let id = "8caa9d62-963a-4d9b-8f13-16b7f10c7b80";
+    // A closed run in the local journal neither blocks nor gets rewritten.
+    crate::journal::Journal::open(&state, id, &[&s.local])
+        .unwrap()
+        .transact(|_| {
+            Ok(vec![
+                Event::TicketMoved {
+                    ticket: "T-3".into(),
+                    to: TicketStatus::Ready,
+                },
+                Event::RunStarted {
+                    run: "r3".into(),
+                    ticket: "T-3".into(),
+                    stage: "01-intake".into(),
+                    workflow: "wf".into(),
+                    owner: "o".into(),
+                    expires: None,
+                },
+                Event::Transition {
+                    run: "r3".into(),
+                    rev: 1,
+                    to_stage: "01-intake".into(),
+                    run_status: RunStatus::Abandoned,
+                },
+            ])
+        })
+        .unwrap();
+    let journal = state.join(id).join("journal.jsonl");
+    let events = std::fs::read(&journal).unwrap();
+    assert!(!events.is_empty());
     let author = Author {
         name: "Ann".into(),
         email: "ann@example.com".into(),
@@ -331,7 +362,7 @@ fn mig_g5_run_records_block_and_are_not_replayed() {
         git: real_git().into(),
         ctx: &s.local,
         state_dir: &state,
-        project_id: "8caa9d62-963a-4d9b-8f13-16b7f10c7b80",
+        project_id: id,
         branch: "main",
         author: &author,
     };
@@ -371,4 +402,60 @@ fn mig_g5_run_records_block_and_are_not_replayed() {
         run(&site, Mode::Status).unwrap()["open_runs"],
         serde_json::json!([])
     );
+    assert_eq!(std::fs::read(&journal).unwrap(), events);
+}
+
+#[test]
+fn mig_g6_rollback_pushes_are_plain() {
+    let s = shared();
+    let tools = s.tmp.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let log = tools.join("log");
+    let program = instrumented_git(&tools, &log, "");
+    let report = dry_run_and_apply(&s, &program).unwrap();
+    let branch = report["branch"].as_str().unwrap();
+    git_bytes(&s.local, &["fetch", "-q", "origin", branch]);
+    let identity = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let merge = [
+        "merge",
+        "--no-ff",
+        "--no-gpg-sign",
+        "-qm",
+        "m",
+        "FETCH_HEAD",
+    ];
+    git_bytes(&s.local, &[&identity[..], &merge[..]].concat());
+    git_bytes(&s.local, &["push", "-q", "origin", "main"]);
+    let pushes = || {
+        calls(&log)
+            .into_iter()
+            .map(|(_, argv)| argv)
+            .filter(|argv| argv[6] == b"push")
+            .collect::<Vec<_>>()
+    };
+    let before = pushes().len();
+
+    let state = s.tmp.path().join("state");
+    let author = Author {
+        name: "Ann".into(),
+        email: "ann@example.com".into(),
+    };
+    let site = Site {
+        git: program.clone().into(),
+        ctx: &s.local,
+        state_dir: &state,
+        project_id: "8caa9d62-963a-4d9b-8f13-16b7f10c7b80",
+        branch: "main",
+        author: &author,
+    };
+    let id = report["plan_id"].as_str().unwrap().into();
+    run(&site, Mode::Rollback(id)).unwrap();
+    let after = pushes();
+    assert_eq!(after.len(), before + 1);
+    for arg in &after[before] {
+        let forced = ["--force", "-f", "--mirror", "+"]
+            .iter()
+            .any(|p| arg.starts_with(p.as_bytes()));
+        assert!(!forced, "{:?}", String::from_utf8_lossy(arg));
+    }
 }
