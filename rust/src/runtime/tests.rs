@@ -1112,3 +1112,18 @@ fn a_local_only_run_is_not_shown_or_moved_as_the_shared_one() {
     assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
     assert_eq!(b.journal.read().unwrap(), journal);
 }
+
+#[test]
+fn shared_start_refuses_a_dirty_tree() {
+    let (tmp, a, _b) = pair();
+    let origin = tmp.path().join("origin.git");
+    let tip = out(&origin, &["rev-parse", "main"]);
+    std::fs::write(a.ctx_root.join("stray.md"), "x\n").unwrap();
+    let error = shared_op(&a, "start", |env, sh| {
+        set_ticket_status(env, TICKET, TicketStatus::Ready).unwrap();
+        start_shared(env, sh, TICKET).map(drop).unwrap_err()
+    });
+    assert!(error.to_string().contains("uncommitted changes"), "{error}");
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+    assert!(a.journal.read().unwrap().runs.is_empty());
+}

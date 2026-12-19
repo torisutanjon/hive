@@ -391,6 +391,21 @@ impl ContextRepo {
         self.git.output(&["log", "-1", "--format=%s", sha])
     }
 
+    /// Every path `sha` changed. `sha` must come from `commit_id`.
+    pub fn changed_paths(&self, sha: &str) -> Result<Vec<String>, StorageError> {
+        let paths = self.git.output(&[
+            "diff-tree",
+            "-r",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            sha,
+        ])?;
+        Ok(paths.split_terminator('\0').map(String::from).collect())
+    }
+
     /// `revert --no-commit`; on failure runs `undo_revert` and returns false.
     /// `sha` must come from `commit_id`.
     pub fn revert_staged(&self, sha: &str) -> Result<bool, StorageError> {
