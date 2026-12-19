@@ -63,7 +63,6 @@ v1 gets security fixes only until 90 days after 2.0 GA, with no new v1 features 
 - Golden step 3 driven from inside an agent.
 - Live refusal of an unmet gate.
 - Attestation signature.
-- Why `hive migrate --status` reports `mixed: true` on the newly seeded golden context.
 
 ## Sign-offs
 

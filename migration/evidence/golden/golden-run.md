@@ -93,7 +93,7 @@ HIVE_CONTEXT_DIR=$G/ctx-a HIVE_STATE_DIR=$G/state-a hive migrate --status
 exit=0
 ```
 
-`mixed: true` on this newly seeded context was not investigated.
+`mixed: true` comes from `tickets/GOLD-001.md` and `tickets/GOLD-002.md`, which were written by hand for this run: `hive migrate --dry-run` lists only those two as changed (read-only, exit 0). The seeded context was not the cause.
 
 - CI for `7b02b3d1fe80b5dce2b03effc2d56d922f78bf59`: https://github.com/torisutanjon/hive/actions/runs/50504178722 (success).
 - Skipped push or PR operations: nothing was pushed from the app.
