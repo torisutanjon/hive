@@ -306,7 +306,7 @@ fn fence(r: &SharedRun, actor: &str, epoch: u64, rev: u64) -> Result<(), RunErro
 }
 
 /// `runs/<run>/run.md` of a run that is still active or blocked.
-fn live_run(repo: &ContextRepo, run: &str) -> Result<SharedRun, DomainError> {
+pub(crate) fn live_run(repo: &ContextRepo, run: &str) -> Result<SharedRun, DomainError> {
     if !run_id_ok(run) {
         return Err(context("invalid run id"));
     }

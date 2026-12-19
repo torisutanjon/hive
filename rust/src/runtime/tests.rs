@@ -933,36 +933,76 @@ fn result<R>(published: Result<Published<R>, DomainError>) -> R {
 }
 
 #[test]
-fn takeover_fences_the_old_epoch() {
-    let (tmp, a, b) = pair();
-    let origin = tmp.path().join("origin.git");
-    let ada = format!("{} <{}>", a.actor.name, a.actor.email);
-    ada_starts(&a);
-    let moved = shared_op(&a, "to-plan", |env, sh| {
-        let mv = Move::Advance("02-plan".into());
-        result(advance_shared(env, sh, "t-1-r1", 0, 1, mv))
-    });
-    assert_eq!((moved.stage.as_str(), moved.revision), ("02-plan", 1));
-    let taken = shared_op(&b, "take", |env, sh| {
-        result(claim_shared(env, sh, "t-1-r1", Some(&ada)))
-    });
-    assert_eq!((taken.epoch, taken.from), (2, Some(ada.clone())));
-    let author = ["log", "-1", "--format=%an", "main"];
-    assert_eq!(out(&origin, &author), "Bob");
-    let record = out(&origin, &["show", "main:ops/take.json"]);
-    assert!(record.contains("\"actor\": \"Bob <"), "{record}");
-    assert!(b.journal.read().unwrap().runs.is_empty());
-    let tip = out(&origin, &["rev-parse", "main"]);
-    let got = shared_op(&a, "block", |env, sh| {
-        advance_shared(env, sh, "t-1-r1", 1, 1, Move::Block).map(|_| ())
-    });
-    assert!(
-        matches!(got, Err(DomainError::Run(RunError::Fenced))),
-        "{got:?}"
-    );
-    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
-    let run = a.journal.read().unwrap().runs["t-1-r1"].clone();
-    assert_eq!((run.revision, run.status), (1, RunStatus::Active));
+fn takeover_imports_and_needs_reverify() {
+    for take_back in [false, true] {
+        let (tmp, a, b) = pair();
+        let origin = tmp.path().join("origin.git");
+        let ada = format!("{} <{}>", a.actor.name, a.actor.email);
+        let bob = format!("{} <{}>", b.actor.name, b.actor.email);
+        let check = |dev: &Dev, epoch| {
+            let got = shared_op(dev, "verify", |env, _| {
+                verify(env, "t-1-r1", epoch, "check", &AtomicBool::new(false)).unwrap()
+            });
+            assert_eq!(got.outcome, Outcome::Passed);
+        };
+        let step = |dev: &Dev, op: &str, rev, epoch, to: &str| {
+            shared_op(dev, op, |env, sh| {
+                let mv = Move::Advance(to.into());
+                advance_shared(env, sh, "t-1-r1", rev, epoch, mv)
+            })
+        };
+        let take = |dev: &Dev, op: &str, holder: &str| {
+            shared_op(dev, op, |env, sh| {
+                result(claim_shared(env, sh, "t-1-r1", Some(holder)))
+            })
+        };
+        ada_starts(&a);
+        result(step(&a, "to-plan", 0, 1, "02-plan"));
+        shared_op(&a, "ok", |env, _| approve(env, "t-1-r1", 1).unwrap());
+        result(step(&a, "to-test", 1, 1, "03-test"));
+        check(&a, 1);
+
+        let taken = take(&b, "take", &ada);
+        assert_eq!((taken.epoch, taken.from), (2, Some(ada.clone())));
+        let author = ["log", "-1", "--format=%an", "main"];
+        assert_eq!(out(&origin, &author), "Bob");
+        let record = out(&origin, &["show", "main:ops/take.json"]);
+        assert!(record.contains("\"actor\": \"Bob <"), "{record}");
+        let run = b.journal.read().unwrap().runs["t-1-r1"].clone();
+        assert_eq!((run.lease.owner, run.lease.epoch), (bob.clone(), 2));
+        assert_eq!((run.stage.as_str(), run.revision), ("03-test", 2));
+        assert!(run.attempts.is_empty() && run.approvals.is_empty());
+        let unverified = step(&b, "early", 2, 2, "04-done").map(|_| ());
+        assert!(
+            matches!(unverified, Err(DomainError::Run(RunError::MissingEvidence))),
+            "{unverified:?}"
+        );
+
+        let tip = out(&origin, &["rev-parse", "main"]);
+        let got = step(&a, "stale", 2, 1, "04-done").map(|_| ());
+        assert!(
+            matches!(got, Err(DomainError::Run(RunError::Fenced))),
+            "{got:?}"
+        );
+        assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+
+        // Once with Bob finishing the run, once with Ada taking it back first.
+        if !take_back {
+            check(&b, 2);
+            let done = result(step(&b, "done", 2, 2, "04-done"));
+            assert_eq!(done.stage, "04-done");
+            continue;
+        }
+
+        // The old holder takes it back: its journal is re-synced, its evidence dropped.
+        assert_eq!(take(&a, "back", &bob).epoch, 3);
+        let run = a.journal.read().unwrap().runs["t-1-r1"].clone();
+        assert_eq!((run.lease.owner, run.lease.epoch), (ada.clone(), 3));
+        assert!(run.attempts.is_empty() && run.approvals.is_empty());
+        check(&a, 3);
+        let done = result(step(&a, "done", 2, 3, "04-done"));
+        assert_eq!(done.stage, "04-done");
+    }
 }
 
 #[test]

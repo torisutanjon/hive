@@ -437,7 +437,7 @@ pub fn claim(env: &Env, run: &str, holder: Option<&str>) -> Result<RunView, Doma
     view_of(&state, run, &stages)
 }
 
-/// `claim` on origin. The local journal is not written: importing a run is HIVE-031 G5.
+/// `claim` on origin, then the journal imports the run as origin holds it.
 pub fn claim_shared(
     env: &Env,
     sh: &Shared,
@@ -458,8 +458,38 @@ pub fn claim_shared(
         op_id: sh.op_id,
         input: &serde_json::json!({ "run": run, "holder": holder }),
     };
-    collab::publish(env.ctx, sh.project, env.receipt, request, |repo| {
+    let published = collab::publish(env.ctx, sh.project, env.receipt, request, |repo| {
         collab::take_over(repo, run, &actor, holder)
+    })?;
+    published.map(|taken| {
+        // The clone is at origin's tip after the publish.
+        let r = collab::live_run(env.ctx, run)?;
+        if r.owner != actor {
+            return Err(DomainError::Context(format!(
+                "run {run} changed hands again; rerun claim"
+            )));
+        }
+        env.journal.transact(|st| {
+            let current = st.runs.get(run).is_some_and(|c| {
+                c.shared
+                    && c.lease.owner == env.owner
+                    && (c.lease.epoch, c.revision) == (r.epoch, r.revision)
+            });
+            if current {
+                return Ok(vec![]);
+            }
+            Ok(vec![Event::RunImported {
+                run: run.into(),
+                ticket: r.ticket.clone(),
+                stage: r.current_stage.clone(),
+                workflow: r.bundle_digest.clone(),
+                status: r.status,
+                revision: r.revision,
+                owner: env.owner.clone(),
+                epoch: r.epoch,
+            }])
+        })?;
+        Ok(taken)
     })
 }
 

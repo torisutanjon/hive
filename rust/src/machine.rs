@@ -293,6 +293,17 @@ pub enum Event {
         reason: StopReason,
         elapsed_ms: u64,
     },
+    /// A run taken up from origin's run.md: no local attempts, approvals or loop come with it.
+    RunImported {
+        run: String,
+        ticket: String,
+        stage: String,
+        workflow: String,
+        status: RunStatus,
+        revision: u64,
+        owner: String,
+        epoch: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +404,45 @@ impl State {
                 );
             }
             Event::RunShared { run } => self.run_mut(run)?.shared = true,
+            Event::RunImported {
+                run,
+                ticket,
+                stage,
+                workflow,
+                status,
+                revision,
+                owner,
+                epoch,
+            } => {
+                guard(matches!(status, RunStatus::Active | RunStatus::Blocked))?;
+                if self.active_run_of(ticket).is_some_and(|r| r.id != *run) {
+                    return Err(RunError::ActiveRunExists);
+                }
+                if let Some(old) = self.runs.get(run) {
+                    guard(old.shared && (*epoch, *revision) > (old.lease.epoch, old.revision))?;
+                }
+                self.runs.insert(
+                    run.clone(),
+                    RunState {
+                        id: run.clone(),
+                        ticket: ticket.clone(),
+                        stage: stage.clone(),
+                        status: *status,
+                        revision: *revision,
+                        workflow: workflow.clone(),
+                        lease: Lease {
+                            owner: owner.clone(),
+                            epoch: *epoch,
+                        },
+                        attempts: Vec::new(),
+                        approvals: Vec::new(),
+                        loop_state: None,
+                        shared: true,
+                    },
+                );
+                self.tickets
+                    .insert(ticket.clone(), TicketStatus::InProgress);
+            }
             Event::Transition {
                 run,
                 rev,
