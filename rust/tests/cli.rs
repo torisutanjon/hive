@@ -1582,6 +1582,27 @@ fn g1_mount_without_experimental_spawns_and_creates_nothing() {
 }
 
 #[test]
+fn g6_mount_without_fuse_spawns_and_records_nothing() {
+    let f = Fixture::new();
+    let (bin, runtime, mnt) = fake_fuse(&f);
+    // No fusermount3; the marker script now stands in for the mcpfs build.
+    fs::rename(bin.join("fusermount3"), bin.join("cargo")).expect("rename");
+    let before = tree(f.tmp.path());
+    let mut command = f.command(&["mount", "--experimental", "--mcpfs-src", "."]);
+    command
+        .arg(&mnt)
+        .env("PATH", &bin)
+        .env("XDG_RUNTIME_DIR", &runtime);
+    let err = fails(run(command, ""));
+    assert!(
+        err.contains("cannot open /dev/fuse") || err.contains("fusermount3 is not on PATH"),
+        "{err}"
+    );
+    assert_eq!(tree(f.tmp.path()), before);
+    assert!(!runtime.join("hive").exists());
+}
+
+#[test]
 fn g6_unmount_refusals_never_call_fusermount3() {
     let f = Fixture::new();
     let (bin, runtime, mnt) = fake_fuse(&f);

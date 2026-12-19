@@ -165,6 +165,18 @@ fn the_build_ignores_an_inherited_toolchain() {
     assert!(removed);
 }
 
+/// The build runs the checkout's build scripts.
+#[test]
+fn the_build_never_sees_the_hive_tokens() {
+    let command = build_command(Path::new("/src"), Path::new("/src/target"));
+    for token in ["HIVE_TOKEN", "HIVE_TOKENS"] {
+        let removed = command
+            .get_envs()
+            .any(|(name, value)| name == token && value.is_none());
+        assert!(removed, "{token}");
+    }
+}
+
 #[test]
 fn g6_only_a_recorded_live_own_mount_is_unmounted() {
     let tmp = tempfile::tempdir().unwrap();

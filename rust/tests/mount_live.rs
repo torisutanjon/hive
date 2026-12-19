@@ -251,6 +251,18 @@ fn live_mount_is_read_only_and_tools_match_native() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("Read-only file system"), "{program}: {err}");
     }
+    let opened = fs::OpenOptions::new().write(true).open(&script);
+    let errno = opened.expect_err("opened for write").raw_os_error();
+    assert_eq!(errno, Some(30), "EROFS");
+    let table = fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+    let target = format!(" {} ", mnt.display());
+    let row = table
+        .lines()
+        .find(|line| line.contains(&target))
+        .expect("row");
+    let options: Vec<&str> = row.split([' ', ',']).collect();
+    assert!(options.contains(&"default_permissions"), "{row}");
+    assert!(!options.contains(&"allow_other"), "{row}");
     assert_eq!((head(), status()), (before.clone(), String::new()));
 
     let call = |name: &str, args: &[&str]| -> Output {

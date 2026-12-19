@@ -218,6 +218,8 @@ fn build_command(dir: &Path, target: &Path) -> Command {
         .arg(target)
         .current_dir(dir)
         .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("HIVE_TOKEN")
+        .env_remove("HIVE_TOKENS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

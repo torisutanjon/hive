@@ -48,7 +48,7 @@ hive unmount /path/to/mnt
 ## Privacy and safety
 
 - The mount is owner only (never `allow_other`). Any process running under your uid can read it and run its tools.
-- The token is sent to whatever listens on the loopback port. Mount only while your own `hive serve` is running on it.
+- The token is sent to whatever listens on the loopback port. If your `hive serve` is down, any local user who binds that port receives your token. Mount only while your own `hive serve` is running on it.
 - Read-only applies to the files. The tool executables still write, through the same authenticated domain operations as the server.
 - `hive_new_ticket` and `hive_revert` are not retry-safe. After a timeout, read the state before retrying. Writes and deletes are guarded by create/base versions.
 - A mountpoint on a `/mnt` drvfs path is untested.
