@@ -393,7 +393,11 @@ fn run_md(r: &SharedRun) -> Result<Vec<u8>, DomainError> {
 }
 
 /// Replaces (or appends) single-line front matter keys, leaving every other line as it was.
-fn set_front(rel: &str, text: &str, sets: &[(&str, String)]) -> Result<Vec<u8>, DomainError> {
+pub(crate) fn set_front(
+    rel: &str,
+    text: &str,
+    sets: &[(&str, String)],
+) -> Result<Vec<u8>, DomainError> {
     let fail = |message: String| DomainError::Context(format!("{rel}: {message}"));
     if text.contains('\r') {
         return Err(fail("CRLF front matter is not supported".into()));

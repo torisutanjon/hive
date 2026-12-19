@@ -48,3 +48,16 @@ Phased: (a) 2.0 reads and writes schema 1 behind the compatibility layer; (b) op
 - Excluding v1 writers: either the manual stop-all-v1 runbook step, or a v1 change (schema-version check that refuses a newer schema, or a lock file), recorded as a fix-ledger candidate.
 - Multi-user migration coordination on a shared origin.
 - HIVE-035 for retiring the TypeScript code. (The 90-day support window in ADR 0007 is decided.)
+
+## Amendment 2026-12-19 (HIVE-033)
+
+This amendment replaces the parts of the decision and rollback sections that it contradicts.
+
+- The marker is `schema.json` = `{"schema_version":2}` in the context repo, not a key in `project.md`.
+- The backup is a git bundle at `<state>/migrate/<project_id>/<src>.bundle` (directory 0700, file 0600), not a ref.
+- Publishing is the review branch `hive/migrate-<src12>`, merged without squash. Rollback is the review branch `hive/rollback-<src12>`, refused once the tree changed after the migration. Nothing is force-pushed.
+- A digest is the sha256 over the sorted `path\0sha256hex(content)\n` of every tracked file at the commit. The plan id is the first 16 hex characters of sha256(`hive-migrate-v1\0` src `\0` source digest `\0` target digest).
+- v1 refuses a marked context from the HIVE-034 release on (`src/repo.ts`). An unpatched v1 cannot, so cutover needs that release plus branch protection.
+- `ticket_key` stays in `project.md`.
+
+The procedure is in [the runbook](../migrate-runbook.md).

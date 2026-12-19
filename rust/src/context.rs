@@ -185,8 +185,11 @@ fn records(repo: &ContextRepo, shelf: &str) -> Result<Vec<String>, DomainError> 
             "workflows" => (!file)
                 .then(|| format!("{shelf}/{name}/workflow.yaml"))
                 .filter(is_file),
-            _ => (file && name.ends_with(".md") && !name.eq_ignore_ascii_case("INDEX.md"))
-                .then(|| format!("{shelf}/{name}")),
+            _ => (file
+                && name.ends_with(".md")
+                && !name.eq_ignore_ascii_case("INDEX.md")
+                && !name.eq_ignore_ascii_case("README.md"))
+            .then(|| format!("{shelf}/{name}")),
         };
         out.extend(rel);
     }
