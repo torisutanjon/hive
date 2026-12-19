@@ -12,6 +12,9 @@ permissions:
 jobs:
   yarn:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: legacy
     steps:
       - uses: actions/checkout@v5
         with:
@@ -21,15 +24,13 @@ jobs:
         with:
           node-version: 22
           cache: yarn
+          cache-dependency-path: legacy/yarn.lock
       - run: yarn install --frozen-lockfile
       - run: yarn type-check
       - run: yarn lint
       - run: yarn test
   rust:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v5
         with:
@@ -54,10 +55,12 @@ jobs:
         with:
           node-version: 22
           cache: yarn
+          cache-dependency-path: legacy/yarn.lock
       - run: rustup toolchain install 1.89 --profile minimal
       - run: yarn install --frozen-lockfile
+        working-directory: legacy
       - run: cargo build --release --locked
-        working-directory: rust
       - run: yarn vitest run test/contracts.test.ts test/coexist.test.ts
+        working-directory: legacy
         env:
-          HIVE_RUST_BIN: ${{ github.workspace }}/rust/target/release/hive
+          HIVE_RUST_BIN: ${{ github.workspace }}/target/release/hive

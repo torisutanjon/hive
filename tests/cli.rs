@@ -753,7 +753,7 @@ fn hook_dispatch_accepts_context_flag() {
 
 #[test]
 fn hook_dispatch_keeps_v1_guard_exit_codes() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../migration/fixtures/hook");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/fixtures/hook");
     let f = Fixture::new();
     hook_policy(&f, GUARD_POLICY);
     for entry in fs::read_dir(&dir).expect("hook fixtures") {

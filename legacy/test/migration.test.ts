@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const ROOT = join(import.meta.dirname, '..');
+const ROOT = join(import.meta.dirname, '../..');
 const POLICIES = ['preserve', 'migrate', 'retire'];
 
 interface Row {
@@ -40,7 +40,7 @@ const rows = (): Row[] =>
     }));
 
 const tools = (): string[] =>
-  [...read('src/mcp.ts').matchAll(/registerTool\(\s*'(hive_\w+)'/g)].map((m) => m[1] as string);
+  [...read('legacy/src/mcp.ts').matchAll(/registerTool\(\s*'(hive_\w+)'/g)].map((m) => m[1] as string);
 
 const walk = (dir: string): string[] =>
   existsSync(dir)
@@ -223,7 +223,7 @@ describe('compatibility links', () => {
     const section = /^## Approved exceptions\s*$([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(read('migration/compatibility.md'))?.[1] ?? '';
     return [...section.matchAll(/^- ([A-Z]+-[A-Z0-9-]+-\d{3}):/gm)].map((m) => m[1] as string);
   };
-  const citedPaths = (r: Row): string[] => [...r.test.matchAll(/\b((?:test|rust)\/[\w./-]+\.(?:ts|rs))/g)].map((m) => m[1] as string);
+  const citedPaths = (r: Row): string[] => [...r.test.matchAll(/\b((?:test|tests|src)\/[\w./-]+\.(?:ts|rs))/g)].map((m) => (m[1] as string).replace(/^test\//, 'legacy/test/'));
 
   it('every row names a fixture, an existing test path or an approved exception', () => {
     const have = new Set(fixtures().map((f) => f.id));

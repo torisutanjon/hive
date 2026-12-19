@@ -18,17 +18,15 @@ Nothing chains automatically. Work starts only on `/t-work`.
 
 Run in order and stop at the first failure:
 
-1. `yarn type-check`
-2. `yarn lint`
-3. `yarn test`
-4. `cargo fmt --manifest-path rust/Cargo.toml --all -- --check`
-5. `cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings`
-6. `cargo test --manifest-path rust/Cargo.toml --locked`
-7. `cargo build --manifest-path rust/Cargo.toml --release --locked`
+1. `yarn type-check` (in `legacy/`)
+2. `yarn lint` (in `legacy/`)
+3. `yarn test` (in `legacy/`)
+4. `cargo fmt --all -- --check`
+5. `cargo clippy --all-targets --locked -- -D warnings`
+6. `cargo test --locked`
+7. `cargo build --release --locked`
 
-From `rust/` drop the manifest flag, e.g. `cargo build --release --locked`, as CI does.
-
-CI also runs `cargo deny check` and `cargo audit` from `rust/`. Install cargo-deny and cargo-audit to run them locally.
+CI also runs `cargo deny check` and `cargo audit` from the repo root. Install cargo-deny and cargo-audit to run them locally.
 
 ## Security
 

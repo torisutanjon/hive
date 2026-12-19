@@ -39,6 +39,7 @@ type Case = {
 type Outcome = { result?: Json; error?: { code: string; message: string }; exit?: number; stdout?: string; stderr?: string };
 
 const ROOT = join(import.meta.dirname, '..');
+const REPO = join(ROOT, '..');
 const TOKENS = { ada: 'a'.repeat(40), bob: 'b'.repeat(40) } as const;
 const DEV = { ada: { name: 'Ada', email: 'ada@example.com' }, bob: { name: 'Bob', email: 'bob@example.com' } };
 const SSH_URL = 'git@github.com:acme/ctx.git';
@@ -54,7 +55,7 @@ const walk = (dir: string): string[] =>
     return statSync(p).isDirectory() ? walk(p) : [p];
   });
 const cases = (): Case[] =>
-  walk(join(ROOT, 'migration/fixtures'))
+  walk(join(REPO, 'migration/fixtures'))
     .filter((p) => p.endsWith('.json'))
     .sort()
     .map((p) => ({ p, c: JSON.parse(readFileSync(p, 'utf8')) as Case }))
@@ -348,7 +349,7 @@ class World {
   }
 }
 
-const PIN = /^Pinned SHA: ([0-9a-f]{40})\s*$/m.exec(readFileSync(join(ROOT, 'migration/baseline.md'), 'utf8'))?.[1];
+const PIN = /^Pinned SHA: ([0-9a-f]{40})\s*$/m.exec(readFileSync(join(REPO, 'migration/baseline.md'), 'utf8'))?.[1];
 
 describe(`contract fixtures replay against ${RUST_BIN ? 'the Rust server' : 'v1'}`, () => {
   test('there are fixtures', () => {

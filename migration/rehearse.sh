@@ -26,8 +26,8 @@ unset GIT_DIR GIT_WORK_TREE HIVE_CONTEXT_DIR
 step=sources
 if [ $# -eq 0 ]; then
     mkdir "$W/v1"
-    cp -R "$root/rust/tests/fixtures/migrate/v1/." "$W/v1/"
-    # V1_EXTRAS of rust/tests/cli.rs
+    cp -R "$root/tests/fixtures/migrate/v1/." "$W/v1/"
+    # V1_EXTRAS of tests/cli.rs
     mkdir -p "$W/v1/.obsidian" "$W/v1/sessions" "$W/v1/keys" "$W/v1/notes/nested"
     printf '{}\n' >"$W/v1/.obsidian/workspace.json"
     printf 'agent log line\n' >"$W/v1/sessions/agent.log"
@@ -41,7 +41,7 @@ step=release
 if [ -n "${HIVE_BIN:-}" ]; then
     mkdir -p "$W/rel/v0.0.0-local"
     cp "$HIVE_BIN" "$W/rel/v0.0.0-local/hive-x86_64-unknown-linux-musl"
-    cp "$root/rust/install.sh" "$W/rel/v0.0.0-local/"
+    cp "$root/install.sh" "$W/rel/v0.0.0-local/"
     (cd "$W/rel/v0.0.0-local" && sha256sum hive-x86_64-unknown-linux-musl >SHA256SUMS)
     version=v0.0.0-local
     base="file://$W/rel"
@@ -104,12 +104,12 @@ for src in "$@"; do
     git -C "$T/app" config user.name Ann
     git -C "$T/app" config user.email ann@example.com
     mkdir "$T/app/.hive"
-    # MANIFEST of rust/tests/cli.rs
+    # MANIFEST of tests/cli.rs
     printf 'schema_version: 2\nproject_id: 8caa9d62-963a-4d9b-8f13-16b7f10c7b80\nproject_key: APP\ncontext:\n  remote: git@github.com:example/app-context.git\n  branch: main\nruntime:\n  minimum_version: 2.0.0\nworkflow:\n  profile: standard\n  policy_ref: policy/PROJECT.md\n' >"$T/app/.hive/project.yaml"
 
     step=install
     before=$(snap)
-    HIVE_BIN_DIR="$T/bin" HIVE_RELEASE_BASE="$base" sh "$root/rust/install.sh" --version "$version" >"$T/install.out" 2>"$T/install.err"
+    HIVE_BIN_DIR="$T/bin" HIVE_RELEASE_BASE="$base" sh "$root/install.sh" --version "$version" >"$T/install.out" 2>"$T/install.err"
     hive --version >"$T/version.out" 2>"$T/version.err"
     hive migrate --status >"$T/status.out" 2>"$T/status.err"
     after=$(snap)

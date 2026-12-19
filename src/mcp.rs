@@ -401,10 +401,9 @@ mod tests {
     #[test]
     fn tools_json_is_the_v1_record() {
         let recorded: Value = serde_json::from_str(include_str!("tools.json")).unwrap();
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../../migration/fixtures/mcp/MCP-TOOLS-002.json"
-        ))
-        .unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../migration/fixtures/mcp/MCP-TOOLS-002.json"))
+                .unwrap();
         assert_eq!(recorded, fixture["expect"]["result"]);
         assert_eq!(tools().unwrap().len(), 10);
     }

@@ -95,7 +95,7 @@ If you installed globally, run `npm i -g hive-collab-context@latest` first.
 
 Re-run the installer in every project: the shared `~/.hive/bin/guard.mjs` denies Codex hands in projects that are still wired the old way.
 
-Existing context repos keep their `workflow/work.md` (seed never overwrites it). To get the model-call and escalation text, copy the step 2 text from `seed/workflow/work.md` by hand.
+Existing context repos keep their `workflow/work.md` (seed never overwrites it). To get the model-call and escalation text, copy the step 2 text from `legacy/seed/workflow/work.md` by hand.
 
 Existing context repos must add `ticket_key: <KEY>` (the prefix you already use) to the frontmatter of `project.md` before upgrading, or Hive will not start.
 
@@ -226,7 +226,7 @@ Hive never updates itself and installs no global hooks.
 
 ## Development
 
-To work on Hive itself, or to run it without the installer, set it up by hand. This needs yarn 1.
+To work on Hive itself, or to run it without the installer, set it up by hand. This needs yarn 1. The TypeScript v1 lives in `legacy/`; run these commands there.
 
 1. Install dependencies:
 
@@ -301,6 +301,13 @@ Never commit a real token to a repo.
 ### Checks
 
 ```sh
+# Hive 2.0, from the repo root
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+
+# v1
+cd legacy
 yarn type-check
 yarn lint
 yarn test

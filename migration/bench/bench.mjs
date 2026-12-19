@@ -15,12 +15,13 @@ import console from 'node:console';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
+const V1 = join(ROOT, 'legacy');
 const N = 30;
 const RSS_SETTLE_MS = 10_000;
 const RSS_PARALLEL = 6;
 const TOKEN = 'b'.repeat(40);
 const METRICS = ['cli_cold', 'cli_warm', 'mcp_init', 'context_lookup', 'mutation', 'hook_allow', 'hook_deny', 'idle_rss', 'peak_rss', 'idle_cpu', 'binary_size', 'installed_size'];
-// The schema-2 manifest of rust/tests/cli.rs (MANIFEST), its ids, and its GUARD_POLICY.
+// The schema-2 manifest of tests/cli.rs (MANIFEST), its ids, and its GUARD_POLICY.
 const PROJECT_ID = '8caa9d62-963a-4d9b-8f13-16b7f10c7b80';
 const REMOTE = 'git@github.com:example/app-context.git';
 const MANIFEST = `schema_version: 2\nproject_id: ${PROJECT_ID}\nproject_key: APP\ncontext:\n  remote: ${REMOTE}\n  branch: main\nruntime:\n  minimum_version: 2.0.0\nworkflow:\n  profile: standard\n  policy_ref: policy/PROJECT.md\n`;
@@ -71,12 +72,12 @@ function timeRun(argv, opts) {
 }
 
 const build = () => {
-  rmSync(join(ROOT, 'dist'), { recursive: true, force: true });
-  execFileSync(join(ROOT, 'node_modules/.bin/tsc'), ['-p', 'tsconfig.build.json'], { cwd: ROOT, stdio: 'ignore' });
+  rmSync(join(V1, 'dist'), { recursive: true, force: true });
+  execFileSync(join(V1, 'node_modules/.bin/tsc'), ['-p', 'tsconfig.build.json'], { cwd: V1, stdio: 'ignore' });
 };
 
 const IMPLS = {
-  v1: { cli: ['node', join(ROOT, 'dist/cli.js')], serve: ['node', 'dist/index.js'], rebuild: true },
+  v1: { cli: ['node', join(V1, 'dist/cli.js')], serve: ['node', 'dist/index.js'], rebuild: true },
   v2: { cli: [V2_BIN], serve: [V2_BIN, 'serve'], rebuild: false },
 };
 
@@ -103,7 +104,7 @@ function sample(run) {
 
 // v1: wall time of `node hooks/guard.mjs` per payload.
 function benchGuard() {
-  const run = (input) => () => timeRun(['node', ...GUARD_ARGS], { cwd: ROOT, input, env: cleanEnv(), okExit: [2] });
+  const run = (input) => () => timeRun(['node', ...GUARD_ARGS], { cwd: V1, input, env: cleanEnv(), okExit: [2] });
   return { hook_allow: sample(run(PAYLOADS.allow)), hook_deny: sample(run(PAYLOADS.deny)) };
 }
 
@@ -133,7 +134,7 @@ function benchDispatch() {
   chmodSync(receipt, 0o600);
 
   const run = (file, id, denies) => {
-    const payload = readFileSync(join(ROOT, 'rust/tests/fixtures/hooks', file), 'utf8');
+    const payload = readFileSync(join(ROOT, 'tests/fixtures/hooks', file), 'utf8');
     return (i) => {
       const input = payload.replace(id, `${id}_${i}`); // verdicts are cached per tool_use_id
       const t0 = process.hrtime.bigint();
@@ -182,7 +183,7 @@ const freePort = () =>
 async function startServer(impl, f = fixture()) {
   const port = await freePort();
   const home = mk('home');
-  const cwd = impl === IMPLS.v1 ? ROOT : appRepo();
+  const cwd = impl === IMPLS.v1 ? V1 : appRepo();
   const env = cleanEnv({ HOME: home, HIVE_STATE_DIR: join(home, 'state'), HIVE_CONTEXT_DIR: f.ctx, HIVE_TOKENS: JSON.stringify({ [TOKEN]: { name: 'Ada', email: 'ada@example.com' } }), PORT: String(port) });
   const t0 = process.hrtime.bigint();
   const child = spawn(impl.serve[0], impl.serve.slice(1), { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -295,7 +296,7 @@ function sizes() {
   const dir = mk('pack');
   const home = mk('home');
   const opts = { env: cleanEnv({ HOME: home }), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] };
-  const [pack] = JSON.parse(execFileSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', dir], { ...opts, cwd: ROOT }));
+  const [pack] = JSON.parse(execFileSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', dir], { ...opts, cwd: V1 }));
   const prefix = mk('prefix');
   execFileSync('npm', ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', prefix, join(dir, pack.filename)], { ...opts, cwd: prefix });
   const installed = Number(execFileSync('du', ['-sb', prefix], opts).split('\t')[0]);
@@ -316,7 +317,7 @@ const env = {
   node: process.version,
   yarn: sh('yarn -v'),
   git: sh('git --version'),
-  tsc: execFileSync(join(ROOT, 'node_modules/.bin/tsc'), ['-v'], { encoding: 'utf8' }).trim(),
+  tsc: execFileSync(join(V1, 'node_modules/.bin/tsc'), ['-v'], { encoding: 'utf8' }).trim(),
   v2_version: execFileSync(V2_BIN, ['--version'], { encoding: 'utf8', env: cleanEnv({ HOME: mk('home') }) }).trim(),
   note: 'WSL2 reference machine; page cache cannot be dropped without root, so "cold" means first run for a fresh HOME (v1: also after a fresh build), not a cold disk',
 };

@@ -1,5 +1,5 @@
 //! Live provider runs (HIVE-044 AC7). By hand only: they use Tristan's subscriptions.
-//! cargo test --manifest-path rust/Cargo.toml --locked --test live_hooks -- --ignored --nocapture --test-threads=1
+//! cargo test --locked --test live_hooks -- --ignored --nocapture --test-threads=1
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

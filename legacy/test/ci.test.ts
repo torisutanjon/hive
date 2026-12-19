@@ -5,6 +5,7 @@ import { parse } from "yaml";
 interface Step {
   uses?: string;
   run?: string;
+  "working-directory"?: string;
   with?: Record<string, unknown>;
   env?: Record<string, string>;
 }
@@ -18,7 +19,7 @@ interface Workflow {
 }
 
 const wf = parse(
-  readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"),
+  readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
 ) as Workflow;
 const steps = wf.jobs.yarn?.steps ?? [];
 const rust = wf.jobs.rust;
@@ -56,6 +57,8 @@ describe("ci workflow", () => {
     expect(checkout?.with?.["fetch-depth"]).toBe(0);
     const node = steps.find((s) => s.uses?.startsWith("actions/setup-node@v"));
     expect(String(node?.with?.["node-version"])).toBe("22");
+    expect(node?.with?.["cache-dependency-path"]).toBe("legacy/yarn.lock");
+    expect(wf.jobs.yarn?.defaults?.run["working-directory"]).toBe("legacy");
   });
 
   test("runs install, type-check, lint, test in order", () => {
@@ -68,7 +71,7 @@ describe("ci workflow", () => {
   });
 
   test("rust job has safe checkout and runs the gates and policy in order", () => {
-    expect(rust?.defaults?.run["working-directory"]).toBe("rust");
+    expect(rust?.defaults).toBeUndefined();
     const checkout = rust?.steps.find((x) =>
       x.uses?.startsWith("actions/checkout@v"),
     );
@@ -100,8 +103,14 @@ describe("ci workflow", () => {
       "cargo build --release --locked",
       "yarn vitest run test/contracts.test.ts test/coexist.test.ts",
     ]);
-    expect(job?.steps.at(-1)?.env?.HIVE_RUST_BIN).toMatch(
-      /rust\/target\/release\/hive$/,
+    expect(job?.steps.filter((x) => x.run).map((x) => x["working-directory"])).toEqual([
+      undefined,
+      "legacy",
+      undefined,
+      "legacy",
+    ]);
+    expect(job?.steps.at(-1)?.env?.HIVE_RUST_BIN).toBe(
+      "${{ github.workspace }}/target/release/hive",
     );
   });
 });

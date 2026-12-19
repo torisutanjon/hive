@@ -7,7 +7,7 @@ One run of `migration/bench/bench.mjs` measures both versions on the same machin
 ```
 yarn install --frozen-lockfile                 # once, if node_modules is missing
 (cd rust && cargo build --release --locked)
-HIVE_V2_BIN=rust/target/release/hive HIVE_V2_COMMIT=$(git rev-parse HEAD) node migration/bench/bench.mjs   # about 5 minutes
+HIVE_V2_BIN=target/release/hive HIVE_V2_COMMIT=$(git rev-parse HEAD) node migration/bench/bench.mjs   # about 5 minutes
 ```
 
 Linux only (`/proc`). The script uses Node built-ins and temp directories only (it never reads the real `~/.hive`). It needs the network for the `npm install` behind the v1 installed size. It rebuilds `dist/` (gitignored) and leaves it freshly built. Compare runs by median and p95; absolute numbers depend on the machine.
@@ -28,7 +28,7 @@ v1 is `node dist/cli.js` and `node dist/index.js`; v2 is the release `hive` bina
 - **mcp_init** (ms): from spawning the server to receiving the `initialize` response (the request is sent after the `hive listening` line). 30 servers, started one by one in batches of 6. v1 runs from the repo root, v2 from a fresh `git init` app directory.
 - **context_lookup** (ms): `hive_read` of `notes/a.md` over loopback HTTP, request sent to full response. 30 calls against one long-lived server.
 - **mutation** (ms): `hive_write` of a new one-line file, same server, 30 calls. The server pulls, writes, commits and pushes to a local bare origin before it answers. Both versions accept `tools/call` over raw HTTP without a prior `initialize` on the connection.
-- **hook_allow**, **hook_deny** (ms): wall time of one hook process, one discarded warm-up run, then 30. v1: `node hooks/guard.mjs claude hands-careful,hands-mechanical` with `{"tool_name":"Read"}` or `{"tool_name":"Edit"}`. v2: `hive hook dispatch --adapter claude` in a schema-2 app with a trust receipt, the guard policy and the `claude-read.json` / `claude-edit.json` payloads from `rust/tests/fixtures/hooks`, a new `tool_use_id` per sample. v2 does more work per call (manifest, trust check, verdict journal) on a larger payload.
+- **hook_allow**, **hook_deny** (ms): wall time of one hook process, one discarded warm-up run, then 30. v1: `node legacy/hooks/guard.mjs claude hands-careful,hands-mechanical` with `{"tool_name":"Read"}` or `{"tool_name":"Edit"}`. v2: `hive hook dispatch --adapter claude` in a schema-2 app with a trust receipt, the guard policy and the `claude-read.json` / `claude-edit.json` payloads from `tests/fixtures/hooks`, a new `tool_use_id` per sample. v2 does more work per call (manifest, trust check, verdict journal) on a larger payload.
 - **idle_rss** (MiB): `VmRSS` 10 s after that server's `initialize` response. 30 servers.
 - **idle_cpu** (ms): utime + stime from `/proc/<pid>/stat` spent during those 10 s. The resolution is one clock tick (10 ms), so small values read as 0 or 10.
 - **peak_rss** (MiB): `VmHWM` after one `hive_read` and one `hive_write` on each of those servers. Git child processes are not included in either RSS figure.

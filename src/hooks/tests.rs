@@ -1298,7 +1298,7 @@ fn yes_no(b: bool) -> String {
 
 /// Table rows of docs/hook-capabilities.md; `\|` inside a cell is a literal pipe.
 fn doc_rows() -> Vec<Vec<String>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/hook-capabilities.md");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/hook-capabilities.md");
     let text = std::fs::read_to_string(&path).expect("docs/hook-capabilities.md");
     text.lines()
         .filter(|l| l.starts_with("| claude |") || l.starts_with("| codex |"))

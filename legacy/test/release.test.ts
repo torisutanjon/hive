@@ -18,6 +18,7 @@ interface Workflow {
     {
       steps: Step[];
       needs?: string;
+      defaults?: unknown;
       permissions?: Record<string, string>;
       env?: Record<string, string>;
     }
@@ -26,7 +27,7 @@ interface Workflow {
 
 const wf = parse(
   readFileSync(
-    new URL("../.github/workflows/release.yml", import.meta.url),
+    new URL("../../.github/workflows/release.yml", import.meta.url),
     "utf8",
   ),
 ) as Workflow;
@@ -76,6 +77,7 @@ describe("release workflow", () => {
 
   test("has exactly the musl and smoke jobs", () => {
     expect(Object.keys(wf.jobs)).toEqual(["musl", "smoke"]);
+    expect(wf.jobs.musl?.defaults).toBeUndefined();
   });
 
   test("actions pin a major and checkouts drop credentials", () => {
@@ -103,7 +105,7 @@ describe("release workflow", () => {
       (s) => s.uses === "actions/attest-build-provenance@v4",
     );
     expect(musl[attest]?.with?.["subject-path"]).toBe(
-      "rust/dist/hive-x86_64-unknown-linux-musl",
+      "dist/hive-x86_64-unknown-linux-musl",
     );
     expect(attest).toBeGreaterThan(
       musl.findIndex((s) => s.run?.includes("sha256sum")),
@@ -133,7 +135,7 @@ describe("release workflow", () => {
 
 describe("release report", () => {
   const read = (path: string): string =>
-    readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+    readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 
   test("has every required section", () => {
     const report = read("migration/release-report.md");
@@ -174,7 +176,7 @@ describe("release report", () => {
     const dir = "migration/evidence/golden";
     const files = [
       "migration/release-report.md",
-      ...readdirSync(new URL(`../${dir}`, import.meta.url)).map(
+      ...readdirSync(new URL(`../../${dir}`, import.meta.url)).map(
         (name) => `${dir}/${name}`,
       ),
     ];

@@ -32,7 +32,7 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Copies `rust/<rel>` into a fresh `git init -q` tempdir and opens it as a ContextRepo.
+/// Copies `<rel>` into a fresh `git init -q` tempdir and opens it as a ContextRepo.
 fn bundle(rel: &str) -> (tempfile::TempDir, ContextRepo) {
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&manifest_dir().join(rel), dir.path());

@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn yaml_matches_v1() {
         // Front matter split as in v1 src/config.ts.
-        let seed = include_str!("../../seed/project.md").replace("\r\n", "\n");
+        let seed = include_str!("../legacy/seed/project.md").replace("\r\n", "\n");
         let front = seed
             .strip_prefix("---\n")
             .and_then(|rest| rest.split_once("\n---\n"))

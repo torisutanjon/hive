@@ -14,9 +14,6 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v5
         with:
@@ -30,7 +27,7 @@ jobs:
           cp install.sh dist/ && cd dist && sha256sum hive-x86_64-unknown-linux-musl > SHA256SUMS
       - uses: actions/attest-build-provenance@v4
         with:
-          subject-path: rust/dist/hive-x86_64-unknown-linux-musl
+          subject-path: dist/hive-x86_64-unknown-linux-musl
       - run: |
           case "$GITHUB_REF_NAME" in *-*) set -- --prerelease ;; *) set -- ;; esac
           gh release create "$GITHUB_REF_NAME" "$@" --verify-tag --title "$GITHUB_REF_NAME" dist/*
