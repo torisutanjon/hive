@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::{ContextRepo, Git, resolve_for_write};
+use super::{ContextRepo, Git, StorageError, resolve_for_write};
 use crate::domain::{self, Author, DeleteRequest, Project, ReadRequest, WriteRequest};
 
 pub(crate) fn real_git() -> PathBuf {
@@ -918,19 +918,49 @@ pub(crate) fn assert_only_plain_pushes(s: &Shared, log: &Path, pushes: usize) {
         .iter()
         .map(|(_, argv)| &argv[6..]) // after the `-c` prefix
         .filter(|argv| argv[0] == b"push")
+        // `transact` pushes with `-q`, `sync` without.
+        .map(|argv| argv.iter().filter(|a| *a != b"-q").collect::<Vec<_>>())
         .collect();
     assert_eq!(pushed.len(), pushes);
-    let push = [
-        "push",
-        "--porcelain",
-        "-q",
-        "origin",
-        "HEAD:refs/heads/main",
-    ];
+    let push = ["push", "--porcelain", "origin", "HEAD:refs/heads/main"];
     for argv in pushed {
-        assert_eq!(argv, push.map(|a| a.as_bytes().to_vec()));
+        assert!(
+            argv.iter()
+                .copied()
+                .eq(&push.map(|a| a.as_bytes().to_vec()))
+        );
         assert!(argv.iter().all(|a| !a.starts_with(b"+")));
     }
+}
+
+// The other clone's commit can be byte-identical to ours: our push then publishes nothing.
+#[test]
+fn push_that_published_nothing_runs_the_op_again() {
+    let s = shared();
+    let mut runs = 0;
+    let name = s
+        .repo
+        .sync(|| {
+            runs += 1;
+            let next = (1..)
+                .find(|n| !s.local.join(format!("notes/{n}.md")).exists())
+                .unwrap();
+            commit_file(&s.local, &format!("notes/{next}.md"), "new", "m");
+            if runs == 1 {
+                // By a URL no remote has, so our tracking ref does not move
+                // (git 2.56 moves it for a push to a configured remote's URL).
+                let origin = format!("file://{}", s.origin.display());
+                git(&s.local, &["push", "-q", &origin, "HEAD:refs/heads/main"]);
+            }
+            let made = git(&s.local, &["rev-parse", "HEAD"]);
+            Ok::<_, StorageError>((next, Some(made)))
+        })
+        .unwrap();
+    assert_eq!((runs, name), (2, 2));
+    assert_eq!(
+        git(&s.origin, &["rev-parse", "main"]),
+        git(&s.local, &["rev-parse", "HEAD"])
+    );
 }
 
 // GIT-BUSY-001

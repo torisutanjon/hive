@@ -56,6 +56,14 @@ pub enum StorageError {
 
 pub(crate) const PUSH_ATTEMPTS: usize = 3;
 
+/// Whether `push --porcelain` found our ref already there: someone else published
+/// the identical commit, so ours landed nothing.
+fn up_to_date(porcelain: &[u8]) -> bool {
+    porcelain
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(b"="))
+}
+
 /// Whether a `transact` commit is known to be on origin.
 #[derive(Debug)]
 pub enum Landed {
@@ -511,15 +519,20 @@ impl ContextRepo {
             let tip = self.git.output(&["rev-parse", "--verify", "HEAD"])?;
             let (result, made) = op()?;
             let ahead = self.git.output(&["rev-list", "--count", &range]);
+            // No `-q`: it hides the `=` line of a push that published nothing.
             let push = ahead.and_then(|ahead| match ahead.as_str() {
                 "0" => Ok(None),
                 _ => self
                     .git
-                    .call(&["push", "--porcelain", "-q", "origin", &refspec])
+                    .call(&["push", "--porcelain", "origin", &refspec])
                     .map(Some),
             });
             let push = match push {
-                Ok(Some(push)) if !push.status.success() => Ok(push),
+                Ok(Some(push))
+                    if !push.status.success() || (made.is_some() && up_to_date(&push.stdout)) =>
+                {
+                    Ok(push)
+                }
                 Err(error) => Err(error),
                 Ok(_) => return Ok(result),
             };
@@ -527,10 +540,11 @@ impl ContextRepo {
                 self.roll_back(&made, &tip)?;
             }
             let push = push?;
-            let rejected = String::from_utf8_lossy(&push.stdout).lines().any(|line| {
-                line.starts_with('!')
-                    && (line.contains("[rejected]") || line.contains("[remote rejected]"))
-            });
+            let rejected = up_to_date(&push.stdout)
+                || String::from_utf8_lossy(&push.stdout).lines().any(|line| {
+                    line.starts_with('!')
+                        && (line.contains("[rejected]") || line.contains("[remote rejected]"))
+                });
             if !rejected {
                 return Err(StorageError::Unreachable.into());
             }
