@@ -16,6 +16,7 @@ use crate::hooks::{self, Reply};
 use crate::journal::Journal;
 use crate::machine::{Move, TicketStatus};
 use crate::migrate::{self, Mode, Site};
+use crate::mount::{self, MountArgs};
 use crate::onboard::{self, InitArgs, Tty};
 use crate::runtime::{self, Env, RunView};
 use crate::security::{self, TrustError, TrustReceipt};
@@ -111,6 +112,21 @@ enum Command {
     },
     /// Check prerequisites, trust and attach state
     Doctor,
+    /// Mount `hive serve` through openai/mcpfs (experimental; Linux, WSL2)
+    Mount {
+        /// Required: the mount is experimental
+        #[arg(long)]
+        experimental: bool,
+        /// Checkout of openai/mcpfs at the pinned revision
+        #[arg(long, value_name = "DIR")]
+        mcpfs_src: Option<PathBuf>,
+        /// Port of `hive serve`; defaults to PORT
+        #[arg(long)]
+        port: Option<u16>,
+        mountpoint: PathBuf,
+    },
+    /// Remove a mount `hive mount` made
+    Unmount { mountpoint: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -237,6 +253,19 @@ pub fn run() -> ExitCode {
             approve,
         } => migrate_cli(dry_run, status, apply, approve),
         Command::Doctor => doctor_cli(),
+        Command::Mount {
+            experimental,
+            mcpfs_src,
+            port,
+            mountpoint,
+        } => mount::mount(&MountArgs {
+            experimental,
+            mcpfs_src,
+            port,
+            mountpoint,
+        })
+        .map_err(|e| e.to_string()),
+        Command::Unmount { mountpoint } => mount::unmount(&mountpoint).map_err(|e| e.to_string()),
         command => execute(command),
     };
     match result {
@@ -314,7 +343,9 @@ fn execute(command: Command) -> Result<(), String> {
         | Command::Init { .. }
         | Command::Setup { .. }
         | Command::Migrate { .. }
-        | Command::Doctor => return Ok(()),
+        | Command::Doctor
+        | Command::Mount { .. }
+        | Command::Unmount { .. } => return Ok(()),
     };
     let mut stdout = std::io::stdout();
     stdout
