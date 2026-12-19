@@ -1,17 +1,19 @@
 //! owned by HIVE-031
 //! Typed operations published as one commit on the context branch, replayable by op id.
 
-#![cfg_attr(not(test), allow(dead_code))] // wired by HIVE-031 G3
-
 use std::fs;
 use std::path::{Component, Path};
 
+use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::context::{front_meta, meta_of};
 use crate::domain::{Author, DomainError, Project, author_line, authorize, context, sha256};
+use crate::machine::{RunError, RunStatus, TicketStatus};
 use crate::security::TrustReceipt;
 use crate::storage::{ContextRepo, Landed, StorageError};
+use crate::workflow::FRONT;
 
 /// (rel path, bytes); writes only.
 pub type Changes = Vec<(String, Vec<u8>)>;
@@ -40,6 +42,195 @@ pub enum Published<R> {
     },
 }
 
+impl<R> Published<R> {
+    /// Applies `f` to a committed result; the other outcomes have none.
+    pub fn map<S>(
+        self,
+        f: impl FnOnce(R) -> Result<S, DomainError>,
+    ) -> Result<Published<S>, DomainError> {
+        Ok(match self {
+            Self::Committed {
+                op_id,
+                commit,
+                result,
+            } => Published::Committed {
+                op_id,
+                commit,
+                result: f(result)?,
+            },
+            Self::Pending { op_id } => Published::Pending { op_id },
+            Self::Unknown { op_id } => Published::Unknown { op_id },
+        })
+    }
+}
+
+/// `runs/<id>/run.md`.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SharedRun {
+    pub id: String,
+    pub project_id: String,
+    pub ticket: String,
+    pub workflow: String,
+    pub current_stage: String,
+    pub bundle_digest: String,
+    pub status: RunStatus,
+    pub owner: String,
+    pub epoch: u64,
+    pub revision: u64,
+}
+
+pub struct Claim<'a> {
+    pub project_id: &'a str,
+    pub ticket: &'a str,
+    pub workflow: &'a str,
+    pub stage: &'a str,
+    pub bundle_digest: &'a str,
+    /// The claiming actor line.
+    pub owner: &'a str,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct Claimed {
+    pub run: String,
+    pub epoch: u64,
+}
+
+/// The shared changes that start `c.ticket`'s run.
+pub fn claim(repo: &ContextRepo, c: &Claim) -> Result<(Claimed, Changes), DomainError> {
+    let rel = format!("tickets/{}.md", c.ticket);
+    let fail = |message: &str| DomainError::Context(format!("{rel}: {message}"));
+    let ticket: SharedTicket = front_meta(repo, &rel).map_err(|e| match e {
+        DomainError::Context(m) if m == "not found" => fail("not found"),
+        other => other,
+    })?;
+    if ticket.id.as_ref().is_some_and(|id| id != c.ticket) {
+        return Err(fail("id does not match file name"));
+    }
+    if ticket.active_run.is_some_and(|run| !run.is_empty()) {
+        return Err(RunError::ActiveRunExists.into());
+    }
+    let lc = c.ticket.to_ascii_lowercase();
+    let run = format!("{lc}-r{}", next_run(repo, &lc)?);
+    if !run_id_ok(&run) {
+        return Err(context(
+            "ticket id cannot name a shared run; use letters, digits and -",
+        ));
+    }
+    // The enum's own spelling, already quoted: a JSON string is valid YAML.
+    let status =
+        serde_json::to_string(&TicketStatus::InProgress).map_err(|_| DomainError::Internal)?;
+    let mut sets = vec![("status", status), ("assignee", q(c.owner))];
+    if ticket.id.is_none() {
+        sets.push(("id", q(c.ticket)));
+    }
+    sets.push(("active_run", q(&run)));
+    let text = String::from_utf8(read_file(repo, &rel)?).map_err(|_| fail("not UTF-8"))?;
+    let edited = set_front(&rel, &text, &sets)?;
+    if meta_of::<SharedTicket>(&rel, &edited)?.active_run.as_ref() != Some(&run) {
+        return Err(DomainError::Internal);
+    }
+    let shared = SharedRun {
+        id: run.clone(),
+        project_id: c.project_id.into(),
+        ticket: c.ticket.into(),
+        workflow: c.workflow.into(),
+        current_stage: c.stage.into(),
+        bundle_digest: c.bundle_digest.into(),
+        status: RunStatus::Active,
+        owner: c.owner.into(),
+        epoch: 1,
+        revision: 0,
+    };
+    let changes = vec![
+        (format!("runs/{run}/run.md"), run_md(&shared)?),
+        (rel, edited),
+    ];
+    Ok((Claimed { run, epoch: 1 }, changes))
+}
+
+#[derive(Deserialize)]
+struct SharedTicket {
+    id: Option<String>,
+    active_run: Option<String>,
+}
+
+fn read_file(repo: &ContextRepo, rel: &str) -> Result<Vec<u8>, DomainError> {
+    fs::read(repo.resolve_safe(Path::new(rel))?).map_err(|_| DomainError::Internal)
+}
+
+/// Run ids and op ids name files: 1 to 64 of a-z, 0-9 or -.
+fn run_id_ok(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+/// One more than the highest run number history ever held for ticket `lc`.
+fn next_run(repo: &ContextRepo, lc: &str) -> Result<u64, DomainError> {
+    let prefix = format!("{lc}-r");
+    let last = repo
+        .added_paths("runs")?
+        .iter()
+        .filter_map(|path| path.split('/').nth(1)?.strip_prefix(&prefix))
+        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|n| n.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    last.checked_add(1).ok_or(DomainError::Internal)
+}
+
+/// A YAML double-quoted scalar.
+fn q(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
+fn run_md(r: &SharedRun) -> Result<Vec<u8>, DomainError> {
+    let status = serde_json::to_string(&r.status).map_err(|_| DomainError::Internal)?;
+    Ok(format!(
+        "---\nid: {}\nproject_id: {}\nticket: {}\nworkflow: {}\ncurrent_stage: {}\n\
+         bundle_digest: {}\nstatus: {status}\nowner: {}\nepoch: {}\nrevision: {}\n---\n",
+        q(&r.id),
+        q(&r.project_id),
+        q(&r.ticket),
+        q(&r.workflow),
+        q(&r.current_stage),
+        q(&r.bundle_digest),
+        q(&r.owner),
+        r.epoch,
+        r.revision,
+    )
+    .into_bytes())
+}
+
+/// Replaces (or appends) single-line front matter keys, leaving every other line as it was.
+fn set_front(rel: &str, text: &str, sets: &[(&str, String)]) -> Result<Vec<u8>, DomainError> {
+    let fail = |message: String| DomainError::Context(format!("{rel}: {message}"));
+    if text.contains('\r') {
+        return Err(fail("CRLF front matter is not supported".into()));
+    }
+    let front = Regex::new(FRONT).map_err(|_| DomainError::Internal)?;
+    let caps = front
+        .captures(text)
+        .ok_or_else(|| fail("missing frontmatter".into()))?;
+    let mut lines: Vec<String> = caps[1].split('\n').map(String::from).collect();
+    for (key, value) in sets {
+        let prefix = format!("{key}:");
+        let line = format!("{key}: {value}");
+        let Some(at) = lines.iter().position(|l| l.starts_with(&prefix)) else {
+            lines.push(line);
+            continue;
+        };
+        if lines
+            .get(at + 1)
+            .is_some_and(|next| next.starts_with([' ', '\t', '-']))
+        {
+            return Err(fail(format!("{key} must be a single line")));
+        }
+        lines[at] = line;
+    }
+    Ok(format!("---\n{}\n---\n{}", lines.join("\n"), &caps[2]).into_bytes())
+}
+
 #[derive(Serialize, Deserialize)]
 struct OpRecord {
     v: u32,
@@ -56,8 +247,7 @@ pub fn publish<I: Serialize, R: Serialize + DeserializeOwned>(
     req: OpRequest<'_, I>,
     mut validate: impl FnMut(&ContextRepo) -> Result<(R, Changes), DomainError>,
 ) -> Result<Published<R>, DomainError> {
-    let id_byte = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-');
-    if !(1..=64).contains(&req.op_id.len()) || !req.op_id.bytes().all(id_byte) {
+    if !run_id_ok(req.op_id) {
         return Err(context("operation id must be 1 to 64 of a-z, 0-9 or -"));
     }
     let actor = author_line(req.actor)?;
@@ -75,6 +265,10 @@ pub fn publish<I: Serialize, R: Serialize + DeserializeOwned>(
             return Ok(((result, last_commit(repo, &path)?), None));
         }
         let (result, mut changes) = validate(repo)?;
+        // Nothing to change: no op record and no commit.
+        if changes.is_empty() {
+            return Ok(((result, None), None));
+        }
         // `ops/` holds the op records: only this function writes there.
         if changes.iter().any(|(path, _)| under_ops(repo, path)) {
             return Err(DomainError::Internal);

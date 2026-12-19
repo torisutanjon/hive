@@ -662,3 +662,31 @@ fn workflow_symlinked_outside_is_skipped_not_followed() {
         "unknown workflow; available: none"
     );
 }
+
+#[test]
+fn two_clones_create_tickets_with_distinct_keys() {
+    let s = basic();
+    git(s.tmp.path(), &["clone", "-q", "origin.git", "b"]);
+    let other = ContextRepo::new(Git {
+        program: real_git().into(),
+        root: s.tmp.path().join("b"),
+    })
+    .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let create = |repo: &ContextRepo| {
+        barrier.wait();
+        let request = ticket_request("HIVE", "t", developer("Ada"));
+        new_ticket(repo, &s.project, None, request).unwrap().key
+    };
+    let mut keys = std::thread::scope(|scope| {
+        let first = scope.spawn(|| create(&s.repo));
+        let second = scope.spawn(|| create(&other));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    keys.sort();
+    assert_eq!(keys, ["HIVE-001", "HIVE-002"]);
+    assert_eq!(
+        git(&s.origin, &["ls-tree", "--name-only", "main", "tickets/"]),
+        "tickets/HIVE-001.md\ntickets/HIVE-002.md"
+    );
+}

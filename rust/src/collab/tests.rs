@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Changes, OpRequest, Published, publish};
+use super::{Changes, Claim, Claimed, OpRequest, Published, claim, publish};
 use crate::domain::{self, Author, DomainError, ReadRequest, context};
+use crate::machine::RunError;
 use crate::storage::tests::{
     Shared, assert_only_plain_pushes, calls, commit_count, commit_file, git, on_push, racing,
     real_git, reject_pushes, shared, write_script,
@@ -388,4 +389,177 @@ fn pushed_commit_that_origin_dropped_is_unknown_and_rolled_back() {
     assert_eq!(git(&s.local, &["rev-parse", "HEAD"]), tip);
     std::fs::remove_file(hook).unwrap();
     assert_eq!(committed(run(&s, "op-1", 0).unwrap()).1, 1);
+}
+
+const OWNER: &str = "A <a@example.com>";
+
+fn claim_t1(repo: &ContextRepo, ticket: &str) -> Result<(Claimed, Changes), DomainError> {
+    let claimed = Claim {
+        project_id: "proj",
+        ticket,
+        workflow: "standard",
+        stage: "01-intake",
+        bundle_digest: "0",
+        owner: OWNER,
+    };
+    claim(repo, &claimed)
+}
+
+fn publish_claim(s: &Shared) -> Result<Published<Claimed>, DomainError> {
+    let actor = author("A");
+    let request = OpRequest {
+        branch: "main",
+        actor: &actor,
+        op: "run.start",
+        op_id: "op-1",
+        input: &"T-1",
+    };
+    publish(&s.repo, &s.project, None, request, |repo| {
+        claim_t1(repo, "T-1")
+    })
+}
+
+/// A shared repo whose origin holds `tickets/T-1.md` with `text`.
+fn with_ticket(text: &str) -> Shared {
+    let s = shared();
+    commit_file(&s.local, "tickets/T-1.md", text, "ticket");
+    git(&s.local, &["push", "-q", "origin", "main"]);
+    s
+}
+
+fn text_of(changes: &Changes, path: &str) -> String {
+    let (_, bytes) = changes.iter().find(|(p, _)| p == path).unwrap();
+    String::from_utf8(bytes.clone()).unwrap()
+}
+
+fn claim_error(s: &Shared) -> String {
+    claim_t1(&s.repo, "T-1").unwrap_err().to_string()
+}
+
+#[test]
+fn claim_forced_race_loses_to_the_run_already_on_origin() {
+    let (s, _log) = on_push(|tmp| {
+        format!(
+            "'{git}' clone -q '{tmp}/origin.git' '{tmp}/race' && cd '{tmp}/race' && \
+             printf -- '---\\ntitle: \"t\"\\nactive_run: \"t-1-r9\"\\n---\\n' > tickets/T-1.md && \
+             '{git}' -c user.name=Bob -c user.email=bob@example.com -c commit.gpgsign=false \
+             commit -qam race && '{git}' push -q origin main",
+            tmp = tmp.display(),
+            git = real_git().display(),
+        )
+    });
+    commit_file(
+        &s.local,
+        "tickets/T-1.md",
+        "---\ntitle: \"t\"\n---\n",
+        "ticket",
+    );
+    git(&s.local, &["push", "-q", "origin", "main"]);
+    let error = publish_claim(&s).unwrap_err();
+    assert!(
+        matches!(error, DomainError::Run(RunError::ActiveRunExists)),
+        "{error:?}"
+    );
+    assert_eq!(
+        git(&s.origin, &["ls-tree", "--name-only", "main", "runs/"]),
+        ""
+    );
+    assert!(!s.local.join("runs/t-1-r1").exists());
+    assert_eq!(ahead(&s), "0");
+}
+
+#[test]
+fn claim_adds_a_missing_id_and_sets_run_status_and_assignee() {
+    let s = with_ticket("---\ntitle: \"t\"\nstatus: todo\nassignee: \"\"\n---\nbody\n");
+    let (claimed, changes) = claim_t1(&s.repo, "T-1").unwrap();
+    assert_eq!((claimed.run.as_str(), claimed.epoch), ("t-1-r1", 1));
+    assert_eq!(
+        text_of(&changes, "tickets/T-1.md"),
+        "---\ntitle: \"t\"\nstatus: \"in_progress\"\nassignee: \"A <a@example.com>\"\n\
+         id: \"T-1\"\nactive_run: \"t-1-r1\"\n---\nbody\n"
+    );
+    let run = text_of(&changes, "runs/t-1-r1/run.md");
+    assert!(
+        run.contains("\nstatus: \"active\"\nowner: \"A <a@example.com>\"\nepoch: 1\n"),
+        "{run}"
+    );
+}
+
+#[test]
+fn claim_keeps_an_existing_id() {
+    let s = with_ticket("---\nid: T-1\ntitle: t\nactive_run: null\n---\n");
+    let (_, changes) = claim_t1(&s.repo, "T-1").unwrap();
+    let ticket = text_of(&changes, "tickets/T-1.md");
+    assert!(
+        ticket.starts_with("---\nid: T-1\ntitle: t\nactive_run: \"t-1-r1\"\n"),
+        "{ticket}"
+    );
+}
+
+#[test]
+fn claim_refuses_what_it_cannot_edit_safely() {
+    let multi = |key: &str| format!("tickets/T-1.md: {key} must be a single line");
+    let cases = [
+        (
+            "---\r\ntitle: t\r\n---\r\n",
+            "tickets/T-1.md: CRLF front matter is not supported".into(),
+        ),
+        (
+            "---\nactive_run: |\n  x\n---\n",
+            "an active run exists".into(),
+        ),
+        ("---\nactive_run:\n  null\n---\n", multi("active_run")),
+        ("---\nassignee:\n- Bob\n---\n", multi("assignee")),
+        ("---\nstatus: >\n  todo\n---\n", multi("status")),
+        (
+            "---\nid: T-2\n---\n",
+            "tickets/T-1.md: id does not match file name".into(),
+        ),
+        (
+            "no front matter\n",
+            "tickets/T-1.md: missing frontmatter".into(),
+        ),
+    ];
+    for (text, want) in cases {
+        let s = with_ticket(text);
+        assert_eq!(claim_error(&s), want, "{text:?}");
+    }
+    let s = shared();
+    assert_eq!(claim_error(&s), "tickets/T-1.md: not found");
+    let quoted = with_ticket("---\n\"status\": todo\n---\n");
+    assert!(claim_t1(&quoted.repo, "T-1").is_err(), "duplicate key");
+    let dotted = claim_t1(&with_ticket_at("T.1").repo, "T.1").unwrap_err();
+    assert_eq!(
+        dotted.to_string(),
+        "ticket id cannot name a shared run; use letters, digits and -"
+    );
+}
+
+fn with_ticket_at(name: &str) -> Shared {
+    let s = shared();
+    commit_file(
+        &s.local,
+        &format!("tickets/{name}.md"),
+        "---\ntitle: t\n---\n",
+        "ticket",
+    );
+    s
+}
+
+#[test]
+fn next_run_counts_a_run_that_was_deleted_from_history() {
+    let s = with_ticket("---\ntitle: t\n---\n");
+    commit_file(&s.local, "runs/t-1-r3/run.md", "x", "run");
+    git(&s.local, &["rm", "-rq", "runs"]);
+    git(&s.local, &["commit", "-qm", "drop"]);
+    assert_eq!(claim_t1(&s.repo, "T-1").unwrap().0.run, "t-1-r4");
+}
+
+#[test]
+fn empty_changes_commit_nothing() {
+    let s = shared();
+    let count = commit_count(&s.origin);
+    let (commit, result) = committed(publish_paths(&s, &[]).unwrap());
+    assert_eq!((commit, result), (None, 1));
+    assert_eq!(commit_count(&s.origin), count);
 }

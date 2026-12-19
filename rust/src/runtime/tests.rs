@@ -12,7 +12,7 @@ use crate::context::{bundle_digest, bundle_snapshot};
 use crate::evidence::fingerprint;
 use crate::machine::{Caller, RunError};
 use crate::security::TrustError;
-use crate::storage::tests::real_git;
+use crate::storage::tests::{git as out, real_git, ungated};
 
 pub(crate) const TICKET: &str = "T-1";
 pub(crate) const PROJECT: &str = "proj";
@@ -789,4 +789,139 @@ fn verify_refuses_a_changed_workflow_before_spawning() {
         Err(DomainError::Run(RunError::WorkflowChanged))
     ));
     assert!(f.journal.read().unwrap().runs[&v.run].attempts.is_empty());
+}
+
+/// One developer: their clone of the context repo, app repo and journal.
+struct Dev {
+    ctx_root: PathBuf,
+    ctx: ContextRepo,
+    app: Git,
+    journal: Journal,
+    actor: Author,
+}
+
+impl Dev {
+    fn new(tmp: &Path, name: &str) -> Self {
+        let ctx_root = tmp.join(name);
+        git(tmp, &["clone", "-q", "origin.git", name]);
+        git(&ctx_root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let app_root = tmp.join(format!("{name}-app"));
+        std::fs::create_dir(&app_root).unwrap();
+        git(&app_root, &["init", "-q"]);
+        std::fs::write(app_root.join("README.md"), "app\n").unwrap();
+        git(&app_root, &["add", "."]);
+        git(&app_root, &["commit", "-q", "-m", "init"]);
+        let program = real_git().into_os_string();
+        let ctx = ContextRepo::new(Git {
+            program: program.clone(),
+            root: ctx_root.clone(),
+        })
+        .unwrap();
+        let state_dir = tmp.join(format!("{name}-state"));
+        std::fs::create_dir(&state_dir).unwrap();
+        let journal = Journal::open(&state_dir, PROJECT, &[&ctx_root, &app_root]).unwrap();
+        Self {
+            ctx_root,
+            ctx,
+            app: Git {
+                program,
+                root: app_root,
+            },
+            journal,
+            actor: Author {
+                name: name.into(),
+                email: format!("{}@example.com", name.to_lowercase()),
+            },
+        }
+    }
+}
+
+/// A bare origin holding the runtime bundle and ticket T-1, and two developers' clones.
+fn pair() -> (TempDir, Dev, Dev) {
+    let tmp = TempDir::new().unwrap();
+    let seed = tmp.path().join("seed");
+    copy_dir(&manifest_dir().join("tests/fixtures/icm/runtime"), &seed);
+    std::fs::create_dir(seed.join("tickets")).unwrap();
+    let ticket = "---\ntitle: \"t\"\nstatus: todo\nassignee: \"\"\n---\n";
+    std::fs::write(seed.join("tickets/T-1.md"), ticket).unwrap();
+    git(&seed, &["init", "-q", "-b", "main"]);
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "seed"]);
+    git(tmp.path(), &["clone", "-q", "--bare", "seed", "origin.git"]);
+    let (a, b) = (Dev::new(tmp.path(), "Ada"), Dev::new(tmp.path(), "Bob"));
+    (tmp, a, b)
+}
+
+#[test]
+fn two_clones_claim_one_ticket_one_winner() {
+    let (tmp, a, b) = pair();
+    let origin = tmp.path().join("origin.git");
+    let (_app, project) = ungated();
+    let receipt = receipt_for(PROJECT, bundle_digest(&bundle_snapshot(&a.ctx).unwrap()));
+    let barrier = Barrier::new(2);
+    let claim = |dev: &Dev, op_id: &str| {
+        let owner = format!("{} <{}>", dev.actor.name, dev.actor.email);
+        let env = Env {
+            ctx: &dev.ctx,
+            app: &dev.app,
+            project_id: PROJECT,
+            workflow: "standard",
+            journal: &dev.journal,
+            receipt: Some(&receipt),
+            owner,
+            now: &now,
+        };
+        set_ticket_status(&env, TICKET, TicketStatus::Ready).unwrap();
+        let shared = super::Shared {
+            project: &project,
+            branch: "main",
+            actor: &dev.actor,
+            op_id,
+        };
+        barrier.wait();
+        start_shared(&env, &shared, TICKET)
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| claim(&a, "op-a"));
+        let second = scope.spawn(|| claim(&b, "op-b"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let (winner, loser, won, lost) = match (first, second) {
+        (Ok(won), Err(lost)) => (&a, &b, won, lost),
+        (Err(lost), Ok(won)) => (&b, &a, won, lost),
+        other => panic!("not one winner: {other:?}"),
+    };
+    let Published::Committed { op_id, result, .. } = won else {
+        panic!("not committed");
+    };
+    assert_eq!((result.run.as_str(), result.epoch), ("t-1-r1", 1));
+    assert!(
+        matches!(lost, DomainError::Run(RunError::ActiveRunExists)),
+        "{lost:?}"
+    );
+    let show = ["show", "--name-only", "--format=", "main"];
+    assert_eq!(
+        out(&origin, &show),
+        format!("ops/{op_id}.json\nruns/t-1-r1/run.md\ntickets/T-1.md")
+    );
+    assert_eq!(
+        out(&origin, &["ls-tree", "--name-only", "main", "runs/"]),
+        "runs/t-1-r1"
+    );
+    let ticket = out(&origin, &["show", "main:tickets/T-1.md"]);
+    let owner = format!("{} <{}>", winner.actor.name, winner.actor.email);
+    assert!(ticket.contains("\nstatus: \"in_progress\"\n"), "{ticket}");
+    assert!(
+        ticket.contains(&format!("\nassignee: \"{owner}\"\n")),
+        "{ticket}"
+    );
+    let ahead = ["rev-list", "--count", "origin/main..HEAD"];
+    assert_eq!(out(&loser.ctx_root, &ahead), "0");
+    assert!(loser.journal.read().unwrap().runs.is_empty());
+    assert!(winner.journal.read().unwrap().runs.contains_key("t-1-r1"));
+    let run = crate::context::active_run(&winner.ctx, PROJECT, TICKET).unwrap();
+    assert_eq!(
+        (run.id.as_str(), run.current_stage.as_str()),
+        ("t-1-r1", "01-intake")
+    );
 }

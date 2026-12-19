@@ -440,6 +440,26 @@ impl ContextRepo {
         Ok(names)
     }
 
+    /// Every path under `dir` that history ever added, deleted ones included.
+    pub fn added_paths(&self, dir: &str) -> Result<Vec<String>, StorageError> {
+        let dir = format!("{dir}/");
+        let log = [
+            "log",
+            "--format=",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "--",
+            &dir,
+        ];
+        let added = self.git.output(&log)?;
+        Ok(added
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
     /// Pulls origin into a clean tree under the lock; no origin = no-op. Never commits.
     pub fn refresh(&self) -> Result<(), StorageError> {
         let _lock = self.lock()?;
@@ -503,7 +523,6 @@ impl ContextRepo {
 
     /// Like `sync`, but only on `branch` with nothing unpublished, and says whether the
     /// commit is known to have reached origin.
-    #[cfg_attr(not(test), expect(dead_code))] // wired by the typed ops in HIVE-031 G3
     pub fn transact<T, E: From<StorageError>>(
         &self,
         branch: &str,

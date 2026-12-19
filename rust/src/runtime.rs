@@ -5,9 +5,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::agents;
+use crate::collab::{self, Claim, OpRequest, Published};
 use crate::commands::{self, CommandError, Outcome};
 use crate::context::{self, Stage, bundle_digest, bundle_snapshot};
-use crate::domain::DomainError;
+use crate::domain::{Author, DomainError, Project, author_line};
 use crate::evidence::{self, EvidenceError, Fingerprint};
 use crate::journal::Journal;
 use crate::machine::RunStatus;
@@ -177,6 +178,79 @@ pub fn start(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
         }])
     })?;
     view_of(&state, &started, &stages)
+}
+
+/// What a shared (origin-backed) op needs on top of `Env`.
+pub struct Shared<'a> {
+    pub project: &'a Project,
+    pub branch: &'a str,
+    pub actor: &'a Author,
+    pub op_id: &'a str,
+}
+
+/// `start` for a shared context repo: the claim reaches origin before the local journal.
+pub fn start_shared(
+    env: &Env,
+    sh: &Shared,
+    ticket: &str,
+) -> Result<Published<RunView>, DomainError> {
+    let bundle = trust(env)?;
+    valid_ticket(ticket)?;
+    let stages = bundle.stages(env)?;
+    let first = stages.first().ok_or(DomainError::Internal)?.id.clone();
+    let actor = author_line(sh.actor)?;
+    let local = env.journal.read()?;
+    if local.ticket_status(ticket) != TicketStatus::Ready {
+        return Err(RunError::IllegalStatus.into());
+    }
+    if local.active_run_of(ticket).is_some() {
+        return Err(RunError::ActiveRunExists.into());
+    }
+    let request = OpRequest {
+        branch: sh.branch,
+        actor: sh.actor,
+        op: "run.start",
+        op_id: sh.op_id,
+        input: &serde_json::json!({ "ticket": ticket }),
+    };
+    let claim = Claim {
+        project_id: env.project_id,
+        ticket,
+        workflow: env.workflow,
+        stage: &first,
+        bundle_digest: &bundle.digest,
+        owner: &actor,
+    };
+    let published = collab::publish(env.ctx, sh.project, env.receipt, request, |repo| {
+        collab::claim(repo, &claim)
+    })?;
+    // The local journal follows only once origin has the claim.
+    published.map(|claimed| {
+        let expires = (env.now)() + machine::LEASE_TTL;
+        let state = env
+            .journal
+            .transact(|st| {
+                // A replay appends only what is missing.
+                if st.runs.contains_key(&claimed.run) {
+                    return Ok(vec![]);
+                }
+                Ok(vec![Event::RunStarted {
+                    run: claimed.run.clone(),
+                    ticket: ticket.into(),
+                    stage: first.clone(),
+                    workflow: bundle.digest.clone(),
+                    owner: env.owner.clone(),
+                    expires,
+                }])
+            })
+            .map_err(|e| {
+                DomainError::Context(format!(
+                    "run {} is on origin, but the local journal refused it ({e}); replay with --op {}",
+                    claimed.run, sh.op_id
+                ))
+            })?;
+        view_of(&state, &claimed.run, &stages)
+    })
 }
 
 pub fn advance(

@@ -6,6 +6,7 @@ use std::process::{Command as Process, ExitCode, Stdio};
 
 use clap::{ArgGroup, Parser, Subcommand};
 
+use crate::collab::Published;
 use crate::config;
 use crate::domain::{
     self, Author, DeleteRequest, DomainError, Project, ReadRequest, WriteRequest, WriteResult,
@@ -102,12 +103,16 @@ enum HookCommand {
 enum RunCommand {
     Start {
         ticket: String,
+        #[arg(long)]
+        op: Option<String>,
     },
     Status {
         ticket: String,
     },
     Claim {
         run: String,
+        #[arg(long)]
+        op: Option<String>,
     },
     #[command(group(ArgGroup::new("move").required(true).args(["to", "rework", "complete"])))]
     Advance {
@@ -122,6 +127,8 @@ enum RunCommand {
         rework: Option<String>,
         #[arg(long)]
         complete: bool,
+        #[arg(long)]
+        op: Option<String>,
     },
     Verify {
         run: String,
@@ -140,6 +147,8 @@ enum RunCommand {
         rev: u64,
         #[arg(long)]
         epoch: u64,
+        #[arg(long)]
+        op: Option<String>,
     },
     Unblock {
         run: String,
@@ -147,6 +156,8 @@ enum RunCommand {
         rev: u64,
         #[arg(long)]
         epoch: u64,
+        #[arg(long)]
+        op: Option<String>,
     },
     Abandon {
         run: String,
@@ -154,6 +165,8 @@ enum RunCommand {
         rev: u64,
         #[arg(long)]
         epoch: u64,
+        #[arg(long)]
+        op: Option<String>,
     },
     TicketStatus {
         ticket: String,
@@ -167,7 +180,12 @@ pub fn run() -> ExitCode {
     };
     let result = match command {
         Command::Serve => return serve::run(),
-        Command::Run(command) => run_command(command),
+        Command::Run(command) => {
+            return run_command(command).unwrap_or_else(|message| {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            });
+        }
         Command::Hook(HookCommand::Dispatch { adapter, context }) => {
             return hook_dispatch(&adapter, context);
         }
@@ -560,14 +578,16 @@ fn cli_receipt(project: &Project) -> Result<Option<TrustReceipt>, String> {
 }
 
 /// `hive run ...`: composes `runtime::*` ops.
-fn run_command(command: RunCommand) -> Result<(), String> {
+fn run_command(command: RunCommand) -> Result<ExitCode, String> {
     // The TTY check comes before anything else, and the refusal before the journal exists.
     if let RunCommand::Approve { run, .. } = &command {
         confirm_run_id(run)?;
     }
-    let id = app_manifest().ok().map(|(_, m)| m.project_id);
-    let receipt = match id {
-        Some(id) => security::load_receipt(&state_dir()?, &id).map_err(|e| text(e.into()))?,
+    let manifest = app_manifest().ok().map(|(_, m)| m);
+    let receipt = match &manifest {
+        Some(m) => {
+            security::load_receipt(&state_dir()?, &m.project_id).map_err(|e| text(e.into()))?
+        }
         None => None,
     };
     let receipt = receipt
@@ -608,17 +628,55 @@ fn run_command(command: RunCommand) -> Result<(), String> {
         owner: format!("{} <{}>", author.name, author.email),
         now: &now,
     };
-    let output = run_op(&env, command).map_err(text)?;
+    // Only `Start` publishes so far; with no origin every command stays local.
+    let (output, code) = match &command {
+        RunCommand::Start { ticket, op } if repo.shared().map_err(|e| text(e.into()))? => {
+            let branch = manifest
+                .map(|m| m.context.branch)
+                .ok_or("run commands need a schema-2 project manifest")?;
+            let op_id = match op {
+                Some(op) => op.clone(),
+                None => onboard::new_uuid().map_err(text)?,
+            };
+            let shared = runtime::Shared {
+                project: &project,
+                branch: &branch,
+                actor: &author,
+                op_id: &op_id,
+            };
+            let published = runtime::start_shared(&env, &shared, ticket).map_err(text)?;
+            show_published(published)
+        }
+        _ => (run_op(&env, command).map_err(text)?, ExitCode::SUCCESS),
+    };
     std::io::stdout()
         .write_all(output.as_bytes())
-        .map_err(|_| "cannot write to stdout".into())
+        .map_err(|_| "cannot write to stdout")?;
+    Ok(code)
+}
+
+/// An outcome origin has not confirmed exits 75 (try again), naming the op id to replay.
+fn show_published(published: Published<RunView>) -> (String, ExitCode) {
+    let unconfirmed = |status: &str, op_id: String| {
+        let op_id = serde_json::Value::from(op_id);
+        let line = format!("{{\"status\":\"{status}\",\"op_id\":{op_id}}}\n");
+        (line, ExitCode::from(75))
+    };
+    match published {
+        Published::Committed { op_id, result, .. } => (
+            format!("{}op_id: {op_id}\n", show(&result)),
+            ExitCode::SUCCESS,
+        ),
+        Published::Pending { op_id } => unconfirmed("pending", op_id),
+        Published::Unknown { op_id } => unconfirmed("unknown", op_id),
+    }
 }
 
 fn run_op(env: &Env, command: RunCommand) -> Result<String, DomainError> {
     let view = match command {
-        RunCommand::Start { ticket } => runtime::start(env, &ticket)?,
+        RunCommand::Start { ticket, .. } => runtime::start(env, &ticket)?,
         RunCommand::Status { ticket } => runtime::status(env, &ticket)?,
-        RunCommand::Claim { run } => runtime::claim(env, &run)?,
+        RunCommand::Claim { run, .. } => runtime::claim(env, &run)?,
         RunCommand::Advance {
             run,
             rev,
@@ -626,6 +684,7 @@ fn run_op(env: &Env, command: RunCommand) -> Result<String, DomainError> {
             to,
             rework,
             complete,
+            ..
         } => {
             let mv = match (to, rework, complete) {
                 (Some(stage), None, false) => Move::Advance(stage),
@@ -651,9 +710,15 @@ fn run_op(env: &Env, command: RunCommand) -> Result<String, DomainError> {
             runtime::approve(env, &run, rev)?;
             return Ok("approved\n".into());
         }
-        RunCommand::Block { run, rev, epoch } => runtime::block(env, &run, rev, epoch)?,
-        RunCommand::Unblock { run, rev, epoch } => runtime::unblock(env, &run, rev, epoch)?,
-        RunCommand::Abandon { run, rev, epoch } => runtime::abandon(env, &run, rev, epoch)?,
+        RunCommand::Block {
+            run, rev, epoch, ..
+        } => runtime::block(env, &run, rev, epoch)?,
+        RunCommand::Unblock {
+            run, rev, epoch, ..
+        } => runtime::unblock(env, &run, rev, epoch)?,
+        RunCommand::Abandon {
+            run, rev, epoch, ..
+        } => runtime::abandon(env, &run, rev, epoch)?,
         RunCommand::TicketStatus { ticket, status } => {
             let to: TicketStatus = serde_json::from_value(serde_json::Value::String(status))
                 .map_err(|_| domain::context("unknown ticket status"))?;
