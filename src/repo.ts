@@ -24,6 +24,8 @@ export type Repo = {
   newTicket(key: string, title: string, author: Developer): Promise<TicketResult>;
 };
 
+const SCHEMA2 = 'context repo uses Hive schema 2; upgrade Hive';
+
 const gitEnv = (): NodeJS.ProcessEnv => ({
   ...process.env,
   GIT_TERMINAL_PROMPT: '0',
@@ -78,15 +80,34 @@ export function createRepo(root: string, opts: RepoOptions = {}): Repo {
     return origin;
   };
   const branch = async (): Promise<string> => (await git(['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
-  const pull = async (): Promise<void> => {
+  const marked = async (rev: string): Promise<boolean> => {
     try {
-      await git(['pull', '-q', '--rebase', 'origin', await branch()]);
+      await git(['cat-file', '-e', `${rev}:schema.json`]);
+      return true;
     } catch {
-      try {
-        await git(['rebase', '--abort']);
-      } catch {
-        throw new ContextError("can't reach origin; nothing written");
-      }
+      return false;
+    }
+  };
+  // Fetches origin's branch into FETCH_HEAD and refuses a schema-2 tip. Moves only remote-tracking refs.
+  const fetchChecked = async (): Promise<void> => {
+    try {
+      await git(['fetch', '-q', 'origin', await branch()]);
+    } catch {
+      throw new ContextError("can't reach origin; nothing written");
+    }
+    if (await marked('FETCH_HEAD')) throw new ContextError(SCHEMA2);
+  };
+  // Before anything that commits: v1 never writes a schema-2 tip, local or on origin.
+  const refuseSchema2 = async (): Promise<void> => {
+    if (await marked('HEAD')) throw new ContextError(SCHEMA2);
+    if (await hasOrigin()) await fetchChecked();
+  };
+  const pull = async (): Promise<void> => {
+    await fetchChecked();
+    try {
+      await git(['rebase', '-q', 'FETCH_HEAD']);
+    } catch {
+      await git(['rebase', '--abort']).catch(() => undefined);
       throw new ContextError('context repo diverged from origin; resolve it by hand in the context repo');
     }
     lastPull = Date.now();
@@ -104,6 +125,7 @@ export function createRepo(root: string, opts: RepoOptions = {}): Repo {
     Number((await git(['rev-list', '--count', `origin/${await branch()}..HEAD`])).trim()) > 0;
   const mutate = <T extends { commit: string | null }>(op: () => Promise<T>): Promise<T> =>
     locked(async () => {
+      await refuseSchema2();
       await commitManualEdits();
       if (!(await hasOrigin())) return op();
       await pull();
@@ -183,6 +205,13 @@ export function createRepo(root: string, opts: RepoOptions = {}): Repo {
     refresh: () =>
       locked(async () => {
         if (!(await hasOrigin()) || Date.now() - lastPull < (opts.pullTtlMs ?? 30_000)) return;
+        try {
+          await refuseSchema2();
+        } catch (e) {
+          console.warn(`hive: ${(e as Error).message}`);
+          lastPull = Date.now();
+          return;
+        }
         await commitManualEdits();
         try {
           await pull();

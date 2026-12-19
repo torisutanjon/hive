@@ -134,12 +134,28 @@ pub fn project_id(project: &Project) -> Result<Option<String>, DomainError> {
     manifest_id(project)
 }
 
+const SCHEMA2_NO_MANIFEST: &str =
+    "context repo uses Hive schema 2; add .hive/project.yaml to this project";
+
+/// The context carries the schema-2 marker (`schema.json`, any content; migrate parses it).
+pub(crate) fn marked(repo: &ContextRepo) -> Result<bool, DomainError> {
+    let root = repo.resolve_safe(Path::new(""))?;
+    match root.join("schema.json").symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(DomainError::Internal),
+    }
+}
+
 pub(crate) fn authorize(
     repo: &ContextRepo,
     project: &Project,
     receipt: Option<&TrustReceipt>,
 ) -> Result<(), DomainError> {
     let Some(id) = manifest_id(project)? else {
+        if marked(repo)? {
+            return Err(context(SCHEMA2_NO_MANIFEST));
+        }
         return Ok(());
     };
     let receipt = receipt.ok_or(TrustError::Missing)?;
@@ -663,9 +679,16 @@ pub fn new_ticket(
             .saturating_add(1);
         let k = format!("{key}-{next:03}");
         let path = format!("tickets/{k}.md");
-        let content = format!(
-            "---\ntitle: {quoted}\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# {k}: {title}\n"
-        );
+        let content = if marked(repo)? {
+            let qid = serde_json::to_string(&k).map_err(|_| DomainError::Internal)?;
+            format!(
+                "---\nid: {qid}\ntitle: {quoted}\nsummary: {quoted}\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# {k}: {title}\n"
+            )
+        } else {
+            format!(
+                "---\ntitle: {quoted}\nstatus: todo\nassignee: \"\"\nlinks: []\n---\n\n# {k}: {title}\n"
+            )
+        };
         let message = format!("{k}: new ticket");
         let (written, made) = write_locked(repo, &path, &content, None, &message, &author)?;
         let result = TicketResult {
