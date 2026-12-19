@@ -40,6 +40,8 @@ pub enum RunError {
     NotOwner,
     #[error("fenced by a newer lease")]
     Fenced,
+    #[error("the run holder changed; nothing written, rerun")]
+    HolderChanged,
     #[error("illegal stage move")]
     IllegalMove,
     #[error("missing gate evidence")]

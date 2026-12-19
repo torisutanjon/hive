@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::context::{front_meta, meta_of};
 use crate::domain::{Author, DomainError, Project, author_line, authorize, context, sha256};
 use crate::machine::{RunError, RunStatus, TicketStatus};
+use crate::runtime::valid_ticket;
 use crate::security::TrustReceipt;
 use crate::storage::{ContextRepo, Landed, StorageError};
 use crate::workflow::FRONT;
@@ -116,10 +117,10 @@ pub fn claim(repo: &ContextRepo, c: &Claim) -> Result<(Claimed, Changes), Domain
             "ticket id cannot name a shared run; use letters, digits and -",
         ));
     }
-    // The enum's own spelling, already quoted: a JSON string is valid YAML.
-    let status =
-        serde_json::to_string(&TicketStatus::InProgress).map_err(|_| DomainError::Internal)?;
-    let mut sets = vec![("status", status), ("assignee", q(c.owner))];
+    let mut sets = vec![
+        ("status", status(TicketStatus::InProgress)?),
+        ("assignee", q(c.owner)),
+    ];
     if ticket.id.is_none() {
         sets.push(("id", q(c.ticket)));
     }
@@ -156,6 +157,152 @@ struct SharedTicket {
 
 fn read_file(repo: &ContextRepo, rel: &str) -> Result<Vec<u8>, DomainError> {
     fs::read(repo.resolve_safe(Path::new(rel))?).map_err(|_| DomainError::Internal)
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct TakenOver {
+    pub run: String,
+    pub owner: String,
+    pub epoch: u64,
+    pub from: Option<String>,
+}
+
+/// Hands `run` to `actor`. `holder` is the owner the caller agreed to replace.
+pub fn take_over(
+    repo: &ContextRepo,
+    run: &str,
+    actor: &str,
+    holder: Option<&str>,
+) -> Result<(TakenOver, Changes), DomainError> {
+    let mut r = live_run(repo, run)?;
+    let mut taken = TakenOver {
+        run: run.into(),
+        owner: actor.into(),
+        epoch: r.epoch,
+        from: None,
+    };
+    if r.owner == actor {
+        return Ok((taken, vec![]));
+    }
+    if holder != Some(r.owner.as_str()) {
+        return Err(RunError::HolderChanged.into());
+    }
+    taken.from = Some(std::mem::replace(&mut r.owner, actor.into()));
+    r.epoch = r.epoch.checked_add(1).ok_or(DomainError::Internal)?;
+    taken.epoch = r.epoch;
+    let ticket = edit_ticket(repo, &r.ticket, &[("assignee", q(actor))])?;
+    Ok((taken, vec![run_change(&r)?, ticket]))
+}
+
+pub struct Checkpoint<'a> {
+    pub run: &'a str,
+    pub actor: &'a str,
+    pub epoch: u64,
+    /// The revision the move was decided on.
+    pub rev: u64,
+    pub stage: &'a str,
+    pub revision: u64,
+    pub status: RunStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct Checkpointed {
+    pub run: String,
+    pub revision: u64,
+    pub stage: String,
+    pub status: RunStatus,
+}
+
+/// Records a run move on origin, fenced by the tip's lease.
+pub fn checkpoint(
+    repo: &ContextRepo,
+    c: &Checkpoint,
+) -> Result<(Checkpointed, Changes), DomainError> {
+    let mut r = live_run(repo, c.run)?;
+    fence(&r, c.actor, c.epoch, c.rev)?;
+    r.current_stage = c.stage.into();
+    r.revision = c.revision;
+    r.status = c.status;
+    let mut changes = vec![run_change(&r)?];
+    let free = ("active_run", "null".to_string());
+    let sets = match c.status {
+        RunStatus::Complete => Some(vec![("status", status(TicketStatus::Done)?), free]),
+        RunStatus::Abandoned => Some(vec![
+            ("status", status(TicketStatus::Ready)?),
+            ("assignee", q("")),
+            free,
+        ]),
+        RunStatus::Active | RunStatus::Blocked => None,
+    };
+    if let Some(sets) = sets {
+        changes.push(edit_ticket(repo, &r.ticket, &sets)?);
+    }
+    let done = Checkpointed {
+        run: c.run.into(),
+        revision: c.revision,
+        stage: c.stage.into(),
+        status: c.status,
+    };
+    Ok((done, changes))
+}
+
+/// The epoch comes first, so a superseded holder reads "fenced".
+fn fence(r: &SharedRun, actor: &str, epoch: u64, rev: u64) -> Result<(), RunError> {
+    if r.epoch != epoch {
+        return Err(RunError::Fenced);
+    }
+    if r.owner != actor {
+        return Err(RunError::NotOwner);
+    }
+    if r.revision != rev {
+        return Err(RunError::StaleRevision {
+            current: r.revision,
+        });
+    }
+    Ok(())
+}
+
+/// `runs/<run>/run.md` of a run that is still active or blocked.
+fn live_run(repo: &ContextRepo, run: &str) -> Result<SharedRun, DomainError> {
+    if !run_id_ok(run) {
+        return Err(context("invalid run id"));
+    }
+    let rel = format!("runs/{run}/run.md");
+    let r: SharedRun = front_meta(repo, &rel)?;
+    if r.id != run {
+        return Err(DomainError::Context(format!(
+            "{rel}: id does not match its folder"
+        )));
+    }
+    // The ticket names a file, and it comes from the shared repo.
+    valid_ticket(&r.ticket)?;
+    if !matches!(r.status, RunStatus::Active | RunStatus::Blocked) {
+        return Err(RunError::NotActive.into());
+    }
+    Ok(r)
+}
+
+fn run_change(r: &SharedRun) -> Result<(String, Vec<u8>), DomainError> {
+    Ok((format!("runs/{}/run.md", r.id), run_md(r)?))
+}
+
+/// `tickets/<ticket>.md` with `sets` applied, and still parsing.
+fn edit_ticket(
+    repo: &ContextRepo,
+    ticket: &str,
+    sets: &[(&str, String)],
+) -> Result<(String, Vec<u8>), DomainError> {
+    let rel = format!("tickets/{ticket}.md");
+    let text = String::from_utf8(read_file(repo, &rel)?)
+        .map_err(|_| DomainError::Context(format!("{rel}: not UTF-8")))?;
+    let edited = set_front(&rel, &text, sets)?;
+    meta_of::<SharedTicket>(&rel, &edited)?;
+    Ok((rel, edited))
+}
+
+/// A ticket status as the enum spells it, quoted: a JSON string is valid YAML.
+fn status(to: TicketStatus) -> Result<String, DomainError> {
+    serde_json::to_string(&to).map_err(|_| DomainError::Internal)
 }
 
 /// Run ids and op ids name files: 1 to 64 of a-z, 0-9 or -.

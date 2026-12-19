@@ -4,9 +4,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Changes, Claim, Claimed, OpRequest, Published, claim, publish};
+use super::{
+    Changes, Checkpoint, Claim, Claimed, OpRequest, Published, checkpoint, claim, publish,
+    take_over,
+};
 use crate::domain::{self, Author, DomainError, ReadRequest, context};
-use crate::machine::RunError;
+use crate::machine::{RunError, RunStatus};
 use crate::storage::tests::{
     Shared, assert_only_plain_pushes, calls, commit_count, commit_file, git, on_push, racing,
     real_git, reject_pushes, shared, write_script,
@@ -562,4 +565,123 @@ fn empty_changes_commit_nothing() {
     let (commit, result) = committed(publish_paths(&s, &[]).unwrap());
     assert_eq!((commit, result), (None, 1));
     assert_eq!(commit_count(&s.origin), count);
+}
+
+const BOB: &str = "Bob <bob@example.com>";
+
+/// Puts a change set in the working tree, as a publish would leave it.
+fn apply(s: &Shared, changes: &Changes) {
+    for (path, bytes) in changes {
+        let abs = s.local.join(path);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(abs, bytes).unwrap();
+    }
+}
+
+/// T-1 claimed by OWNER, in the working tree.
+fn claimed() -> Shared {
+    let s = with_ticket("---\ntitle: t\nstatus: todo\nassignee: \"\"\n---\nbody\n");
+    let (_, changes) = claim_t1(&s.repo, "T-1").unwrap();
+    apply(&s, &changes);
+    s
+}
+
+fn read(s: &Shared, path: &str) -> String {
+    std::fs::read_to_string(s.local.join(path)).unwrap()
+}
+
+fn at<'a>(actor: &'a str, epoch: u64, rev: u64, status: RunStatus) -> Checkpoint<'a> {
+    Checkpoint {
+        run: "t-1-r1",
+        actor,
+        epoch,
+        rev,
+        stage: "02-plan",
+        revision: rev + 1,
+        status,
+    }
+}
+
+fn refused<T: std::fmt::Debug>(result: Result<T, DomainError>) -> RunError {
+    match result {
+        Err(DomainError::Run(e)) => e,
+        other => panic!("expected a run error, got {other:?}"),
+    }
+}
+
+#[test]
+fn takeover_changes_owner_epoch_and_assignee_only() {
+    let s = claimed();
+    let (run, ticket) = (read(&s, "runs/t-1-r1/run.md"), read(&s, "tickets/T-1.md"));
+    let (taken, changes) = take_over(&s.repo, "t-1-r1", BOB, Some(OWNER)).unwrap();
+    assert_eq!((taken.owner.as_str(), taken.epoch), (BOB, 2));
+    assert_eq!(taken.from.as_deref(), Some(OWNER));
+    assert_eq!(
+        text_of(&changes, "runs/t-1-r1/run.md"),
+        run.replace(OWNER, BOB).replace("epoch: 1", "epoch: 2")
+    );
+    assert_eq!(
+        text_of(&changes, "tickets/T-1.md"),
+        ticket.replace(OWNER, BOB)
+    );
+}
+
+#[test]
+fn takeover_by_the_holder_changes_nothing() {
+    let s = claimed();
+    let (taken, changes) = take_over(&s.repo, "t-1-r1", OWNER, None).unwrap();
+    assert_eq!((taken.epoch, taken.from, changes.len()), (1, None, 0));
+}
+
+#[test]
+fn takeover_refuses_a_holder_that_was_not_confirmed() {
+    let s = claimed();
+    for confirmed in [None, Some("Eve <eve@example.com>")] {
+        let got = take_over(&s.repo, "t-1-r1", BOB, confirmed);
+        assert_eq!(refused(got), RunError::HolderChanged);
+    }
+    assert!(take_over(&s.repo, "../t-1", BOB, None).is_err());
+}
+
+#[test]
+fn checkpoint_fences_epoch_before_owner_before_revision() {
+    let s = claimed();
+    let check = |c| refused(checkpoint(&s.repo, &c));
+    let active = RunStatus::Active;
+    assert_eq!(check(at(BOB, 9, 9, active)), RunError::Fenced);
+    assert_eq!(check(at(BOB, 1, 9, active)), RunError::NotOwner);
+    assert_eq!(
+        check(at(OWNER, 1, 9, active)),
+        RunError::StaleRevision { current: 0 }
+    );
+}
+
+#[test]
+fn completing_marks_the_ticket_done_and_frees_it() {
+    let s = claimed();
+    let (_, changes) = checkpoint(&s.repo, &at(OWNER, 1, 0, RunStatus::Complete)).unwrap();
+    let ticket = text_of(&changes, "tickets/T-1.md");
+    assert!(ticket.contains("\nstatus: \"done\"\n"), "{ticket}");
+    assert!(ticket.contains("\nactive_run: null\n"), "{ticket}");
+    assert!(ticket.contains(OWNER), "{ticket}");
+    apply(&s, &changes);
+    let got = take_over(&s.repo, "t-1-r1", BOB, Some(OWNER));
+    assert_eq!(refused(got), RunError::NotActive);
+}
+
+#[test]
+fn abandoning_resets_the_ticket_for_a_new_claim() {
+    let s = claimed();
+    commit_file(
+        &s.local,
+        "runs/t-1-r1/run.md",
+        &read(&s, "runs/t-1-r1/run.md"),
+        "run",
+    );
+    let (_, changes) = checkpoint(&s.repo, &at(OWNER, 1, 0, RunStatus::Abandoned)).unwrap();
+    let ticket = text_of(&changes, "tickets/T-1.md");
+    assert!(ticket.contains("\nstatus: \"ready\"\n"), "{ticket}");
+    assert!(ticket.contains("\nassignee: \"\"\n"), "{ticket}");
+    apply(&s, &changes);
+    assert_eq!(claim_t1(&s.repo, "T-1").unwrap().0.run, "t-1-r2");
 }

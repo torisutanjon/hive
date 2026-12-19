@@ -59,7 +59,7 @@ fn evidence_err(e: EvidenceError) -> DomainError {
     DomainError::Context(e.to_string())
 }
 
-fn valid_ticket(ticket: &str) -> Result<(), DomainError> {
+pub(crate) fn valid_ticket(ticket: &str) -> Result<(), DomainError> {
     let ok = (1..=128).contains(&ticket.len())
         && !ticket.starts_with('.')
         && ticket
