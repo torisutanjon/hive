@@ -416,6 +416,14 @@ fn mig_g5_run_records_block_and_are_not_replayed() {
     let plan = run(&site, Mode::DryRun).unwrap();
     assert_eq!(plan["open_runs"], serde_json::json!([]), "{plan}");
     let published = run(&site, Mode::Apply(plan["plan_id"].as_str().unwrap().into())).unwrap();
+    let actions = published["required_actions"].to_string();
+    assert!(
+        actions.contains(
+            "protect main before migrating, because release 0.1.0 cannot refuse a migrated context"
+        ),
+        "{actions}"
+    );
+    assert!(!actions.contains("HIVE-034"), "{actions}");
     let commit_sha = published["commit"].as_str().unwrap();
     let kept = git_bytes(&s.local, &["show", &format!("{commit_sha}:runs/r1/run.md")]);
     assert_eq!(kept, "---\nstatus: complete\n---\n# Run\n".as_bytes());

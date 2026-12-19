@@ -10,7 +10,7 @@ For the maintainer. Run the `hive` commands inside an application repo that uses
 
 ## 1. Pause writers
 
-Announce the window. Both of these are required, and without it **cutover is blocked**:
+Announce the window and protect the branch. Without the protection **cutover is blocked**:
 
 - Protect `<branch>` on the host: pull requests only, no direct pushes.
 - Release 0.1.0 cannot refuse a migrated context (M1). There is no patched v1 release; branch protection is the control (accepted risk R-17).
@@ -63,14 +63,9 @@ git clone --branch hive/migrate-<src12> <remote> <clone>
 HIVE_CONTEXT_DIR=<clone> hive migrate --status
 ```
 
-Expect `context_version` 2, `mixed` false, and empty `open_runs` and `pending`. Then check that the patched v1 refuses a write, with its origin removed so nothing can be pushed:
+Expect `context_version` 2, `mixed` false, and empty `open_runs` and `pending`.
 
-```
-git -C <clone> remote remove origin
-node -e "import('<hive repo>/dist/repo.js').then(m => m.createRepo('<clone>').write('x.md','x\n','m',{name:'M',email:'m@x'})).then(r => console.log('WROTE', r.commit), e => console.log('REFUSED', e.message))"
-```
-
-Expected: `REFUSED context repo uses Hive schema 2; upgrade Hive`. Run `yarn build` in the Hive repo first. Then run M1.
+There is no v1 refusal to check: release 0.1.0 writes to a marked context (see M1 below).
 
 ## 6. Merge without squash
 

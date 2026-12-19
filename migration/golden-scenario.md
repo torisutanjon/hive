@@ -31,9 +31,9 @@ Run the live agents only on the maintainer's machine. Public CI runs no agent.
 - Record: next action the fresh agent reconstructed, run state, exit codes.
 
 ### Step 5: Developer B attaches a different agent on a separate clone
-- Do: clone 2 attaches Codex. B sees A's decision and the ticket status, accepts an authorized handoff, and resumes under the same policy.
-- Command: `hive attach`, `hive run status <ticket>`. No handoff-accept subcommand exists in `rust/src/cli.rs`; the accept step is an open gap and must be recorded as such, not claimed.
-- Record: Codex version, decision id seen by B, handoff id, exit codes.
+- Do: clone 2 attaches Codex. B sees A's decision and the ticket status, takes over A's run (the authorized handoff), and resumes under the same policy.
+- Command: `hive attach`, `hive run status <ticket>`, `hive run claim <run>` (takeover; confirm the prompt, or pass `--yes`).
+- Record: Codex version, decision id seen by B, run id, previous owner and epoch from the claim output, exit codes.
 
 ### Step 6: Claim race, stale writes, invalid gates, unapproved actions, offline write
 - Do: run the simultaneous claim with separate state dirs. Then try a stale write, an invalid gate, an unapproved action and an offline write. Each must fail clearly. Check Git author and history.
