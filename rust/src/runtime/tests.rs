@@ -994,6 +994,29 @@ fn shared_abandon_frees_the_ticket_and_the_journal_follows() {
     assert!(ticket.contains("\nactive_run: null"), "{ticket}");
 }
 
+#[test]
+fn a_refused_journal_names_the_op_and_a_replay_completes_it() {
+    let (tmp, a, _b) = pair();
+    ada_starts(&a);
+    let state_dir = tmp.path().join(format!("{}-state", a.actor.name));
+    let file = state_dir.join(PROJECT).join("journal.jsonl");
+    let writable = std::fs::metadata(&file).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    let block = || {
+        shared_op(&a, "block", |env, sh| {
+            advance_shared(env, sh, "t-1-r1", 0, 1, Move::Block)
+        })
+    };
+    std::fs::set_permissions(&file, readonly).unwrap();
+    let error = block().map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("replay with --op block"), "{error}");
+    std::fs::set_permissions(&file, writable).unwrap();
+    assert_eq!(result(block()).status, RunStatus::Blocked);
+    let run = a.journal.read().unwrap().runs["t-1-r1"].clone();
+    assert_eq!((run.revision, run.status), (1, RunStatus::Blocked));
+}
+
 /// A run this journal made on its own, under the id the shared repo gives T-1's first run.
 fn local_only_run(dev: &Dev) {
     shared_op(dev, "local", |env, _| {

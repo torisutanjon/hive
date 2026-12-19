@@ -373,17 +373,25 @@ pub fn advance_shared(
         collab::checkpoint(repo, &checkpoint)
     })?;
     published.map(|done: Checkpointed| {
-        let state = env.journal.transact(|st| {
-            // A replay appends only what is missing.
-            if st
-                .runs
-                .get(run)
-                .is_some_and(|r| r.revision >= done.revision)
-            {
-                return Ok(vec![]);
-            }
-            machine::decide(st, &stages, run, rev, &caller, &mv, &live)
-        })?;
+        let state = env
+            .journal
+            .transact(|st| {
+                // A replay appends only what is missing.
+                if st
+                    .runs
+                    .get(run)
+                    .is_some_and(|r| r.revision >= done.revision)
+                {
+                    return Ok(vec![]);
+                }
+                machine::decide(st, &stages, run, rev, &caller, &mv, &live)
+            })
+            .map_err(|e| {
+                DomainError::Context(format!(
+                    "run {run} moved on origin, but the local journal refused it ({e}); replay with --op {}",
+                    sh.op_id
+                ))
+            })?;
         view_of(&state, run, &stages)
     })
 }
