@@ -10,9 +10,6 @@ use crate::commands::Outcome;
 use crate::context::{LoopPolicy, OnExhaustion, Stage};
 use crate::evidence::Fingerprint;
 
-/// Lease lifetime in seconds, renewed on every successful op by the holder.
-pub const LEASE_TTL: u64 = 4 * 3600;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketStatus {
@@ -41,10 +38,10 @@ pub enum RunError {
     StaleRevision { current: u64 },
     #[error("not the run owner")]
     NotOwner,
-    #[error("lease expired")]
-    LeaseExpired,
     #[error("fenced by a newer lease")]
     Fenced,
+    #[error("the run holder changed; nothing written, rerun")]
+    HolderChanged,
     #[error("illegal stage move")]
     IllegalMove,
     #[error("missing gate evidence")]
@@ -83,7 +80,6 @@ pub enum RunError {
 pub struct Lease {
     pub owner: String,
     pub epoch: u64,
-    pub expires: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,6 +187,8 @@ pub struct RunState {
     pub attempts: Vec<Attempt>,
     pub approvals: Vec<Approval>,
     pub loop_state: Option<LoopState>,
+    /// Claimed on origin, not only made by this journal.
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -212,7 +210,13 @@ pub enum Event {
         stage: String,
         workflow: String,
         owner: String,
-        expires: u64,
+        /// Legacy: always `None` now; kept so old journals verify.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires: Option<u64>,
+    },
+    /// Follows `RunStarted` for a run claimed on origin.
+    RunShared {
+        run: String,
     },
     Transition {
         run: String,
@@ -220,6 +224,7 @@ pub enum Event {
         to_stage: String,
         run_status: RunStatus,
     },
+    /// Legacy: never emitted; replays as a no-op so old journals verify.
     LeaseRenewed {
         run: String,
         expires: u64,
@@ -228,7 +233,9 @@ pub enum Event {
         run: String,
         owner: String,
         epoch: u64,
-        expires: u64,
+        /// Legacy, as on `RunStarted`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires: Option<u64>,
     },
     AttemptStarted {
         run: String,
@@ -285,6 +292,17 @@ pub enum Event {
         epoch: u64,
         reason: StopReason,
         elapsed_ms: u64,
+    },
+    /// A run taken up from origin's run.md: no local attempts, approvals or loop come with it.
+    RunImported {
+        run: String,
+        ticket: String,
+        stage: String,
+        workflow: String,
+        status: RunStatus,
+        revision: u64,
+        owner: String,
+        epoch: u64,
     },
 }
 
@@ -354,7 +372,7 @@ impl State {
                 stage,
                 workflow,
                 owner,
-                expires,
+                expires: _,
             } => {
                 guard(!self.runs.contains_key(run))?;
                 if self.active_run_of(ticket).is_some() {
@@ -377,13 +395,56 @@ impl State {
                         lease: Lease {
                             owner: owner.clone(),
                             epoch: 1,
-                            expires: *expires,
                         },
                         attempts: Vec::new(),
                         approvals: Vec::new(),
                         loop_state: None,
+                        shared: false,
                     },
                 );
+            }
+            Event::RunShared { run } => self.run_mut(run)?.shared = true,
+            Event::RunImported {
+                run,
+                ticket,
+                stage,
+                workflow,
+                status,
+                revision,
+                owner,
+                epoch,
+            } => {
+                guard(matches!(status, RunStatus::Active | RunStatus::Blocked))?;
+                if self.active_run_of(ticket).is_some_and(|r| r.id != *run) {
+                    return Err(RunError::ActiveRunExists);
+                }
+                if let Some(old) = self.runs.get(run) {
+                    guard(old.shared && (*epoch, *revision) > (old.lease.epoch, old.revision))?;
+                }
+                self.runs.insert(
+                    run.clone(),
+                    RunState {
+                        id: run.clone(),
+                        ticket: ticket.clone(),
+                        stage: stage.clone(),
+                        status: *status,
+                        revision: *revision,
+                        workflow: workflow.clone(),
+                        lease: Lease {
+                            owner: owner.clone(),
+                            epoch: *epoch,
+                        },
+                        attempts: Vec::new(),
+                        approvals: Vec::new(),
+                        loop_state: None,
+                        shared: true,
+                    },
+                );
+                let held = match status {
+                    RunStatus::Blocked => TicketStatus::Blocked,
+                    _ => TicketStatus::InProgress,
+                };
+                self.tickets.insert(ticket.clone(), held);
             }
             Event::Transition {
                 run,
@@ -398,21 +459,20 @@ impl State {
                 r.stage = to_stage.clone();
                 r.status = *run_status;
             }
-            Event::LeaseRenewed { run, expires } => {
-                self.run_mut(run)?.lease.expires = *expires;
+            Event::LeaseRenewed { run, expires: _ } => {
+                self.run_mut(run)?;
             }
             Event::LeaseTaken {
                 run,
                 owner,
                 epoch,
-                expires,
+                expires: _,
             } => {
                 let r = self.run_mut(run)?;
                 guard(*epoch == r.lease.epoch + 1)?;
                 r.lease = Lease {
                     owner: owner.clone(),
                     epoch: *epoch,
-                    expires: *expires,
                 };
             }
             Event::AttemptStarted {
@@ -645,16 +705,14 @@ fn status_allows(status: RunStatus, mv: &Move) -> Result<(), RunError> {
     ok.then_some(()).ok_or(RunError::NotActive)
 }
 
-fn check_lease(lease: &Lease, who: &Caller, now: u64) -> Result<(), RunError> {
+fn check_lease(lease: &Lease, who: &Caller) -> Result<(), RunError> {
     if lease.owner != who.owner {
         return Err(RunError::NotOwner);
     }
     if lease.epoch != who.epoch {
         return Err(RunError::Fenced);
     }
-    (now < lease.expires)
-        .then_some(())
-        .ok_or(RunError::LeaseExpired)
+    Ok(())
 }
 
 fn current_stage<'a>(stages: &'a [Stage], run: &RunState) -> Result<&'a Stage, RunError> {
@@ -719,7 +777,7 @@ pub fn decide(
             current: r.revision,
         });
     }
-    check_lease(&r.lease, who, live.now)?;
+    check_lease(&r.lease, who)?;
     // Abandon stays possible after the workflow changed ("abandon and restart").
     if *mv != Move::Abandon && live.fingerprint.workflow != r.workflow {
         return Err(RunError::WorkflowChanged);
@@ -783,36 +841,23 @@ pub fn decide(
         ticket: r.ticket.clone(),
         to,
     }));
-    events.push(Event::LeaseRenewed {
-        run: run.to_string(),
-        expires: live.now + LEASE_TTL,
-    });
     Ok(events)
 }
 
-/// The holder renews; anyone else may take over only after expiry, which bumps the epoch.
-pub fn take_lease(
-    state: &State,
-    run: &str,
-    who_owner: &str,
-    now: u64,
-) -> Result<Vec<Event>, RunError> {
+/// The holder's claim is a no-op; any other owner takes over at once with epoch + 1.
+pub fn take_lease(state: &State, run: &str, who_owner: &str) -> Result<Vec<Event>, RunError> {
     let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
-    let expires = now + LEASE_TTL;
-    if r.lease.owner == who_owner {
-        return Ok(vec![Event::LeaseRenewed {
-            run: run.to_string(),
-            expires,
-        }]);
+    if !matches!(r.status, RunStatus::Active | RunStatus::Blocked) {
+        return Err(RunError::NotActive);
     }
-    if now < r.lease.expires {
-        return Err(RunError::NotOwner);
+    if r.lease.owner == who_owner {
+        return Ok(vec![]);
     }
     Ok(vec![Event::LeaseTaken {
         run: run.to_string(),
         owner: who_owner.to_string(),
         epoch: r.lease.epoch + 1,
-        expires,
+        expires: None,
     }])
 }
 
@@ -825,7 +870,6 @@ pub fn start_attempt(
     rev: u64,
     command: &str,
     def_hash: &str,
-    now: u64,
 ) -> Result<Vec<Event>, RunError> {
     let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
     if r.status != RunStatus::Active {
@@ -836,7 +880,7 @@ pub fn start_attempt(
             current: r.revision,
         });
     }
-    check_lease(&r.lease, who, now)?;
+    check_lease(&r.lease, who)?;
     Ok(vec![Event::AttemptStarted {
         run: run.to_string(),
         attempt: r.attempts.len() as u64,
@@ -852,13 +896,12 @@ pub fn loop_guard<'a>(
     state: &'a State,
     run: &str,
     who: &Caller,
-    now: u64,
 ) -> Result<&'a LoopState, RunError> {
     let r = state.runs.get(run).ok_or(RunError::UnknownRun)?;
     if r.status != RunStatus::Active {
         return Err(RunError::NotActive);
     }
-    check_lease(&r.lease, who, now)?;
+    check_lease(&r.lease, who)?;
     let ls = r.loop_state.as_ref().ok_or(RunError::Corrupt)?;
     if ls.stopped.is_some() {
         return Err(RunError::NotActive);
@@ -866,12 +909,11 @@ pub fn loop_guard<'a>(
     Ok(ls)
 }
 
-/// LoopStarted + LeaseRenewed for a fresh loop; only LeaseRenewed to resume an existing one.
+/// LoopStarted for a fresh loop; nothing to resume an existing one.
 pub fn loop_admit(
     state: &State,
     run: &str,
     who: &Caller,
-    now: u64,
     budgets: &LoopPolicy,
     worktree: &str,
 ) -> Result<Vec<Event>, RunError> {
@@ -879,26 +921,19 @@ pub fn loop_admit(
     if r.status != RunStatus::Active {
         return Err(RunError::NotActive);
     }
-    check_lease(&r.lease, who, now)?;
-    let renewed = Event::LeaseRenewed {
-        run: run.to_string(),
-        expires: now + LEASE_TTL,
-    };
+    check_lease(&r.lease, who)?;
     if r.loop_state.is_some() {
-        return Ok(vec![renewed]);
+        return Ok(vec![]);
     }
     if worktree_busy(state, run, worktree) {
         return Err(RunError::WorktreeBusy);
     }
-    Ok(vec![
-        Event::LoopStarted {
-            run: run.to_string(),
-            epoch: r.lease.epoch,
-            budgets: *budgets,
-            worktree: worktree.to_string(),
-        },
-        renewed,
-    ])
+    Ok(vec![Event::LoopStarted {
+        run: run.to_string(),
+        epoch: r.lease.epoch,
+        budgets: *budgets,
+        worktree: worktree.to_string(),
+    }])
 }
 
 /// The manual edges outside a run; every other status change comes from a run move.

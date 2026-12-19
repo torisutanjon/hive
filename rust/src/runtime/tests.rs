@@ -12,7 +12,7 @@ use crate::context::{bundle_digest, bundle_snapshot};
 use crate::evidence::fingerprint;
 use crate::machine::{Caller, RunError};
 use crate::security::TrustError;
-use crate::storage::tests::real_git;
+use crate::storage::tests::{git as out, real_git, ungated};
 
 pub(crate) const TICKET: &str = "T-1";
 pub(crate) const PROJECT: &str = "proj";
@@ -183,7 +183,7 @@ fn no_receipt_refused_before_any_effect() {
         verify(&e, &v.run, 1, "mutate", &cancel).map(|_| ())
     ));
     assert!(missing(approve(&e, &v.run, 1)));
-    assert!(missing(claim(&e, &v.run).map(|_| ())));
+    assert!(missing(claim(&e, &v.run, None).map(|_| ())));
     assert!(missing(status(&e, TICKET).map(|_| ())));
     assert_eq!(f.journal.read().unwrap(), before);
     // The mutating command never ran.
@@ -296,9 +296,7 @@ fn interrupted_attempt_reads_interrupted_and_does_not_satisfy() {
         epoch: 1,
     };
     f.journal
-        .transact(|st| {
-            crate::machine::start_attempt(st, &v.run, &who, v.revision, "check", "h", 100)
-        })
+        .transact(|st| crate::machine::start_attempt(st, &v.run, &who, v.revision, "check", "h"))
         .unwrap();
     let (r, n) = (good_receipt(&f), &now);
     let e = env(&f, "standard", Some(&r), n);
@@ -695,10 +693,6 @@ fn ops_never_reread_the_working_tree_for_stages_or_commands() {
     }
 }
 
-fn expired() -> u64 {
-    100 + machine::LEASE_TTL + 1
-}
-
 fn as_owner<'a>(e: Env<'a>, owner: &str) -> Env<'a> {
     Env {
         owner: owner.into(),
@@ -714,64 +708,38 @@ fn run_err(r: Result<RunView, DomainError>) -> RunError {
 }
 
 #[test]
-fn holder_renews_after_expiry_with_the_same_epoch() {
-    let f = fix();
-    let v = begin(&f, "standard");
-    let (r, late) = (good_receipt(&f), &expired);
-    let e = env(&f, "standard", Some(&r), late);
-    let to_plan = || advance(&e, &v.run, 0, 1, Move::Advance("02-plan".into()));
-    assert_eq!(run_err(to_plan()), RunError::LeaseExpired);
-    let c = claim(&e, &v.run).unwrap();
-    assert_eq!((c.epoch, c.revision), (1, 0));
-    assert_eq!(to_plan().unwrap().stage, "02-plan");
-}
-
-#[test]
-fn verify_needs_no_claim_while_the_lease_is_valid_and_fails_once_expired() {
-    let f = fix();
-    let v = to_gate(&f);
-    assert_eq!(verify_check(&f, &v.run).outcome, Outcome::Passed);
-    let r = good_receipt(&f);
-    let e = env(&f, "standard", Some(&r), &expired);
-    let got = verify(&e, &v.run, 1, "check", &AtomicBool::new(false));
-    assert!(matches!(got, Err(DomainError::Run(RunError::LeaseExpired))));
-    claim(&e, &v.run).unwrap();
-    verify(&e, &v.run, 1, "check", &AtomicBool::new(false)).unwrap();
-}
-
-#[test]
-fn another_owner_takes_over_only_after_expiry_and_fences_the_old_epoch() {
+fn holder_claim_is_noop_other_owner_takes_over() {
     let f = fix();
     let v = to_gate(&f);
     let r = good_receipt(&f);
-    let early = as_owner(env(&f, "standard", Some(&r), &now), "other");
-    assert_eq!(run_err(claim(&early, &v.run)), RunError::NotOwner);
-    let late = as_owner(env(&f, "standard", Some(&r), &expired), "other");
-    let c = claim(&late, &v.run).unwrap();
-    assert_eq!(c.epoch, 2);
+    let mine = env(&f, "standard", Some(&r), &now);
+    let journal = f.state_dir.join(PROJECT).join("journal.jsonl");
+    let before = std::fs::read(&journal).ok();
+    assert_eq!(claim(&mine, &v.run, None).unwrap().epoch, 1);
+    assert_eq!(std::fs::read(&journal).ok(), before);
+    let other = as_owner(env(&f, "standard", Some(&r), &now), "other");
+    let unconfirmed = claim(&other, &v.run, None);
+    assert_eq!(run_err(unconfirmed), RunError::HolderChanged);
+    assert_eq!(claim(&other, &v.run, Some("me")).unwrap().epoch, 2);
     // The new holder with the old epoch is fenced, for advance and for verify.
-    let stale = advance(
-        &late,
-        &v.run,
-        v.revision,
-        1,
-        Move::Advance("04-done".into()),
-    );
+    let to_done = || Move::Advance("04-done".into());
+    let stale = advance(&other, &v.run, v.revision, 1, to_done());
     assert_eq!(run_err(stale), RunError::Fenced);
-    let got = verify(&late, &v.run, 1, "check", &AtomicBool::new(false));
+    let got = verify(&other, &v.run, 1, "check", &AtomicBool::new(false));
     assert!(matches!(got, Err(DomainError::Run(RunError::Fenced))));
     // The previous owner is no longer the holder at all.
-    let old = env(&f, "standard", Some(&r), &expired);
-    assert_eq!(
-        run_err(advance(
-            &old,
-            &v.run,
-            v.revision,
-            1,
-            Move::Advance("04-done".into())
-        )),
-        RunError::NotOwner
-    );
+    let old = advance(&mine, &v.run, v.revision, 1, to_done());
+    assert_eq!(run_err(old), RunError::NotOwner);
+}
+
+#[test]
+fn verify_works_at_any_clock() {
+    let f = fix();
+    let v = to_gate(&f);
+    let r = good_receipt(&f);
+    let e = env(&f, "standard", Some(&r), &|| u64::MAX);
+    let got = verify(&e, &v.run, 1, "check", &AtomicBool::new(false)).unwrap();
+    assert_eq!(got.outcome, Outcome::Passed);
 }
 
 #[test]
@@ -789,4 +757,393 @@ fn verify_refuses_a_changed_workflow_before_spawning() {
         Err(DomainError::Run(RunError::WorkflowChanged))
     ));
     assert!(f.journal.read().unwrap().runs[&v.run].attempts.is_empty());
+}
+
+/// One developer: their clone of the context repo, app repo and journal.
+struct Dev {
+    ctx_root: PathBuf,
+    ctx: ContextRepo,
+    app: Git,
+    journal: Journal,
+    actor: Author,
+}
+
+impl Dev {
+    fn new(tmp: &Path, name: &str) -> Self {
+        let ctx_root = tmp.join(name);
+        git(tmp, &["clone", "-q", "origin.git", name]);
+        git(&ctx_root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let app_root = tmp.join(format!("{name}-app"));
+        std::fs::create_dir(&app_root).unwrap();
+        git(&app_root, &["init", "-q"]);
+        std::fs::write(app_root.join("README.md"), "app\n").unwrap();
+        git(&app_root, &["add", "."]);
+        git(&app_root, &["commit", "-q", "-m", "init"]);
+        let program = real_git().into_os_string();
+        let ctx = ContextRepo::new(Git {
+            program: program.clone(),
+            root: ctx_root.clone(),
+        })
+        .unwrap();
+        let state_dir = tmp.join(format!("{name}-state"));
+        std::fs::create_dir(&state_dir).unwrap();
+        let journal = Journal::open(&state_dir, PROJECT, &[&ctx_root, &app_root]).unwrap();
+        Self {
+            ctx_root,
+            ctx,
+            app: Git {
+                program,
+                root: app_root,
+            },
+            journal,
+            actor: Author {
+                name: name.into(),
+                email: format!("{}@example.com", name.to_lowercase()),
+            },
+        }
+    }
+}
+
+/// A bare origin holding the runtime bundle and ticket T-1, and two developers' clones.
+fn pair() -> (TempDir, Dev, Dev) {
+    let tmp = TempDir::new().unwrap();
+    let seed = tmp.path().join("seed");
+    copy_dir(&manifest_dir().join("tests/fixtures/icm/runtime"), &seed);
+    std::fs::create_dir(seed.join("tickets")).unwrap();
+    let ticket = "---\ntitle: \"t\"\nstatus: todo\nassignee: \"\"\n---\n";
+    std::fs::write(seed.join("tickets/T-1.md"), ticket).unwrap();
+    git(&seed, &["init", "-q", "-b", "main"]);
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "seed"]);
+    git(tmp.path(), &["clone", "-q", "--bare", "seed", "origin.git"]);
+    let (a, b) = (Dev::new(tmp.path(), "Ada"), Dev::new(tmp.path(), "Bob"));
+    (tmp, a, b)
+}
+
+#[test]
+fn two_clones_claim_one_ticket_one_winner() {
+    let (tmp, a, b) = pair();
+    let origin = tmp.path().join("origin.git");
+    let (_app, project) = ungated();
+    let receipt = receipt_for(PROJECT, bundle_digest(&bundle_snapshot(&a.ctx).unwrap()));
+    let barrier = Barrier::new(2);
+    let claim = |dev: &Dev, op_id: &str| {
+        let owner = format!("{} <{}>", dev.actor.name, dev.actor.email);
+        let env = Env {
+            ctx: &dev.ctx,
+            app: &dev.app,
+            project_id: PROJECT,
+            workflow: "standard",
+            journal: &dev.journal,
+            receipt: Some(&receipt),
+            owner,
+            now: &now,
+        };
+        set_ticket_status(&env, TICKET, TicketStatus::Ready).unwrap();
+        let shared = super::Shared {
+            project: &project,
+            branch: "main",
+            actor: &dev.actor,
+            op_id,
+        };
+        barrier.wait();
+        start_shared(&env, &shared, TICKET)
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| claim(&a, "op-a"));
+        let second = scope.spawn(|| claim(&b, "op-b"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let (winner, loser, won, lost) = match (first, second) {
+        (Ok(won), Err(lost)) => (&a, &b, won, lost),
+        (Err(lost), Ok(won)) => (&b, &a, won, lost),
+        other => panic!("not one winner: {other:?}"),
+    };
+    let Published::Committed { op_id, result, .. } = won else {
+        panic!("not committed");
+    };
+    assert_eq!((result.run.as_str(), result.epoch), ("t-1-r1", 1));
+    assert!(
+        matches!(lost, DomainError::Run(RunError::ActiveRunExists)),
+        "{lost:?}"
+    );
+    let show = ["show", "--name-only", "--format=", "main"];
+    assert_eq!(
+        out(&origin, &show),
+        format!("ops/{op_id}.json\nruns/t-1-r1/run.md\ntickets/T-1.md")
+    );
+    assert_eq!(
+        out(&origin, &["ls-tree", "--name-only", "main", "runs/"]),
+        "runs/t-1-r1"
+    );
+    let ticket = out(&origin, &["show", "main:tickets/T-1.md"]);
+    let owner = format!("{} <{}>", winner.actor.name, winner.actor.email);
+    assert!(ticket.contains("\nstatus: \"in_progress\"\n"), "{ticket}");
+    assert!(
+        ticket.contains(&format!("\nassignee: \"{owner}\"\n")),
+        "{ticket}"
+    );
+    let ahead = ["rev-list", "--count", "origin/main..HEAD"];
+    assert_eq!(out(&loser.ctx_root, &ahead), "0");
+    assert!(loser.journal.read().unwrap().runs.is_empty());
+    assert!(winner.journal.read().unwrap().runs.contains_key("t-1-r1"));
+    let run = crate::context::active_run(&winner.ctx, PROJECT, TICKET).unwrap();
+    assert_eq!(
+        (run.id.as_str(), run.current_stage.as_str()),
+        ("t-1-r1", "01-intake")
+    );
+}
+
+/// Runs `f` as `dev` against the shared context repo, with a fresh trust receipt.
+fn shared_op<T>(dev: &Dev, op_id: &str, f: impl FnOnce(&Env, &super::Shared) -> T) -> T {
+    let (_app, project) = ungated();
+    let receipt = receipt_for(PROJECT, bundle_digest(&bundle_snapshot(&dev.ctx).unwrap()));
+    let env = Env {
+        ctx: &dev.ctx,
+        app: &dev.app,
+        project_id: PROJECT,
+        workflow: "standard",
+        journal: &dev.journal,
+        receipt: Some(&receipt),
+        owner: format!("{} <{}>", dev.actor.name, dev.actor.email),
+        now: &now,
+    };
+    let shared = super::Shared {
+        project: &project,
+        branch: "main",
+        actor: &dev.actor,
+        op_id,
+    };
+    f(&env, &shared)
+}
+
+/// Ada starts the run of T-1.
+fn ada_starts(a: &Dev) {
+    shared_op(a, "start", |env, sh| {
+        set_ticket_status(env, TICKET, TicketStatus::Ready).unwrap();
+        start_shared(env, sh, TICKET).unwrap();
+    });
+}
+
+fn result<R>(published: Result<Published<R>, DomainError>) -> R {
+    match published {
+        Ok(Published::Committed { result, .. }) => result,
+        _ => panic!("not committed"),
+    }
+}
+
+#[test]
+fn takeover_imports_and_needs_reverify() {
+    for take_back in [false, true] {
+        let (tmp, a, b) = pair();
+        let origin = tmp.path().join("origin.git");
+        let ada = format!("{} <{}>", a.actor.name, a.actor.email);
+        let bob = format!("{} <{}>", b.actor.name, b.actor.email);
+        let check = |dev: &Dev, epoch| {
+            let got = shared_op(dev, "verify", |env, _| {
+                verify(env, "t-1-r1", epoch, "check", &AtomicBool::new(false)).unwrap()
+            });
+            assert_eq!(got.outcome, Outcome::Passed);
+        };
+        let step = |dev: &Dev, op: &str, rev, epoch, to: &str| {
+            shared_op(dev, op, |env, sh| {
+                let mv = Move::Advance(to.into());
+                advance_shared(env, sh, "t-1-r1", rev, epoch, mv)
+            })
+        };
+        let take = |dev: &Dev, op: &str, holder: &str| {
+            shared_op(dev, op, |env, sh| {
+                result(claim_shared(env, sh, "t-1-r1", Some(holder)))
+            })
+        };
+        ada_starts(&a);
+        result(step(&a, "to-plan", 0, 1, "02-plan"));
+        shared_op(&a, "ok", |env, _| approve(env, "t-1-r1", 1).unwrap());
+        result(step(&a, "to-test", 1, 1, "03-test"));
+        check(&a, 1);
+
+        let taken = take(&b, "take", &ada);
+        assert_eq!((taken.epoch, taken.from), (2, Some(ada.clone())));
+        let author = ["log", "-1", "--format=%an", "main"];
+        assert_eq!(out(&origin, &author), "Bob");
+        let record = out(&origin, &["show", "main:ops/take.json"]);
+        assert!(record.contains("\"actor\": \"Bob <"), "{record}");
+        let run = b.journal.read().unwrap().runs["t-1-r1"].clone();
+        assert_eq!((run.lease.owner, run.lease.epoch), (bob.clone(), 2));
+        assert_eq!((run.stage.as_str(), run.revision), ("03-test", 2));
+        assert!(run.attempts.is_empty() && run.approvals.is_empty());
+        let unverified = step(&b, "early", 2, 2, "04-done").map(|_| ());
+        assert!(
+            matches!(unverified, Err(DomainError::Run(RunError::MissingEvidence))),
+            "{unverified:?}"
+        );
+
+        let tip = out(&origin, &["rev-parse", "main"]);
+        let got = step(&a, "stale", 2, 1, "04-done").map(|_| ());
+        assert!(
+            matches!(got, Err(DomainError::Run(RunError::Fenced))),
+            "{got:?}"
+        );
+        assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+
+        // Once with Bob finishing the run, once with Ada taking it back first.
+        if !take_back {
+            check(&b, 2);
+            let done = result(step(&b, "done", 2, 2, "04-done"));
+            assert_eq!(done.stage, "04-done");
+            continue;
+        }
+
+        // The old holder takes it back: its journal is re-synced, its evidence dropped.
+        assert_eq!(take(&a, "back", &bob).epoch, 3);
+        let run = a.journal.read().unwrap().runs["t-1-r1"].clone();
+        assert_eq!((run.lease.owner, run.lease.epoch), (ada.clone(), 3));
+        assert!(run.attempts.is_empty() && run.approvals.is_empty());
+        check(&a, 3);
+        let done = result(step(&a, "done", 2, 3, "04-done"));
+        assert_eq!(done.stage, "04-done");
+    }
+}
+
+#[test]
+fn same_owner_claim_makes_no_commit() {
+    let (tmp, a, _b) = pair();
+    let origin = tmp.path().join("origin.git");
+    ada_starts(&a);
+    let tip = out(&origin, &["rev-parse", "main"]);
+    let journal = a.journal.read().unwrap();
+    let taken = shared_op(&a, "again", |env, sh| {
+        result(claim_shared(env, sh, "t-1-r1", None))
+    });
+    assert_eq!((taken.epoch, taken.from), (1, None));
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+    assert_eq!(a.journal.read().unwrap(), journal);
+}
+
+#[test]
+fn shared_abandon_frees_the_ticket_and_the_journal_follows() {
+    let (tmp, a, _b) = pair();
+    let origin = tmp.path().join("origin.git");
+    ada_starts(&a);
+    let gone = shared_op(&a, "drop", |env, sh| {
+        result(advance_shared(env, sh, "t-1-r1", 0, 1, Move::Abandon))
+    });
+    assert_eq!(gone.status, RunStatus::Abandoned);
+    let ticket = out(&origin, &["show", "main:tickets/T-1.md"]);
+    assert!(ticket.contains("\nstatus: \"ready\"\n"), "{ticket}");
+    assert!(ticket.contains("\nactive_run: null"), "{ticket}");
+}
+
+#[test]
+fn a_refused_journal_names_the_op_and_a_replay_completes_it() {
+    let (tmp, a, _b) = pair();
+    ada_starts(&a);
+    let state_dir = tmp.path().join(format!("{}-state", a.actor.name));
+    let file = state_dir.join(PROJECT).join("journal.jsonl");
+    let writable = std::fs::metadata(&file).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    let block = || {
+        shared_op(&a, "block", |env, sh| {
+            advance_shared(env, sh, "t-1-r1", 0, 1, Move::Block)
+        })
+    };
+    std::fs::set_permissions(&file, readonly).unwrap();
+    let error = block().map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("replay with --op block"), "{error}");
+    std::fs::set_permissions(&file, writable).unwrap();
+    assert_eq!(result(block()).status, RunStatus::Blocked);
+    let run = a.journal.read().unwrap().runs["t-1-r1"].clone();
+    assert_eq!((run.revision, run.status), (1, RunStatus::Blocked));
+}
+
+#[test]
+fn a_taken_over_blocked_run_can_be_unblocked() {
+    let (tmp, a, b) = pair();
+    let origin = tmp.path().join("origin.git");
+    let ada = format!("{} <{}>", a.actor.name, a.actor.email);
+    ada_starts(&a);
+    shared_op(&a, "block", |env, sh| {
+        result(advance_shared(env, sh, "t-1-r1", 0, 1, Move::Block))
+    });
+    shared_op(&b, "take", |env, sh| {
+        result(claim_shared(env, sh, "t-1-r1", Some(&ada)))
+    });
+    let free = shared_op(&b, "unblock", |env, sh| {
+        result(advance_shared(env, sh, "t-1-r1", 1, 2, Move::Unblock))
+    });
+    assert_eq!(free.status, RunStatus::Active);
+    let record = out(&origin, &["show", "main:ops/unblock.json"]);
+    assert!(record.contains("\"actor\": \"Bob <"), "{record}");
+}
+
+/// A run this journal made on its own, under the id the shared repo gives T-1's first run.
+fn local_only_run(dev: &Dev) {
+    shared_op(dev, "local", |env, _| {
+        set_ticket_status(env, "x", TicketStatus::Ready).unwrap();
+        let started = Event::RunStarted {
+            run: "t-1-r1".into(),
+            ticket: "x".into(),
+            stage: "01-intake".into(),
+            workflow: bundle_digest(&bundle_snapshot(env.ctx).unwrap()),
+            owner: env.owner.clone(),
+            expires: None,
+        };
+        env.journal.transact(|_| Ok(vec![started])).unwrap();
+    });
+}
+
+fn is_local_only<T: std::fmt::Debug>(result: Result<T, DomainError>) {
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("local-only run"), "{error}");
+}
+
+#[test]
+fn a_new_shared_run_never_adopts_a_local_only_run() {
+    let (tmp, a, _b) = pair();
+    let origin = tmp.path().join("origin.git");
+    local_only_run(&a);
+    let tip = out(&origin, &["rev-parse", "main"]);
+    shared_op(&a, "start", |env, sh| {
+        set_ticket_status(env, TICKET, TicketStatus::Ready).unwrap();
+        is_local_only(start_shared(env, sh, TICKET));
+    });
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn a_local_only_run_is_not_shown_or_moved_as_the_shared_one() {
+    let (tmp, a, b) = pair();
+    let origin = tmp.path().join("origin.git");
+    local_only_run(&b);
+    ada_starts(&a);
+    git(&b.ctx_root, &["pull", "-q"]);
+    let tip = out(&origin, &["rev-parse", "main"]);
+    let journal = b.journal.read().unwrap();
+    let ada = format!("{} <{}>", a.actor.name, a.actor.email);
+    shared_op(&b, "take", |env, sh| {
+        is_local_only(status(env, "x"));
+        is_local_only(approve(env, "t-1-r1", 0));
+        is_local_only(verify(env, "t-1-r1", 1, "check", &AtomicBool::new(false)));
+        is_local_only(holding(env, Some(sh), "t-1-r1"));
+        is_local_only(claim_shared(env, sh, "t-1-r1", Some(&ada)));
+        is_local_only(advance_shared(env, sh, "t-1-r1", 0, 1, Move::Block));
+    });
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+    assert_eq!(b.journal.read().unwrap(), journal);
+}
+
+#[test]
+fn shared_start_refuses_a_dirty_tree() {
+    let (tmp, a, _b) = pair();
+    let origin = tmp.path().join("origin.git");
+    let tip = out(&origin, &["rev-parse", "main"]);
+    std::fs::write(a.ctx_root.join("stray.md"), "x\n").unwrap();
+    let error = shared_op(&a, "start", |env, sh| {
+        set_ticket_status(env, TICKET, TicketStatus::Ready).unwrap();
+        start_shared(env, sh, TICKET).map(drop).unwrap_err()
+    });
+    assert!(error.to_string().contains("uncommitted changes"), "{error}");
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+    assert!(a.journal.read().unwrap().runs.is_empty());
 }

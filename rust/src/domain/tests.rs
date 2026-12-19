@@ -662,3 +662,109 @@ fn workflow_symlinked_outside_is_skipped_not_followed() {
         "unknown workflow; available: none"
     );
 }
+
+#[test]
+fn two_clones_create_tickets_with_distinct_keys() {
+    let s = basic();
+    git(s.tmp.path(), &["clone", "-q", "origin.git", "b"]);
+    let other = ContextRepo::new(Git {
+        program: real_git().into(),
+        root: s.tmp.path().join("b"),
+    })
+    .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let create = |repo: &ContextRepo| {
+        barrier.wait();
+        let request = ticket_request("HIVE", "t", developer("Ada"));
+        new_ticket(repo, &s.project, None, request).unwrap().key
+    };
+    let mut keys = std::thread::scope(|scope| {
+        let first = scope.spawn(|| create(&s.repo));
+        let second = scope.spawn(|| create(&other));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    keys.sort();
+    assert_eq!(keys, ["HIVE-001", "HIVE-002"]);
+    assert_eq!(
+        git(&s.origin, &["ls-tree", "--name-only", "main", "tickets/"]),
+        "tickets/HIVE-001.md\ntickets/HIVE-002.md"
+    );
+}
+
+const RUN_ONLY: &str =
+    "runs/, ops/ and a ticket's active_run change only through `hive run` commands";
+const HELD: &str = "---\nid: T-1\nactive_run: t-1-r1\n---\nnotes\n";
+
+/// A schema-2 project whose origin holds a run record, an op and the ticket that names the run.
+/// Returns the commit that added them.
+fn with_run_records() -> (Shared, tempfile::TempDir, Project, TrustReceipt, String) {
+    let s = basic();
+    for (path, text) in [
+        ("runs/t-1-r1/run.md", "run\n"),
+        ("ops/a.json", "{}\n"),
+        ("tickets/T-1.md", HELD),
+    ] {
+        std::fs::create_dir_all(s.local.join(path).parent().unwrap()).unwrap();
+        std::fs::write(s.local.join(path), text).unwrap();
+    }
+    git(&s.local, &["add", "-A"]);
+    git(&s.local, &["commit", "-q", "-m", "run records"]);
+    git(&s.local, &["push", "-q", "origin", "main"]);
+    let (dir, project) = app(Some(MANIFEST));
+    let receipt = TrustReceipt {
+        project_id: ID.into(),
+        bundle_hash: crate::context::bundle_digest(
+            &crate::context::bundle_snapshot(&s.repo).unwrap(),
+        ),
+    };
+    let commit = head(&s.local, "%H");
+    (s, dir, project, receipt, commit)
+}
+
+#[test]
+fn schema2_generic_writes_cannot_touch_run_records() {
+    let (s, _app, project, receipt, seeded) = with_run_records();
+    let receipt = Some(&receipt);
+    let origin = s.tmp.path().join("origin.git");
+    let tip = head(&origin, "%H");
+    let put = |path: &str, content: &str| {
+        let base = std::fs::read(s.local.join(path))
+            .ok()
+            .map(|old| super::sha256(&old));
+        let mut request = write_request(path, base.as_deref());
+        request.content = content.into();
+        write(&s.repo, &project, receipt, request).map(drop)
+    };
+    let drop_file = |path| delete(&s.repo, &project, receipt, delete_request(path)).map(drop);
+    let request = revert_request(&seeded, author());
+    for (case, result) in [
+        ("run", put("runs/t-1-r1/run.md", "forged\n")),
+        ("new run", put("runs/t-1-r2/run.md", "forged\n")),
+        ("new op", put("ops/b.json", "{}\n")),
+        ("any case", put("RUNS/x.md", "forged\n")),
+        ("release", put("tickets/T-1.md", "---\nid: T-1\n---\n")),
+        ("take", put("tickets/T-1.md", &HELD.replace("r1", "r2"))),
+        ("new held ticket", put("tickets/T-2.md", HELD)),
+        ("delete run", drop_file("runs/t-1-r1/run.md")),
+        ("delete op", drop_file("ops/a.json")),
+        ("delete held ticket", drop_file("tickets/T-1.md")),
+        (
+            "revert",
+            revert(&s.repo, &project, receipt, request).map(drop),
+        ),
+    ] {
+        assert_eq!(message(result), RUN_ONLY, "{case}");
+        assert_eq!(head(&origin, "%H"), tip, "{case}");
+        assert_clean(&s);
+    }
+}
+
+#[test]
+fn ticket_notes_edit_keeps_receipt_valid() {
+    let (s, _app, project, receipt, seeded) = with_run_records();
+    let mut request = write_request("tickets/T-1.md", Some(&super::sha256(HELD.as_bytes())));
+    request.content = HELD.replace("notes", "more notes");
+    let written = write(&s.repo, &project, Some(&receipt), request).unwrap();
+    assert_ne!(written.commit, Some(seeded));
+    super::authorize(&s.repo, &project, Some(&receipt)).unwrap();
+}

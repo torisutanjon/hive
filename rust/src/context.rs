@@ -761,8 +761,16 @@ fn name_ok(s: &str, max: usize, extra: &[u8]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
 }
 
-fn front_meta<T: DeserializeOwned>(repo: &ContextRepo, rel: &str) -> Result<T, DomainError> {
-    let yaml = metadata_yaml(rel, &read_bytes(repo, rel)?)?
+pub(crate) fn front_meta<T: DeserializeOwned>(
+    repo: &ContextRepo,
+    rel: &str,
+) -> Result<T, DomainError> {
+    meta_of(rel, &read_bytes(repo, rel)?)
+}
+
+/// The front matter of `bytes`, parsed; `rel` names the file in errors.
+pub(crate) fn meta_of<T: DeserializeOwned>(rel: &str, bytes: &[u8]) -> Result<T, DomainError> {
+    let yaml = metadata_yaml(rel, bytes)?
         .ok_or_else(|| DomainError::Context(format!("{rel}: missing frontmatter")))?;
     parse(rel, &yaml)
 }

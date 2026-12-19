@@ -1,0 +1,51 @@
+{
+  "id": "PROV-JIRA-005",
+  "area": "provider",
+  "contract": "confirming a move clears jira_reconcile with base",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {
+      "tickets/AX-123.md": "---\ntitle: \"Login fails\"\nstatus: done\nassignee: \"Ada\"\nlinks: []\njira_reconcile: pending\n---\n# AX-123: Login fails\n\n<!-- JIRA:SYNC:START -->\nUsers cannot log in.\n<!-- JIRA:SYNC:END -->\n\n## Goal\nUsers can log in.\n\n## Acceptance criteria\n- [ ] Failing test first\n"
+    },
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "mcp_call",
+      "tool": "hive_read",
+      "args": {
+        "path": "tickets/AX-123.md"
+      },
+      "save": {
+        "v": "version"
+      }
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "tickets/AX-123.md",
+        "content": "---\ntitle: \"Login fails\"\nstatus: done\nassignee: \"Ada\"\nlinks: []\njira_reconcile: \"\"\n---\n# AX-123: Login fails\n\n<!-- JIRA:SYNC:START -->\nUsers cannot log in.\n<!-- JIRA:SYNC:END -->\n\n## Goal\nUsers can log in.\n\n## Acceptance criteria\n- [ ] Failing test first\n",
+        "base": "{{v}}",
+        "message": "AX-123: moved to done in Jira"
+      }
+    }
+  ],
+  "expect": {
+    "files": {
+      "tickets/AX-123.md": "---\ntitle: \"Login fails\"\nstatus: done\nassignee: \"Ada\"\nlinks: []\njira_reconcile: \"\"\n---\n# AX-123: Login fails\n\n<!-- JIRA:SYNC:START -->\nUsers cannot log in.\n<!-- JIRA:SYNC:END -->\n\n## Goal\nUsers can log in.\n\n## Acceptance criteria\n- [ ] Failing test first\n"
+    },
+    "git": {
+      "commits_added": 1,
+      "origin_commits_added": 1,
+      "author": "Ada <ada@example.com>",
+      "message": "AX-123: moved to done in Jira"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}
