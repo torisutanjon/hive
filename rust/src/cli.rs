@@ -819,11 +819,11 @@ fn run_shared(
                 runtime::claim_shared(env, sh, &run, holder.as_deref()).map_err(text)?;
             Ok(show_published(published, |t| {
                 format!(
-                    "run: {}\nowner: {}\nepoch: {}\nfrom: {}\n",
+                    "run: {}\nowner: {}\nepoch: {}\n{}",
                     t.run,
                     printable(&t.owner),
                     t.epoch,
-                    printable(t.from.as_deref().unwrap_or_default())
+                    from_line(t.from.as_deref())
                 )
             }))
         }
@@ -876,6 +876,14 @@ fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
+fn from_line(from: Option<&str>) -> String {
+    let from = from.map_or_else(
+        || "(none; already yours, nothing taken over)".into(),
+        printable,
+    );
+    format!("from: {from}\n")
+}
+
 /// The holder the user agreed to replace, or `None` when the run is already theirs.
 fn confirm_takeover(holding: Holding, yes: bool) -> Result<Option<String>, String> {
     let (ticket, owner) = match holding {
@@ -917,7 +925,8 @@ fn run_op(env: &Env, command: RunCommand) -> Result<String, DomainError> {
         RunCommand::Claim { run, yes, .. } => {
             let holder = confirm_takeover(runtime::holding(env, None, &run)?, yes)
                 .map_err(DomainError::Context)?;
-            runtime::claim(env, &run, holder.as_deref())?
+            let view = runtime::claim(env, &run, holder.as_deref())?;
+            return Ok(format!("{}{}", show(&view), from_line(holder.as_deref())));
         }
         RunCommand::Advance {
             run,
