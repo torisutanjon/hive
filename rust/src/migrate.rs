@@ -125,12 +125,13 @@ struct Front {
 
 /// JSON report for the CLI.
 pub fn run(site: &Site, mode: Mode) -> Result<serde_json::Value, DomainError> {
-    let plan = match mode {
-        Mode::DryRun => dry_run(site)?,
-        Mode::Apply(approved) => apply(site, &approved)?,
-        Mode::Status | Mode::Rollback(_) => return Err(domain::context("not implemented yet")),
+    let report = match mode {
+        Mode::DryRun => serde_json::to_value(dry_run(site)?),
+        Mode::Status => serde_json::to_value(status(site)?),
+        Mode::Apply(approved) => serde_json::to_value(apply(site, &approved)?),
+        Mode::Rollback(_) => return Err(domain::context("not implemented yet")),
     };
-    serde_json::to_value(plan).map_err(|_| DomainError::Internal)
+    report.map_err(|_| DomainError::Internal)
 }
 
 fn git(site: &Site, root: &Path) -> Git {
@@ -394,12 +395,10 @@ pub(crate) struct Stage {
     pub git: Git,
 }
 
-/// Removes every worktree whose base name starts STAGE_PREFIX, then prunes. Errors ignored.
-pub(crate) fn unstage_all(main: &Git) {
-    let list = main
-        .output(&["worktree", "list", "--porcelain"])
-        .unwrap_or_default();
-    let staged = list
+/// Paths of the worktrees whose base name starts STAGE_PREFIX. Errors read as none.
+fn stages(main: &Git) -> Vec<String> {
+    main.output(&["worktree", "list", "--porcelain"])
+        .unwrap_or_default()
         .lines()
         .filter_map(|l| l.strip_prefix("worktree "))
         .filter(|path| {
@@ -407,9 +406,15 @@ pub(crate) fn unstage_all(main: &Git) {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with(STAGE_PREFIX))
-        });
-    for path in staged {
-        let _ = main.call(&["worktree", "remove", "--force", path]);
+        })
+        .map(String::from)
+        .collect()
+}
+
+/// Removes every stage worktree, then prunes. Errors ignored.
+pub(crate) fn unstage_all(main: &Git) {
+    for path in stages(main) {
+        let _ = main.call(&["worktree", "remove", "--force", &path]);
     }
     let _ = main.call(&["worktree", "prune"]);
 }
@@ -569,7 +574,8 @@ pub(crate) struct Journal {
 const JOURNAL: &str = "journal.json";
 
 fn branch_name(source: &str) -> String {
-    format!("hive/migrate-{}", &source[..12])
+    // `status` takes `source` from the journal file, so never slice past its end.
+    format!("hive/migrate-{}", source.get(..12).unwrap_or(source))
 }
 
 /// `<state_dir>/migrate/<project_id>`, 0700, canonical (git runs in another directory).
@@ -667,6 +673,8 @@ fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
     let repo = ContextRepo::new(git(site, site.ctx))?;
     let _lock = repo.lock()?;
     repo.check_clean()?;
+    // Under the lock, so any stage left is from an interrupted run.
+    unstage_all(&main);
     let head = format!("refs/heads/{}", site.branch);
     if main.output(&["symbolic-ref", "-q", "HEAD"]).ok() != Some(head.clone()) {
         return Err(StorageError::WrongBranch.into());
@@ -712,6 +720,11 @@ fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
     let commit = match published {
         Some(commit) => commit,
         None if out.writes.is_empty() && out.removes.is_empty() => {
+            // Nothing to write is not "complete" while a record is unresolved.
+            let checked =
+                stage(site, &main, &source, &out).and_then(|st| ensure_resolved(&st, &out));
+            unstage_all(&main);
+            checked?;
             if let Some(mut done) = read_journal(&dir)? {
                 done.state = "complete".into();
                 write_journal(&dir, &done)?;
@@ -720,7 +733,6 @@ fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
             return Ok(p);
         }
         None => {
-            unstage_all(&main);
             let made = publish(site, &main, &out, &dir, &journal);
             unstage_all(&main);
             made?
@@ -746,6 +758,26 @@ fn apply(site: &Site, approved: &str) -> Result<Plan, DomainError> {
     Ok(p)
 }
 
+/// Refuses, naming every unresolved or conflicting path.
+fn ensure_resolved(st: &Stage, out: &Outcome) -> Result<(), DomainError> {
+    let blocked: BTreeSet<String> = out
+        .records
+        .iter()
+        .cloned()
+        .chain(validate_stage(st))
+        .filter(|r| r.disposition == "unresolved")
+        .map(|r| r.path)
+        .chain(out.conflicts.iter().cloned())
+        .collect();
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    let paths = blocked.into_iter().collect::<Vec<_>>().join(", ");
+    Err(domain::context(&format!(
+        "unresolved records block migration: {paths}"
+    )))
+}
+
 /// Stages, validates, backs up, commits and pushes the review branch. Returns the commit.
 /// The caller removes the stage, whatever happens.
 fn publish(
@@ -757,21 +789,7 @@ fn publish(
 ) -> Result<String, DomainError> {
     let source = journal.source.as_str();
     let st = stage(site, main, source, out)?;
-    let blocked: BTreeSet<String> = out
-        .records
-        .iter()
-        .cloned()
-        .chain(validate_stage(&st))
-        .filter(|r| r.disposition == "unresolved")
-        .map(|r| r.path)
-        .chain(out.conflicts.iter().cloned())
-        .collect();
-    if !blocked.is_empty() {
-        let paths = blocked.into_iter().collect::<Vec<_>>().join(", ");
-        return Err(domain::context(&format!(
-            "unresolved records block migration: {paths}"
-        )));
-    }
+    ensure_resolved(&st, out)?;
     backup(main, dir, source, site.branch)?;
     write_journal(dir, journal)?;
 
@@ -810,6 +828,101 @@ fn publish(
     main.output(&["push", "-q", "origin", &refspec])
         .map_err(|_| domain::context("origin refused the review branch; nothing published"))?;
     Ok(commit)
+}
+
+const P_STAGE: &str = "a staging worktree was left behind; run hive migrate --apply again";
+const P_UNRECORDED: &str =
+    "published branch found but not recorded; run hive migrate --apply again";
+const P_UNPUBLISHED: &str =
+    "migration was staged but not published; run hive migrate --dry-run, then --apply";
+const P_MIXED: &str =
+    "some records are still schema 1; run hive migrate --dry-run, then --apply (forward repair)";
+const P_UNRESOLVED: &str =
+    "unresolved records block migration; run hive migrate --dry-run to list them";
+const P_RUNS: &str = "open runs block migration; complete or abandon them first";
+
+#[derive(Serialize, Debug)]
+pub struct Status {
+    pub context_version: u32,
+    pub mixed: bool,
+    pub journal: Option<Journal>,
+    pub state: &'static str,
+    pub branch: String,
+    pub branch_local: Option<String>,
+    pub branch_origin: Option<String>,
+    pub leftover_stage: bool,
+    pub open_runs: Vec<String>,
+    pub pending: Vec<String>,
+}
+
+/// Read-only: no lock, no fetch, no stage, never creates the migrate dir.
+fn status(site: &Site) -> Result<Status, DomainError> {
+    let main = git(site, site.ctx);
+    let repo = ContextRepo::new(git(site, site.ctx))?;
+    let head = repo.head()?;
+    let version = source_version(&main, "HEAD")?;
+    let out = transform(&tree_files(&main, "HEAD")?, version);
+    let mixed = version == 2 && !(out.writes.is_empty() && out.removes.is_empty());
+    // A mixed tip fails validation until apply repairs it, so validate only a whole one.
+    // ponytail: validates the working tree, not HEAD; status must not stage.
+    let unresolved = version == 2
+        && (out.records.iter().any(|r| r.disposition == "unresolved")
+            || (!mixed && context::validate(&repo).is_err()));
+
+    let journal = read_journal(&site.state_dir.join("migrate").join(site.project_id))?;
+    let branch = branch_name(journal.as_ref().map_or(&head, |j| &j.source));
+    let full = format!("refs/heads/{branch}");
+    let found = main.call(&["rev-parse", "--verify", "--quiet", &full])?;
+    let branch_local: Option<String> = found
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&found.stdout).trim().into());
+    let branch_origin = match origin_url(&main) {
+        true => origin_tip(&main, &branch)?,
+        false => None,
+    };
+    let leftover_stage = !stages(&main).is_empty();
+    let open_runs: Vec<String> = Vec::new(); // G5
+
+    let merged = |j: &Journal| {
+        j.commit.as_deref().is_some_and(|c| {
+            main.call(&["merge-base", "--is-ancestor", c, "HEAD"])
+                .is_ok_and(|o| o.status.success())
+        })
+    };
+    let complete = version == 2 && !mixed && !unresolved && journal.as_ref().is_none_or(merged);
+    let state = match journal.as_ref().map(|j| j.state.as_str()) {
+        _ if complete => "complete",
+        Some("staged") => "staged",
+        Some("published") => "published",
+        _ => "none",
+    };
+    let published = branch_local.is_some() || branch_origin.is_some();
+    let pending = [
+        (leftover_stage, P_STAGE),
+        (state == "staged" && published, P_UNRECORDED),
+        (state == "staged" && !published, P_UNPUBLISHED),
+        (mixed, P_MIXED),
+        (unresolved, P_UNRESOLVED),
+        (!open_runs.is_empty(), P_RUNS),
+    ]
+    .into_iter()
+    .filter(|(applies, _)| *applies)
+    .map(|(_, text)| text.into())
+    .collect();
+
+    Ok(Status {
+        context_version: version,
+        mixed,
+        journal,
+        state,
+        branch,
+        branch_local,
+        branch_origin,
+        leftover_stage,
+        open_runs,
+        pending,
+    })
 }
 
 #[cfg(test)]

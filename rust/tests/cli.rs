@@ -2257,3 +2257,162 @@ fn mig_g3_competing_applies_are_serialized() {
     let range = format!("main..{}", a["branch"].as_str().expect("branch"));
     assert_eq!(f.git(&origin, &["rev-list", "--count", &range]), "1");
 }
+
+/// `migrate --status`, asserting that the call changed nothing.
+fn mig_status(f: &Fixture, state: &Path) -> serde_json::Value {
+    let before = mig_snapshot(f, state);
+    let report = mig_json(with_state(f, &["migrate", "--status"], "", state));
+    assert_eq!(mig_snapshot(f, state), before, "status changed something");
+    report
+}
+
+fn pending_has(status: &serde_json::Value, want: &str) -> bool {
+    status["pending"]
+        .as_array()
+        .expect("pending")
+        .iter()
+        .any(|p| p.as_str().is_some_and(|p| p.contains(want)))
+}
+
+fn stage_leftover(f: &Fixture) {
+    let dir = f.tmp.path().join("hive-migrate-crashed");
+    let dir = dir.display().to_string();
+    let args = ["worktree", "add", "-q", "--detach", &dir, "HEAD"];
+    f.git(&f.context, &args);
+}
+
+fn no_stage(f: &Fixture) {
+    let worktrees = f.git(&f.context, &["worktree", "list", "--porcelain"]);
+    assert!(!worktrees.contains("hive-migrate-"), "{worktrees}");
+}
+
+#[test]
+fn mig_g4_status_reports_state_and_writes_nothing() {
+    let (f, state) = v1_fixture();
+    let status = mig_status(&f, &state);
+    assert_eq!(status["context_version"], 1, "{status}");
+    assert_eq!(status["state"], "none", "{status}");
+    assert_eq!(status["mixed"], false);
+    assert_eq!(status["journal"], serde_json::Value::Null);
+    assert_eq!(status["branch_local"], serde_json::Value::Null);
+    assert_eq!(status["branch_origin"], serde_json::Value::Null);
+    assert_eq!(status["leftover_stage"], false);
+    assert_eq!(status["open_runs"], serde_json::json!([]));
+    assert_eq!(status["pending"], serde_json::json!([]));
+
+    let report = mig_apply(&f, &state, &dry_run_id(&f, &state));
+    let status = mig_status(&f, &state);
+    assert_eq!(status["state"], "published", "{status}");
+    assert_eq!(status["branch"], report["branch"]);
+    assert_eq!(status["branch_origin"], report["commit"]);
+    assert_eq!(status["journal"]["commit"], report["commit"]);
+    assert_eq!(status["pending"], serde_json::json!([]));
+
+    merge_review(&f, report["branch"].as_str().expect("branch"));
+    let status = mig_status(&f, &state);
+    assert_eq!(status["context_version"], 2, "{status}");
+    assert_eq!(status["state"], "complete", "{status}");
+    assert_eq!(status["pending"], serde_json::json!([]));
+
+    put(
+        &f.context.join("tickets/HIVE-003.md"),
+        "---\ntitle: \"Old client\"\nstatus: todo\n---\n",
+    );
+    commit_all(&f, &f.context);
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+    let status = mig_status(&f, &state);
+    assert_eq!(status["mixed"], true, "{status}");
+    assert_ne!(status["state"], "complete", "{status}");
+    assert!(pending_has(&status, "forward repair"), "{status}");
+}
+
+#[test] // AC5, AC6: nothing to write is not "complete" while a record is unresolved
+fn mig_g4_unresolved_v2_record_is_never_complete() {
+    let (f, state) = v1_fixture();
+    let report = mig_apply(&f, &state, &dry_run_id(&f, &state));
+    merge_review(&f, report["branch"].as_str().expect("branch"));
+    put(
+        &f.context.join("tickets/HIVE-003.md"),
+        "---\nid: \"HIVE-003\"\ntitle: \"Dangling\"\nsummary: \"Dangling\"\nstatus: todo\nlinks: [\"specs/missing.md\"]\n---\n",
+    );
+    commit_all(&f, &f.context);
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+
+    let status = mig_status(&f, &state);
+    assert_eq!(status["mixed"], false, "{status}");
+    assert_ne!(status["state"], "complete", "{status}");
+    assert!(pending_has(&status, "unresolved"), "{status}");
+
+    let id = dry_run_id(&f, &state);
+    let args = ["migrate", "--apply", "--approve", &id];
+    let error = fails(with_state(&f, &args, "", &state));
+    assert!(error.contains("tickets/HIVE-003.md"), "{error}");
+    assert_ne!(mig_status(&f, &state)["journal"]["state"], "complete");
+    no_stage(&f);
+}
+
+#[test]
+fn mig_g4_interrupted_staging_converges() {
+    let (f, state) = v1_fixture();
+    let plan = mig_json(with_state(&f, &["migrate", "--dry-run"], "", &state));
+    stage_leftover(&f);
+    let dir = state.join("migrate").join(ID);
+    fs::create_dir_all(&dir).expect("mkdir");
+    for dir in [state.join("migrate"), dir.clone()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    let source = plan["source_commit"].as_str().expect("source");
+    let journal = serde_json::json!({
+        "v": 1,
+        "plan_id": plan["plan_id"],
+        "source": source,
+        "source_digest": plan["source_digest"],
+        "target_digest": plan["target_digest"],
+        "branch": format!("hive/migrate-{}", &source[..12]),
+        "commit": null,
+        "state": "staged",
+    });
+    put(&dir.join("journal.json"), &journal.to_string());
+    fs::set_permissions(dir.join("journal.json"), fs::Permissions::from_mode(0o600))
+        .expect("chmod");
+
+    let status = mig_status(&f, &state);
+    assert_eq!(status["leftover_stage"], true, "{status}");
+    assert_eq!(status["state"], "staged", "{status}");
+    assert!(pending_has(&status, "staging worktree"), "{status}");
+    assert!(pending_has(&status, "staged but not published"), "{status}");
+
+    let id = plan["plan_id"].as_str().expect("plan_id");
+    assert_eq!(mig_apply(&f, &state, id)["state"], "published");
+    no_stage(&f);
+    assert_eq!(mig_status(&f, &state)["pending"], serde_json::json!([]));
+}
+
+#[test]
+fn mig_g4_published_but_unrecorded_converges() {
+    let (f, state) = v1_fixture();
+    let origin = f.tmp.path().join("origin.git");
+    let id = dry_run_id(&f, &state);
+    let first = mig_apply(&f, &state, &id);
+    let branch = first["branch"].as_str().expect("branch");
+    let tip = f.git(&origin, &["rev-parse", branch]);
+
+    let path = state.join("migrate").join(ID).join("journal.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("journal")).expect("json");
+    journal["state"] = "staged".into();
+    journal["commit"] = serde_json::Value::Null;
+    put(&path, &journal.to_string());
+    // A crash between the push and the cleanup also leaves the stage behind.
+    stage_leftover(&f);
+
+    let status = mig_status(&f, &state);
+    assert!(pending_has(&status, "published branch found"), "{status}");
+
+    let second = mig_apply(&f, &state, &id);
+    assert_eq!(second["state"], "published", "{second}");
+    assert_eq!(second["commit"], first["commit"]);
+    assert_eq!(f.git(&origin, &["rev-parse", branch]), tip);
+    no_stage(&f);
+    assert_eq!(mig_status(&f, &state)["pending"], serde_json::json!([]));
+}
