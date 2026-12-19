@@ -130,6 +130,7 @@ fn fixture(at: &str) -> (State, Live) {
         attempts,
         approvals,
         loop_state: None,
+        shared: false,
     };
     let state = State {
         tickets: [("k1".to_string(), T::InProgress)].into(),

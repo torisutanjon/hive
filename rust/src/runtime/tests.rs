@@ -993,3 +993,59 @@ fn shared_abandon_frees_the_ticket_and_the_journal_follows() {
     assert!(ticket.contains("\nstatus: \"ready\"\n"), "{ticket}");
     assert!(ticket.contains("\nactive_run: null"), "{ticket}");
 }
+
+/// A run this journal made on its own, under the id the shared repo gives T-1's first run.
+fn local_only_run(dev: &Dev) {
+    shared_op(dev, "local", |env, _| {
+        set_ticket_status(env, "x", TicketStatus::Ready).unwrap();
+        let started = Event::RunStarted {
+            run: "t-1-r1".into(),
+            ticket: "x".into(),
+            stage: "01-intake".into(),
+            workflow: bundle_digest(&bundle_snapshot(env.ctx).unwrap()),
+            owner: env.owner.clone(),
+            expires: None,
+        };
+        env.journal.transact(|_| Ok(vec![started])).unwrap();
+    });
+}
+
+fn is_local_only<T: std::fmt::Debug>(result: Result<T, DomainError>) {
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("local-only run"), "{error}");
+}
+
+#[test]
+fn a_new_shared_run_never_adopts_a_local_only_run() {
+    let (tmp, a, _b) = pair();
+    let origin = tmp.path().join("origin.git");
+    local_only_run(&a);
+    let tip = out(&origin, &["rev-parse", "main"]);
+    shared_op(&a, "start", |env, sh| {
+        set_ticket_status(env, TICKET, TicketStatus::Ready).unwrap();
+        is_local_only(start_shared(env, sh, TICKET));
+    });
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn a_local_only_run_is_not_shown_or_moved_as_the_shared_one() {
+    let (tmp, a, b) = pair();
+    let origin = tmp.path().join("origin.git");
+    local_only_run(&b);
+    ada_starts(&a);
+    git(&b.ctx_root, &["pull", "-q"]);
+    let tip = out(&origin, &["rev-parse", "main"]);
+    let journal = b.journal.read().unwrap();
+    let ada = format!("{} <{}>", a.actor.name, a.actor.email);
+    shared_op(&b, "take", |env, sh| {
+        is_local_only(status(env, "x"));
+        is_local_only(approve(env, "t-1-r1", 0));
+        is_local_only(verify(env, "t-1-r1", 1, "check", &AtomicBool::new(false)));
+        is_local_only(holding(env, Some(sh), "t-1-r1"));
+        is_local_only(claim_shared(env, sh, "t-1-r1", Some(&ada)));
+        is_local_only(advance_shared(env, sh, "t-1-r1", 0, 1, Move::Block));
+    });
+    assert_eq!(out(&origin, &["rev-parse", "main"]), tip);
+    assert_eq!(b.journal.read().unwrap(), journal);
+}

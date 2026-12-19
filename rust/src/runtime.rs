@@ -1,6 +1,7 @@
 //! Runtime ops: trust check, then journal, evidence and runner composed into run operations.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -189,6 +190,32 @@ pub struct Shared<'a> {
     pub op_id: &'a str,
 }
 
+fn local_only(run: &str) -> DomainError {
+    DomainError::Context(format!(
+        "run {run} in this journal is a local-only run, not the shared run of that id; nothing written"
+    ))
+}
+
+/// For shared moves: the journal's `run`, if it has one, must be the one claimed on origin.
+fn not_local_move(state: &State, run: &str) -> Result<(), DomainError> {
+    match state.runs.get(run) {
+        Some(r) if !r.shared => Err(local_only(run)),
+        _ => Ok(()),
+    }
+}
+
+/// A local-only run is never shown or worked on under an id origin also holds.
+fn not_local_twin(env: &Env, state: &State, run: &str) -> Result<(), DomainError> {
+    if not_local_move(state, run).is_ok() || !env.ctx.shared()? {
+        return Ok(());
+    }
+    let record = format!("runs/{run}/run.md");
+    if env.ctx.resolve_safe(Path::new(&record)).is_err() {
+        return Ok(());
+    }
+    Err(local_only(run))
+}
+
 /// `start` for a shared context repo: the claim reaches origin before the local journal.
 pub fn start_shared(
     env: &Env,
@@ -223,7 +250,10 @@ pub fn start_shared(
         owner: &actor,
     };
     let published = collab::publish(env.ctx, sh.project, env.receipt, request, |repo| {
-        collab::claim(repo, &claim)
+        let (claimed, changes) = collab::claim(repo, &claim)?;
+        // Before anything is written: the journal could not hold this run.
+        not_local_move(&local, &claimed.run)?;
+        Ok((claimed, changes))
     })?;
     // The local journal follows only once origin has the claim.
     published.map(|claimed| {
@@ -231,9 +261,12 @@ pub fn start_shared(
             .journal
             .transact(|st| {
                 // A replay appends only what is missing.
-                if st.runs.contains_key(&claimed.run) {
+                if st.runs.get(&claimed.run).is_some_and(|r| r.shared) {
                     return Ok(vec![]);
                 }
+                let shared = Event::RunShared {
+                    run: claimed.run.clone(),
+                };
                 Ok(vec![Event::RunStarted {
                     run: claimed.run.clone(),
                     ticket: ticket.into(),
@@ -241,7 +274,7 @@ pub fn start_shared(
                     workflow: bundle.digest.clone(),
                     owner: env.owner.clone(),
                     expires: None,
-                }])
+                }, shared])
             })
             .map_err(|e| {
                 DomainError::Context(format!(
@@ -313,6 +346,7 @@ pub fn advance_shared(
     };
     // A dry run on the journal: what the move would leave is what gets published.
     let mut after = env.journal.read()?;
+    not_local_move(&after, run)?;
     for event in machine::decide(&after, &stages, run, rev, &caller, &mv, &live)? {
         after.apply(&event)?;
     }
@@ -358,6 +392,7 @@ pub fn advance_shared(
 pub fn holding(env: &Env, sh: Option<&Shared>, run: &str) -> Result<Holding, DomainError> {
     trust(env)?;
     if let Some(sh) = sh {
+        not_local_move(&env.journal.read()?, run)?;
         let actor = author_line(sh.actor)?;
         return collab::holding(env.ctx, sh.branch, run, &actor, sh.op_id);
     }
@@ -403,7 +438,9 @@ pub fn claim_shared(
 ) -> Result<Published<TakenOver>, DomainError> {
     trust(env)?;
     let actor = author_line(sh.actor)?;
-    if prior_child_alive(&env.journal.read()?, run, &env.owner) {
+    let local = env.journal.read()?;
+    not_local_move(&local, run)?;
+    if prior_child_alive(&local, run, &env.owner) {
         return Err(RunError::ChildAlive.into());
     }
     let request = OpRequest {
@@ -464,6 +501,7 @@ pub(crate) fn verify_within(
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
     let current = env.journal.read()?;
+    not_local_twin(env, &current, run)?;
     let r = current.runs.get(run).ok_or(RunError::UnknownRun)?;
     if bundle.digest != r.workflow {
         return Err(RunError::WorkflowChanged.into());
@@ -524,6 +562,7 @@ pub(crate) fn verify_within(
 pub fn approve(env: &Env, run: &str, rev: u64) -> Result<(), DomainError> {
     let bundle = trust(env)?;
     let stages = bundle.stages(env)?;
+    not_local_twin(env, &env.journal.read()?, run)?;
     env.journal.transact(|st| {
         let r = st.runs.get(run).ok_or(RunError::UnknownRun)?;
         if r.status != RunStatus::Active {
@@ -567,6 +606,7 @@ pub fn status(env: &Env, ticket: &str) -> Result<RunView, DomainError> {
         .active_run_of(ticket)
         .or_else(|| state.latest_run_of(ticket));
     let run = run.ok_or(RunError::UnknownRun)?;
+    not_local_twin(env, &state, &run.id)?;
     Ok(view(&state, run, &stages))
 }
 

@@ -187,6 +187,8 @@ pub struct RunState {
     pub attempts: Vec<Attempt>,
     pub approvals: Vec<Approval>,
     pub loop_state: Option<LoopState>,
+    /// Claimed on origin, not only made by this journal.
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -211,6 +213,10 @@ pub enum Event {
         /// Legacy: always `None` now; kept so old journals verify.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires: Option<u64>,
+    },
+    /// Follows `RunStarted` for a run claimed on origin.
+    RunShared {
+        run: String,
     },
     Transition {
         run: String,
@@ -382,9 +388,11 @@ impl State {
                         attempts: Vec::new(),
                         approvals: Vec::new(),
                         loop_state: None,
+                        shared: false,
                     },
                 );
             }
+            Event::RunShared { run } => self.run_mut(run)?.shared = true,
             Event::Transition {
                 run,
                 rev,
