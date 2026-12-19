@@ -94,4 +94,4 @@ Decision: go 2026-12-20
 - Accepted risk R-17 is accepted.
 - Defects 1 and 4-9 ship as known issues.
 
-Release authorization for tag v2.0.0: not yet given
+Release authorization for tag v2.0.0: authorized by Tristan (maintainer), 2026-12-20: publish v2.0.0 from the merged cutover commit; the maintainer creates and pushes the tag.

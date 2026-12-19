@@ -169,7 +169,9 @@ describe("release report", () => {
     expect(report).toMatch(/^Decision: go 2026-12-20$/m);
     expect(report).not.toContain("pending (maintainer)");
     expect(report).toContain("2b0c1bf5af788794c7095833c823560abf50f43d");
-    expect(report).toContain("Release authorization for tag v2.0.0: not yet given");
+    expect(report).toContain(
+      "Release authorization for tag v2.0.0: authorized by Tristan (maintainer), 2026-12-20: publish v2.0.0 from the merged cutover commit; the maintainer creates and pushes the tag.",
+    );
   });
 
   test("report and golden evidence are scrubbed", () => {
