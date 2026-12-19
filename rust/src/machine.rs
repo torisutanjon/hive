@@ -440,8 +440,11 @@ impl State {
                         shared: true,
                     },
                 );
-                self.tickets
-                    .insert(ticket.clone(), TicketStatus::InProgress);
+                let held = match status {
+                    RunStatus::Blocked => TicketStatus::Blocked,
+                    _ => TicketStatus::InProgress,
+                };
+                self.tickets.insert(ticket.clone(), held);
             }
             Event::Transition {
                 run,

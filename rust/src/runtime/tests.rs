@@ -1057,6 +1057,26 @@ fn a_refused_journal_names_the_op_and_a_replay_completes_it() {
     assert_eq!((run.revision, run.status), (1, RunStatus::Blocked));
 }
 
+#[test]
+fn a_taken_over_blocked_run_can_be_unblocked() {
+    let (tmp, a, b) = pair();
+    let origin = tmp.path().join("origin.git");
+    let ada = format!("{} <{}>", a.actor.name, a.actor.email);
+    ada_starts(&a);
+    shared_op(&a, "block", |env, sh| {
+        result(advance_shared(env, sh, "t-1-r1", 0, 1, Move::Block))
+    });
+    shared_op(&b, "take", |env, sh| {
+        result(claim_shared(env, sh, "t-1-r1", Some(&ada)))
+    });
+    let free = shared_op(&b, "unblock", |env, sh| {
+        result(advance_shared(env, sh, "t-1-r1", 1, 2, Move::Unblock))
+    });
+    assert_eq!(free.status, RunStatus::Active);
+    let record = out(&origin, &["show", "main:ops/unblock.json"]);
+    assert!(record.contains("\"actor\": \"Bob <"), "{record}");
+}
+
 /// A run this journal made on its own, under the id the shared repo gives T-1's first run.
 fn local_only_run(dev: &Dev) {
     shared_op(dev, "local", |env, _| {
