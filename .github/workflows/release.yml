@@ -5,11 +5,15 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   musl:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     defaults:
       run:
         working-directory: rust
@@ -24,6 +28,21 @@ jobs:
       - run: |
           mkdir -p dist && cp target/x86_64-unknown-linux-musl/release/hive dist/hive-x86_64-unknown-linux-musl
           cp install.sh dist/ && cd dist && sha256sum hive-x86_64-unknown-linux-musl > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" --prerelease --verify-tag --title "$GITHUB_REF_NAME" dist/*
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: rust/dist/hive-x86_64-unknown-linux-musl
+      - run: |
+          case "$GITHUB_REF_NAME" in *-*) set -- --prerelease ;; *) set -- ;; esac
+          gh release create "$GITHUB_REF_NAME" "$@" --verify-tag --title "$GITHUB_REF_NAME" dist/*
         env:
           GH_TOKEN: ${{ github.token }}
+  smoke:
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: sh .github/scripts/smoke.sh "$GITHUB_REF_NAME"
+        env:
+          PATH: /usr/bin:/bin
