@@ -58,7 +58,7 @@ const cases = (): Case[] =>
     .filter((p) => p.endsWith('.json'))
     .sort()
     .map((p) => ({ p, c: JSON.parse(readFileSync(p, 'utf8')) as Case }))
-    .filter(({ p, c }) => !RUST_BIN || p.includes('/mcp/') || p.includes('/git/') || RUST_CLI.has(c.id))
+    .filter(({ p, c }) => !RUST_BIN || p.includes('/mcp/') || p.includes('/git/') || p.includes('/provider/') || RUST_CLI.has(c.id))
     .map(({ c }) => c);
 
 const git = (cwd: string, ...args: string[]): string =>
