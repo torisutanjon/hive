@@ -265,6 +265,11 @@ impl ContextRepo {
         self.git.output(&args)
     }
 
+    /// The full id of the checked-out commit.
+    pub fn head(&self) -> Result<String, StorageError> {
+        self.git.output(&["rev-parse", "--verify", "HEAD"])
+    }
+
     pub fn shared(&self) -> Result<bool, StorageError> {
         let origin = self.git.call(&["config", "--get", "remote.origin.url"])?;
         Ok(origin.status.success())

@@ -393,6 +393,38 @@ fn write_and_delete_without_manifest_need_no_state_dir() {
     }
 }
 
+#[test]
+fn read_json_reports_commit_and_stale() {
+    let f = Fixture::new();
+    let read = || ok(f.hive(&["read", "--json", "project.md"], ""));
+    let json = |out: String| serde_json::from_str::<serde_json::Value>(&out).expect("json");
+    let [tip, ..] = f.state();
+    let online = json(read());
+    assert_eq!(online["content"], "seed\n");
+    assert_eq!(online["version"].as_str().map(str::len), Some(64));
+    assert_eq!(online["commit"], tip.as_str());
+    assert_eq!(
+        (&online["shared"], &online["stale"]),
+        (&true.into(), &false.into())
+    );
+    assert_eq!(ok(f.hive(&["read", "project.md"], "")), "seed\n");
+
+    let root = f.tmp.path();
+    f.git(root, &["clone", "-q", "origin.git", "publisher"]);
+    let publisher = root.join("publisher");
+    fs::write(publisher.join("project.md"), "published\n").expect("write");
+    let identity = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-qam", "new"];
+    f.git(&publisher, &[&identity[..], &commit[..]].concat());
+    f.git(&publisher, &["push", "-q", "origin", "main"]);
+    fs::rename(root.join("origin.git"), root.join("origin.gone")).expect("move");
+
+    let offline = json(read());
+    assert_eq!(offline["content"], "seed\n");
+    assert_eq!(offline["commit"], tip.as_str());
+    assert_eq!(offline["stale"], true);
+}
+
 /// Write and delete fail with `error` and change nothing; read still works.
 fn blocks_changes(f: &Fixture, error: &str) {
     let before = f.state();

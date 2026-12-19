@@ -32,7 +32,12 @@ struct Cli {
 enum Command {
     /// Print a context file
     #[command(hide = true)]
-    Read { path: String },
+    Read {
+        path: String,
+        /// Content, version, commit and freshness as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Write a context file from stdin, then commit and push
     #[command(hide = true)]
     Write {
@@ -234,11 +239,12 @@ fn init_cli(args: &InitArgs) -> Result<(), String> {
 fn execute(command: Command) -> Result<(), String> {
     let repo = context_repo()?;
     let output = match command {
-        Command::Read { path } => {
+        Command::Read { path, json: false } => {
             domain::read(&repo, ReadRequest { path })
                 .map_err(text)?
                 .content
         }
+        Command::Read { path, json: true } => read_json(&repo, path)?,
         Command::Write {
             path,
             message,
@@ -663,6 +669,22 @@ fn run_command(command: RunCommand) -> Result<ExitCode, String> {
         .write_all(output.as_bytes())
         .map_err(|_| "cannot write to stdout")?;
     Ok(code)
+}
+
+/// Pulls first; `stale` says that failed, so the content is from the local commit.
+fn read_json(repo: &ContextRepo, path: String) -> Result<String, String> {
+    let shared = repo.shared().map_err(|e| text(e.into()))?;
+    let stale = shared && repo.refresh().is_err();
+    let read = domain::read(repo, ReadRequest { path }).map_err(text)?;
+    let commit = repo.head().map_err(|e| text(e.into()))?;
+    let value = serde_json::json!({
+        "content": read.content,
+        "version": read.version,
+        "commit": commit,
+        "shared": shared,
+        "stale": stale,
+    });
+    Ok(format!("{value}\n"))
 }
 
 impl RunCommand {
