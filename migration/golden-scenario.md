@@ -6,7 +6,7 @@ Roles (decision 6): Developer A is Claude Code on clone 1. Developer B is Codex 
 
 Record for every step: commit ids, `hive --version`, agent name and version, exit codes, test counts. Save evidence to `migration/evidence/golden/`, scrubbed: no tokens, no absolute home paths, no argv, no raw stderr. Live-run credentials stay on the maintainer's machine and never go into CI.
 
-Authorization: <maintainer, date, scope: live agents on the local machine, credentials never in CI>
+Authorization: Tristan (maintainer), 2026-12-19, live agents on the local machine, credentials never in CI.
 
 Run the live agents only on the maintainer's machine. Public CI runs no agent.
 

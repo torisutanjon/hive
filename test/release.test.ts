@@ -162,6 +162,14 @@ describe("release report", () => {
     );
   });
 
+  test("records the go decision with every sign-off approved", () => {
+    const report = read("migration/release-report.md");
+    expect(report).toMatch(/^Decision: go 2026-12-20$/m);
+    expect(report).not.toContain("pending (maintainer)");
+    expect(report).toContain("2b0c1bf5af788794c7095833c823560abf50f43d");
+    expect(report).toContain("Release authorization for tag v2.0.0: not yet given");
+  });
+
   test("report and golden evidence are scrubbed", () => {
     const dir = "migration/evidence/golden";
     const files = [

@@ -9,15 +9,25 @@ HIVE-034, goal G5. Policy: `migration/release-policy.md`.
 | npm `hive-collab-context` (v1) | 0.1.0, confirmed available with `npm view` |
 | GitHub Releases `v2.0.0-alpha.1` | prerelease, run 50504667281, musl and smoke green |
 | GitHub Releases `v2.0.0-rc.1` | prerelease, run 50505152505, musl and smoke green |
+| GitHub Releases `v2.0.0-rc.2` | prerelease, run 50512348228, musl and smoke green |
 
-Both prereleases are built from `7b02b3d` and have an identical binary checksum. Provenance for the alpha was read through the GitHub API and names the tag and commit; the signature was not verified (`gh` too old).
+The alpha and rc.1 are built from `7b02b3d` and have an identical binary checksum. Provenance for the alpha was read through the GitHub API and names the tag and commit; the signature was not verified (`gh` too old).
 
 ## Commits
 
 | What | Commit |
 |------|--------|
 | v1 baseline, proposed tag `v0.1.0` | `fdd04e34584db75b77919f70e79820375ba1debf` |
-| Hive 2.0 prereleases | `7b02b3d1fe80b5dce2b03effc2d56d922f78bf59` |
+| Hive 2.0 prereleases (alpha.1, rc.1) | `7b02b3d1fe80b5dce2b03effc2d56d922f78bf59` |
+| Reviewed candidate `v2.0.0-rc.2` | `2b0c1bf5af788794c7095833c823560abf50f43d` |
+
+## Reviewed candidate
+
+- `v2.0.0-rc.2`, commit `2b0c1bf5af788794c7095833c823560abf50f43d`, a prerelease.
+- Release run: https://github.com/torisutanjon/hive/actions/runs/50512348228 (musl and smoke green).
+- Binary sha256: `2f58ce6eae0e245cfc7b8d07a31a41ea37a40e84c85a2b6707a5c95a4143832b`.
+- Defects 2 and 3 are fixed in rc.2.
+- The golden run used rc.1; rc.2 was not run through it (accepted).
 
 ## Runs and evidence
 
@@ -48,8 +58,8 @@ v1 gets security fixes only until 90 days after 2.0 GA, with no new v1 features 
 ## Defects found
 
 1. A context clone failure prints only `internal error`.
-2. The seeded standard workflow defines no gates and no commands, so `hive run verify` is always `illegal stage move`. Fixed on branch `HIVE-034/release-report` (not in rc.1; needs rc.2): the error now says how to add a gate, and `README.md` has a working example. The seed still defines none.
-3. A claim by the same git identity reports success without a takeover. Fixed on branch `HIVE-034/release-report` (not in rc.1; needs rc.2): the output says `from: (none; already yours, nothing taken over)`.
+2. The seeded standard workflow defines no gates and no commands, so `hive run verify` is always `illegal stage move`. Fixed in rc.2 (not in rc.1): the error now says how to add a gate, and `README.md` has a working example. The seed still defines none.
+3. A claim by the same git identity reports success without a takeover. Fixed in rc.2 (not in rc.1): the output says `from: (none; already yours, nothing taken over)`.
 4. `context.remote` must be SSH, so a local bare origin is refused.
 5. `hive run start` needs `hive run ticket-status <ticket> ready` first, else `illegal status change`; `migration/golden-scenario.md` omitted this.
 6. `migration/claim-race.sh` shares one `HIVE_CONTEXT_DIR` across both sides.
@@ -68,14 +78,20 @@ v1 gets security fixes only until 90 days after 2.0 GA, with no new v1 features 
 
 | Item | Basis | Status |
 |------|-------|--------|
-| Parity, with the exception list | `migration/compatibility.md`, "Approved exceptions" | pending (maintainer) |
-| Security | `migration/threat-model.md`, `migration/risk-register.md` | pending (maintainer) |
-| Performance: `binary_size` over 20% needs written approval; R-17 | `migration/benchmarks.md`, `migration/risk-register.md` | pending (maintainer) |
-| Release notes | this report | pending (maintainer) |
-| Upgrade and downgrade guide | this report, `docs/migrate-runbook.md` | pending (maintainer) |
-| Support policy, 90 days | ADR 0007 | pending (maintainer) |
-| Golden-run authorization | `migration/golden-scenario.md` | pending (maintainer) |
+| Parity, with the exception list | `migration/compatibility.md`, "Approved exceptions" | approved (maintainer Tristan, 2026-12-20) |
+| Security | `migration/threat-model.md`, `migration/risk-register.md` | approved (maintainer Tristan, 2026-12-20) |
+| Performance: `binary_size` over 20% needs written approval; R-17 | `migration/benchmarks.md`, `migration/risk-register.md` | approved (maintainer Tristan, 2026-12-20) |
+| Release notes | this report | approved (maintainer Tristan, 2026-12-20) |
+| Upgrade and downgrade guide | this report, `docs/migrate-runbook.md` | approved (maintainer Tristan, 2026-12-20) |
+| Support policy, 90 days | ADR 0007 | approved (maintainer Tristan, 2026-12-20) |
+| Golden-run authorization | `migration/golden-scenario.md` | approved (maintainer Tristan, 2026-12-20) |
 
 ## Decision
 
-Decision: pending
+Decision: go 2026-12-20
+
+- `binary_size` over 20% is approved in writing.
+- Accepted risk R-17 is accepted.
+- Defects 1 and 4-9 ship as known issues.
+
+Release authorization for tag v2.0.0: not yet given

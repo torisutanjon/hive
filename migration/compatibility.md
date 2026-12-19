@@ -174,4 +174,4 @@ Rows with no fixture and no existing test path. Each is accepted only with the r
 - PKG-LICENSE-001: legal metadata; evidence in migration/inventory.md
 - PROV-EXTERNAL-001: agent-side, Hive holds no credentials (no link row)
 
-Approver: pending maintainer sign-off at go/no-go (HIVE-034 G5)
+Approver: approved by Tristan (maintainer) 2026-12-20
