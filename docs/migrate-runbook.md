@@ -10,10 +10,10 @@ For the maintainer. Run the `hive` commands inside an application repo that uses
 
 ## 1. Pause writers
 
-Announce the window. Both of these are required, and without both **cutover is blocked**:
+Announce the window. Both of these are required, and without it **cutover is blocked**:
 
 - Protect `<branch>` on the host: pull requests only, no direct pushes.
-- Every v1 client runs the HIVE-034 release (newer than 0.1.0). Release 0.1.0 cannot refuse a migrated context (see M1).
+- Release 0.1.0 cannot refuse a migrated context (M1). There is no patched v1 release; branch protection is the control (accepted risk R-17).
 
 ## 2. Drain runs
 
@@ -127,4 +127,4 @@ npm pack hive-collab-context@0.1.0 >/dev/null && tar xzf hive-collab-context-0.1
 node -e "import('$T/package/dist/repo.js').then(m => m.createRepo('$T/seed').write('x.md','x\n','m',{name:'M',email:'m@x'})).then(r => console.log('WROTE', r.commit), e => console.log('REFUSED', e.message))"
 ```
 
-Expected: `WROTE <sha>`. The released v1 cannot refuse, so step 1 is mandatory. Repeat the last command with `<hive repo>/dist/repo.js` after `yarn build`. Expected: `REFUSED context repo uses Hive schema 2; upgrade Hive`.
+Expected: `WROTE <sha>`. The released v1 cannot refuse, so step 1 is mandatory.

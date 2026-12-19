@@ -260,3 +260,21 @@ describe('golden', () => {
     expect(t).toContain('Authorization:');
   });
 });
+
+describe('rehearsal', () => {
+  it('rehearsal log proves unchanged install, migration, rollback and a working legacy client', () => {
+    const log = read('migration/evidence/rehearsal.log');
+    const lines = log.trimEnd().split('\n').map((l) => l.replace(/^\[[^\]]+\] /, ''));
+    for (const line of [
+      'install: data unchanged',
+      'migrate: context_version 2',
+      'old client: WROTE (accepted risk R-17)',
+      'rollback: tree restored',
+      'legacy client: WROTE and pushed',
+    ]) {
+      expect(lines).toContain(line);
+    }
+    expect(lines.at(-1)).toBe('rehearsal: ok');
+    expect(log).not.toMatch(/\/home\/|\/tmp\//);
+  });
+});

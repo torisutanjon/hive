@@ -1,0 +1,6 @@
+[v1] install: data unchanged
+[v1] migrate: context_version 2
+[v1] old client: WROTE (accepted risk R-17)
+[v1] rollback: tree restored
+[v1] legacy client: WROTE and pushed
+[v1] rehearsal: ok

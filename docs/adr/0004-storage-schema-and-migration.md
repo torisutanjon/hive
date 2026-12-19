@@ -57,7 +57,7 @@ This amendment replaces the parts of the decision and rollback sections that it 
 - The backup is a git bundle at `<state>/migrate/<project_id>/<src>.bundle` (directory 0700, file 0600), not a ref.
 - Publishing is the review branch `hive/migrate-<src12>`, merged without squash. Rollback is the review branch `hive/rollback-<src12>`, refused once the tree changed after the migration. Nothing is force-pushed.
 - A digest is the sha256 over the sorted `path\0sha256hex(content)\n` of every tracked file at the commit. The plan id is the first 16 hex characters of sha256(`hive-migrate-v1\0` src `\0` source digest `\0` target digest).
-- v1 refuses a marked context from the HIVE-034 release on (`src/repo.ts`). An unpatched v1 cannot, so cutover needs that release plus branch protection.
+- v1 refuses a marked context from the HIVE-034 release on (`src/repo.ts`). No patched v1 is released (HIVE-034 decision 2); cutover relies on branch protection, accepted risk R-17.
 - `ticket_key` stays in `project.md`.
 
 The procedure is in [the runbook](../migrate-runbook.md).
