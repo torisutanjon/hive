@@ -6,7 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config;
@@ -134,7 +134,7 @@ pub fn project_id(project: &Project) -> Result<Option<String>, DomainError> {
     manifest_id(project)
 }
 
-fn authorize(
+pub(crate) fn authorize(
     repo: &ContextRepo,
     project: &Project,
     receipt: Option<&TrustReceipt>,
@@ -226,7 +226,7 @@ fn check_commit(message: &str, author: &Author) -> Result<String, DomainError> {
 }
 
 /// The `--author` value, refused if git would read it as another identity.
-fn author_line(author: &Author) -> Result<String, DomainError> {
+pub(crate) fn author_line(author: &Author) -> Result<String, DomainError> {
     if [&author.name, &author.email]
         .iter()
         .any(|s| s.trim().is_empty() || s.contains(['<', '>', '\n', '\r', '\0']))
@@ -422,6 +422,58 @@ pub fn history(
     Ok(entries)
 }
 
+const RUN_ONLY: &str =
+    "runs/, ops/ and a ticket's active_run change only through `hive run` commands";
+
+fn first_segment(rel: &Path) -> &str {
+    rel.iter()
+        .next()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+}
+
+/// NTFS ignores case, so `RUNS/` is `runs/`.
+fn run_record(rel: &Path) -> bool {
+    let first = first_segment(rel);
+    first.eq_ignore_ascii_case("runs") || first.eq_ignore_ascii_case("ops")
+}
+
+/// The run a ticket names; `None` if absent, empty or unreadable.
+fn active_run_of(rel: &str, bytes: Option<&[u8]>) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Held {
+        active_run: Option<String>,
+    }
+    crate::context::meta_of::<Held>(rel, bytes?)
+        .ok()?
+        .active_run
+        .filter(|run| !run.is_empty())
+}
+
+/// Schema 2: what only the typed run ops may change. `rel` is the real path.
+fn guard(
+    schema2: bool,
+    rel: &Path,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+) -> Result<(), DomainError> {
+    if !schema2 {
+        return Ok(());
+    }
+    if run_record(rel) {
+        return Err(context(RUN_ONLY));
+    }
+    let path = utf8(rel)?;
+    let ticket = first_segment(rel).eq_ignore_ascii_case("tickets")
+        && rel
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    if ticket && active_run_of(&path, before) != active_run_of(&path, after) {
+        return Err(context(RUN_ONLY));
+    }
+    Ok(())
+}
+
 pub fn write(
     repo: &ContextRepo,
     project: &Project,
@@ -430,7 +482,16 @@ pub fn write(
 ) -> Result<WriteResult, DomainError> {
     authorize(repo, project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
+    let schema2 = manifest_id(project)?.is_some();
     synced(repo, project, receipt, || {
+        let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
+        let before = fs::read(abs).ok();
+        guard(
+            schema2,
+            &rel,
+            before.as_deref(),
+            Some(req.content.as_bytes()),
+        )?;
         write_locked(
             repo,
             &req.path,
@@ -491,12 +552,14 @@ pub fn delete(
 ) -> Result<WriteResult, DomainError> {
     authorize(repo, project, receipt)?;
     let author = check_commit(&req.message, &req.author)?;
+    let schema2 = manifest_id(project)?.is_some();
     synced(repo, project, receipt, || {
         let (abs, rel) = repo.resolve_for_write(Path::new(&req.path))?;
         let path = utf8(&rel)?;
         if current_version(&abs)?.is_none() {
             return Err(context("not found"));
         }
+        guard(schema2, &rel, fs::read(&abs).ok().as_deref(), None)?;
         let commit = repo.restoring(&abs, &rel, || {
             repo.remove(&rel)?;
             Ok::<_, DomainError>(repo.commit(&req.message, &author)?)
@@ -523,10 +586,19 @@ pub fn revert(
         return Err(context("commit must be a hex commit id"));
     }
     let author = author_line(&req.author)?;
+    let schema2 = manifest_id(project)?.is_some();
     synced(repo, project, receipt, || {
         let Some(sha) = repo.commit_id(&req.commit)? else {
             return Err(context("unknown commit"));
         };
+        if schema2
+            && repo
+                .changed_paths(&sha)?
+                .iter()
+                .any(|p| run_record(Path::new(p)))
+        {
+            return Err(context(RUN_ONLY));
+        }
         let subject = repo.subject(&sha)?;
         if !repo.revert_staged(&sha)? {
             return Err(DomainError::Context(format!(

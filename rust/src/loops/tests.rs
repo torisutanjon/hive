@@ -328,25 +328,6 @@ fn g10_deciding_finish_and_stop_share_one_transaction() {
 }
 
 #[test]
-fn g11_recording_renews_the_lease() {
-    let f = fix();
-    let v = begin(&f, "looping");
-    let b = bind(&f, &say(PASS), &say(PASS), &say(PASS)).unwrap();
-    // Every read of the clock moves it on; the whole run outlasts the first lease.
-    let clock = std::cell::Cell::new(100);
-    let tick = || {
-        clock.set(clock.get() + machine::LEASE_TTL / 8);
-        clock.get()
-    };
-    let r = good_receipt(&f);
-    let e = env(&f, "looping", Some(&r), &tick);
-    let view = run_loop(&e, &b, &v.run, 1, &AtomicBool::new(false)).unwrap();
-    assert_eq!(view.stopped, Some(StopReason::Succeeded));
-    let first_expiry = 100 + machine::LEASE_TTL / 8 + machine::LEASE_TTL;
-    assert!(clock.get() > first_expiry);
-}
-
-#[test]
 fn g5_intent_durable_and_resume_keeps_budgets() {
     const SCRIPT: &str = r#"grep -q "\"dispatch_intent\"" "$0" && printf %s "$1""#;
     let f = fix();
@@ -684,20 +665,19 @@ fn g8_one_mutator_and_fenced_takeover() {
             ])
         })
         .unwrap();
-    let late = || 100 + machine::LEASE_TTL + 1;
     let other = Env {
         owner: "other".into(),
-        ..env(&f, "looping", Some(&r), &late)
+        ..env(&f, "looping", Some(&r), &now)
     };
-    let err = runtime::claim(&other, &v.run).unwrap_err();
+    let err = runtime::claim(&other, &v.run, Some("me")).unwrap_err();
     assert_eq!(err.to_string(), "a prior dispatch is still running");
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(runtime::claim(&other, &v.run).unwrap().epoch, 2);
+    assert_eq!(runtime::claim(&other, &v.run, Some("me")).unwrap().epoch, 2);
 
     let mock_b = mocks(&f).unwrap();
     let fenced = run_loop(
-        &env(&f, "looping", Some(&r), &late),
+        &env(&f, "looping", Some(&r), &now),
         &mock_b,
         &v.run,
         1,

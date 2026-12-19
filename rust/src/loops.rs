@@ -59,14 +59,7 @@ enum Step {
 impl Driver<'_> {
     fn record(&self, events: Vec<Event>) -> Result<State, DomainError> {
         Ok(self.env.journal.transact(|st| {
-            let now = (self.env.now)();
-            machine::loop_guard(st, self.run, &self.caller, now)?;
-            // A run may outlast one lease, so every record extends it.
-            let mut events = events;
-            events.push(Event::LeaseRenewed {
-                run: self.run.into(),
-                expires: now + machine::LEASE_TTL,
-            });
+            machine::loop_guard(st, self.run, &self.caller)?;
             Ok(events)
         })?)
     }
@@ -489,9 +482,9 @@ pub fn run_loop(
     let _lock = (!stopped)
         .then(|| lock_tree(&root).map(TreeLock))
         .transpose()?;
-    let state = env.journal.transact(|st| {
-        machine::loop_admit(st, run, &caller, (env.now)(), &cfg.budgets, &worktree)
-    })?;
+    let state = env
+        .journal
+        .transact(|st| machine::loop_admit(st, run, &caller, &cfg.budgets, &worktree))?;
     let ls = loop_of(&state, run)?;
     if ls.stopped.is_some() {
         return Ok(view(run, &ls));

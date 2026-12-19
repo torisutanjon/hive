@@ -1,6 +1,6 @@
 # Contract fixtures
 
-Language-neutral JSON cases that record what Hive v1 (TypeScript) does at the pinned SHA in `migration/baseline.md`. One file per case: `migration/fixtures/<area>/<ID>.json`, where `<ID>` equals the case `id` and the row `Test` cell in `migration/compatibility.md`. Areas: `mcp`, `cli`, `install`, `hook`, `seed`, `tiers`, `git`. (Server transport, auth, workflow and config cases live under `mcp` or `cli`, the surface a client sees.)
+Language-neutral JSON cases that record what Hive v1 (TypeScript) does at the pinned SHA in `migration/baseline.md`. One file per case: `migration/fixtures/<area>/<ID>.json`, where `<ID>` equals the case `id` and the row `Test` cell in `migration/compatibility.md`. Areas: `mcp`, `cli`, `install`, `hook`, `seed`, `tiers`, `git`, `provider`. (Server transport, auth, workflow and config cases live under `mcp` or `cli`, the surface a client sees.)
 
 Run against v1: `yarn test test/contracts.test.ts` (inside `yarn test`). The traceability guard is `yarn test test/migration.test.ts`. The runner executes the working tree. Its `src` and `hooks` differ from the pin by HIVE-037 (`34715b7`) and HIVE-040 (`ba2a32a`; see `migration/fix-ledger.md`); `seed` is identical to the pin.
 
@@ -21,7 +21,7 @@ Fixtures use temporary directories only (a temp HOME, a project repo, a bare ori
 ```json
 {
   "id": "MCP-READ-001",
-  "area": "mcp | cli | install | hook | seed | tiers | git",
+  "area": "mcp | cli | install | hook | seed | tiers | git | provider",
   "contract": "one-line statement of the behavior",
   "pinned_sha": "<40 hex, equals migration/baseline.md>",
   "requires": ["script"],
@@ -84,4 +84,4 @@ Run in order; `expect.result`, `expect.error`, `expect.exit` and `expect.std*` d
 - `mcp_*` steps: start `hive` for `$CONTEXT` on a free loopback port with the two fake tokens, connect an MCP client over streamable HTTP (or stdio if 2.0 adds it) with `Authorization: Bearer <token>`, and call the same tool names with the same JSON arguments. `http` steps are plain HTTP requests.
 - `exec` steps: replace `node $REPO/src/cli.ts` with the 2.0 binary only where the row policy is `preserve`; rows marked `migrate` keep the case as the **legacy** record and gain a 2.0 expectation in the Phase 1 runner.
 - Compare with the same `expect` rules and normalization. A case may add `expect_v2` (same shape as `expect`): it replaces `expect` in Rust mode.
-- Rust mode: `HIVE_RUST_BIN=<path to hive> yarn vitest run test/contracts.test.ts` replays the `mcp/` and `git/` cases and `CFG-ENV-001`, `CFG-TOKENS-001`, `CFG-TICKETKEY-001`, `RUN-ORIGIN-001` against `hive serve`; `exec` steps running `node $REPO/src/index.ts` run `hive serve` instead.
+- Rust mode: `HIVE_RUST_BIN=<path to hive> yarn vitest run test/contracts.test.ts` replays the `mcp/`, `git/` and `provider/` cases and `CFG-ENV-001`, `CFG-TOKENS-001`, `CFG-TICKETKEY-001`, `RUN-ORIGIN-001` against `hive serve`; `exec` steps running `node $REPO/src/index.ts` run `hive serve` instead.

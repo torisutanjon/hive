@@ -29,7 +29,7 @@ pub(crate) fn instrumented_git(dir: &Path, log: &Path, on_push: &str) -> PathBuf
     script
 }
 
-fn write_script(script: &Path, text: &str) {
+pub(crate) fn write_script(script: &Path, text: &str) {
     // A child writes it: a write fd held here leaks into other tests' forks (ETXTBSY).
     let mut writer = std::process::Command::new("sh")
         .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
@@ -42,7 +42,7 @@ fn write_script(script: &Path, text: &str) {
 }
 
 /// One `(GIT_LITERAL_PATHSPECS, argv)` per logged call.
-fn calls(log: &Path) -> Vec<(String, Vec<Vec<u8>>)> {
+pub(crate) fn calls(log: &Path) -> Vec<(String, Vec<Vec<u8>>)> {
     let bytes = std::fs::read(log).unwrap();
     let mut fields = bytes.strip_suffix(b"\0").unwrap().split(|b| *b == 0);
     let mut calls = Vec::new();
@@ -385,7 +385,7 @@ pub(crate) fn shared() -> Shared {
 
 impl Shared {
     /// Another developer commits `path` and pushes it.
-    fn remote_edit(&self, path: &str, content: &str) {
+    pub(crate) fn remote_edit(&self, path: &str, content: &str) {
         git(self.tmp.path(), &["clone", "-q", "origin.git", "other"]);
         let other = self.tmp.path().join("other");
         commit_file(&other, path, content, "remote edit");
@@ -393,7 +393,7 @@ impl Shared {
     }
 
     /// Everything a refused write must leave alone.
-    fn state(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+    pub(crate) fn state(&self) -> impl PartialEq + std::fmt::Debug + use<> {
         (
             snapshot(&self.local),
             git(&self.local, &["rev-parse", "HEAD"]),
@@ -722,7 +722,7 @@ fn refresh_without_origin_runs_no_pull() {
 }
 
 /// The shared repo, behind a git that runs `on_push` (given the tmp dir) before every push.
-fn on_push(on_push: impl FnOnce(&Path) -> String) -> (Shared, PathBuf) {
+pub(crate) fn on_push(on_push: impl FnOnce(&Path) -> String) -> (Shared, PathBuf) {
     let mut s = shared();
     let log = s.tmp.path().join("log");
     s.repo = ContextRepo::new(Git {
@@ -733,7 +733,7 @@ fn on_push(on_push: impl FnOnce(&Path) -> String) -> (Shared, PathBuf) {
     (s, log)
 }
 
-fn reject_pushes(s: &Shared) {
+pub(crate) fn reject_pushes(s: &Shared) {
     // `ln` of an existing program: writing a script here could hit ETXTBSY.
     symlink("/bin/false", s.origin.join("hooks/pre-receive")).unwrap();
 }
@@ -891,7 +891,7 @@ fn rejected_commit_in_an_unborn_repo_leaves_nothing() {
 }
 
 /// Another clone that commits to `file` and pushes just before each of our pushes.
-fn racing(file: &str) -> (Shared, PathBuf) {
+pub(crate) fn racing(file: &str) -> (Shared, PathBuf) {
     on_push(|tmp| {
         git(tmp, &["clone", "-q", "origin.git", "race"]);
         format!(
@@ -905,7 +905,7 @@ fn racing(file: &str) -> (Shared, PathBuf) {
 }
 
 /// Origin holds the other clone's commit, and no push we ran could have overwritten it.
-fn assert_only_plain_pushes(s: &Shared, log: &Path, pushes: usize) {
+pub(crate) fn assert_only_plain_pushes(s: &Shared, log: &Path, pushes: usize) {
     assert_eq!(
         git(&s.origin, &["rev-parse", "main"]),
         git(&s.tmp.path().join("race"), &["rev-parse", "HEAD"])
@@ -970,7 +970,7 @@ fn preserved(s: &Shared) -> (BTreeMap<PathBuf, Vec<u8>>, String, String) {
     )
 }
 
-fn commit_count(dir: &Path) -> usize {
+pub(crate) fn commit_count(dir: &Path) -> usize {
     git(dir, &["rev-list", "--count", "main"]).parse().unwrap()
 }
 

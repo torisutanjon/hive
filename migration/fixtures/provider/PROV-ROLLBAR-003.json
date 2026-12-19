@@ -1,0 +1,98 @@
+{
+  "id": "PROV-ROLLBAR-003",
+  "area": "provider",
+  "contract": "a stale clone cannot claim an item that is already claimed",
+  "pinned_sha": "174193ab7d8e76f40da1e9eab691d25eabb2b336",
+  "setup": {
+    "context": "basic",
+    "files": {},
+    "env": {}
+  },
+  "steps": [
+    {
+      "kind": "exec",
+      "argv": [
+        "git",
+        "clone",
+        "-q",
+        "$ORIGIN",
+        "$HOME/c2"
+      ],
+      "cwd": "$HOME"
+    },
+    {
+      "kind": "fs_write",
+      "path": "$HOME/c2/claims/rollbar-7.md",
+      "content": "---\nitem: 7\nstate: claimed\nby: bob@example.com\nissue: \"\"\nticket: \"\"\n---\n"
+    },
+    {
+      "kind": "exec",
+      "argv": [
+        "git",
+        "-C",
+        "$HOME/c2",
+        "add",
+        "-A"
+      ]
+    },
+    {
+      "kind": "exec",
+      "argv": [
+        "git",
+        "-C",
+        "$HOME/c2",
+        "-c",
+        "user.name=Bob",
+        "-c",
+        "user.email=bob@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "rollbar 7: claimed"
+      ]
+    },
+    {
+      "kind": "exec",
+      "argv": [
+        "git",
+        "-C",
+        "$HOME/c2",
+        "push",
+        "-q",
+        "origin",
+        "main"
+      ]
+    },
+    {
+      "kind": "mcp_call",
+      "tool": "hive_write",
+      "args": {
+        "path": "claims/rollbar-7.md",
+        "content": "---\nitem: 7\nstate: claimed\nby: ada@example.com\nissue: \"\"\nticket: \"\"\n---\n",
+        "message": "rollbar 7: claimed"
+      },
+      "as": "ada"
+    }
+  ],
+  "expect": {
+    "error": {
+      "code": "tool_error",
+      "message": "file exists; pass base (its current version) to overwrite"
+    },
+    "files": {
+      "claims/rollbar-7.md": "---\nitem: 7\nstate: claimed\nby: bob@example.com\nissue: \"\"\nticket: \"\"\n---\n"
+    },
+    "git": {
+      "commits_added": 1,
+      "origin_commits_added": 1,
+      "author": "Bob <bob@example.com>",
+      "message": "rollbar 7: claimed"
+    }
+  },
+  "normalize": [
+    "timestamps",
+    "sha",
+    "abs_paths"
+  ]
+}
