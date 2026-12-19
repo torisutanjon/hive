@@ -185,6 +185,29 @@ git add .hive/project.yaml && git commit -m "add Hive project manifest"
 
 `--branch` sets the context branch (default `main`).
 
+### Verify gates
+
+The seeded workflows define no gates, so `hive run verify` has nothing to run until you add some. In the context repo, add `commands/test.yaml`:
+
+```yaml
+schema_version: 1
+id: test
+executable: /usr/bin/test
+argv: ["-f", "done.txt"]
+cwd: "."
+env: ["PATH", "HOME"]
+timeout_seconds: 5
+max_output_bytes: 1024
+allowed_stages: ["03-test", "04-implement", "05-verify"]
+```
+
+In `workflows/standard/workflow.yaml`, add `gates` to these stages:
+
+- `03-test`: `gates: [{command: test, expect: fail}]`
+- `05-verify`: `gates: [{command: test, expect: pass}]`
+
+Commit and push the context repo, then each developer runs `hive setup`.
+
 ### Contributor
 
 In a clone of the app repo:

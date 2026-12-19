@@ -48,8 +48,8 @@ v1 gets security fixes only until 90 days after 2.0 GA, with no new v1 features 
 ## Defects found
 
 1. A context clone failure prints only `internal error`.
-2. The seeded standard workflow defines no gates and no commands, so `hive run verify` is always `illegal stage move`.
-3. A claim by the same git identity reports success without a takeover.
+2. The seeded standard workflow defines no gates and no commands, so `hive run verify` is always `illegal stage move`. Fixed on branch `HIVE-034/release-report` (not in rc.1; needs rc.2): the error now says how to add a gate, and `README.md` has a working example. The seed still defines none.
+3. A claim by the same git identity reports success without a takeover. Fixed on branch `HIVE-034/release-report` (not in rc.1; needs rc.2): the output says `from: (none; already yours, nothing taken over)`.
 4. `context.remote` must be SSH, so a local bare origin is refused.
 5. `hive run start` needs `hive run ticket-status <ticket> ready` first, else `illegal status change`; `migration/golden-scenario.md` omitted this.
 6. `migration/claim-race.sh` shares one `HIVE_CONTEXT_DIR` across both sides.

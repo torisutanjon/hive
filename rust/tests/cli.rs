@@ -1767,6 +1767,8 @@ impl Team {
     }
 }
 
+const NOTHING_TAKEN: &str = "(none; already yours, nothing taken over)";
+
 #[test]
 fn claim_of_your_own_run_asks_nothing() {
     let team = Team::new();
@@ -1775,6 +1777,7 @@ fn claim_of_your_own_run_asks_nothing() {
     assert!(out.stderr.is_empty(), "{out:?}");
     let out = ok(out);
     assert_eq!((field(&out, "owner"), field(&out, "epoch")), (ANN, "1"));
+    assert_eq!(field(&out, "from"), NOTHING_TAKEN);
     assert_eq!(team.origin(&["rev-parse", "main"]), tip);
 }
 
@@ -1831,6 +1834,9 @@ fn claim_without_origin_asks_before_a_local_takeover() {
     assert!(refused.contains("--yes"), "{refused}");
     let out = ok(team.hive(&["run", "claim", "t-1-r1", "--yes"]));
     assert_eq!(field(&out, "epoch"), "2");
+    assert_eq!(field(&out, "from"), ANN);
+    let out = ok(team.hive(&["run", "claim", "t-1-r1"]));
+    assert_eq!(field(&out, "from"), NOTHING_TAKEN);
 }
 
 #[cfg(target_os = "linux")]

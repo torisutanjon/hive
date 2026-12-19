@@ -733,6 +733,25 @@ fn holder_claim_is_noop_other_owner_takes_over() {
 }
 
 #[test]
+fn verify_without_a_gate_says_how_to_add_one() {
+    let f = fix();
+    let v = begin(&f, "standard");
+    let r = good_receipt(&f);
+    let e = env(&f, "standard", Some(&r), &now);
+    let got = verify(&e, &v.run, 1, "no\x1b\npe", &AtomicBool::new(false));
+    let want = format!(
+        "stage {} has no gate for command nope; add it under gates in \
+         workflows/standard/workflow.yaml, define commands/nope.yaml, then run hive setup",
+        v.stage
+    );
+    assert!(
+        matches!(&got, Err(DomainError::Context(m)) if *m == want),
+        "{got:?}"
+    );
+    assert!(f.journal.read().unwrap().runs[&v.run].attempts.is_empty());
+}
+
+#[test]
 fn verify_works_at_any_clock() {
     let f = fix();
     let v = to_gate(&f);
