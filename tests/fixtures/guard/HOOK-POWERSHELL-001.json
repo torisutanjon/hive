@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-POWERSHELL-001",
+  "adapter": "claude",
+  "stdin": "{\"tool_name\": \"PowerShell\", \"tool_input\": {\"command\": \"Set-Content x hi\"}}",
+  "exit": 2
+}

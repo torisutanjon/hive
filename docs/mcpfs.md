@@ -68,7 +68,7 @@ The automated test does not cover another account. With the mount up, as a diffe
 - mountinfo: `188 143 0:89 / <scratch>/mount2/mnt ro,nosuid,nodev,relatime - fuse mcpfs ro,user_id=1000,group_id=1000,default_permissions`
 - `tools/hive_read --path AGENTS.md` returned content and version
 - `touch` on the mount failed with "Read-only file system"
-- Tool parity: `rust/tests/mount_live.rs` passed once. It asserts only:
+- Tool parity: `tests/mount_live.rs` passed once. It asserts only:
   - a wrong token fails the mount, is not echoed and leaves nothing mounted
   - `touch`, `mv` and `rm` fail with "Read-only file system" and leave the context repo unchanged
   - `hive_read` of `project.md` prints the same text as a direct HTTP call

@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-CODEX-001",
+  "adapter": "codex",
+  "stdin": "{\"tool_name\":\"apply_patch\",\"tool_input\":{}}",
+  "exit": 2
+}

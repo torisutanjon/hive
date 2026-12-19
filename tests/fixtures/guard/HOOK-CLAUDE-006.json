@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-CLAUDE-006",
+  "adapter": "claude",
+  "stdin": "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo \\\"x\\\"\"}}",
+  "exit": 2
+}
