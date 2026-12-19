@@ -2498,3 +2498,80 @@ fn mig_g6_rollback_after_later_writes_is_refused() {
     assert_eq!(f.git(&origin, &["for-each-ref"]), refs);
     assert!(!refs.contains("refs/heads/hive/rollback-"), "{refs}");
 }
+
+#[test]
+fn mig_g7_migration_needs_trust_again() {
+    let (f, state) = v1_fixture();
+    let origin = f.tmp.path().join("origin.git");
+    hook_policy(&f, ADVISORY_POLICY);
+    fs::create_dir_all(f.context.join("commands")).expect("mkdir");
+    fs::write(f.context.join("commands/lint.yaml"), LINT).expect("command");
+    commit_all(&f, &f.context);
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+    trust(&f, &state);
+    ok(with_state(
+        &f,
+        &["write", "b.md", "--message", "m"],
+        "x",
+        &state,
+    ));
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+    let source = f.git(&f.context, &["rev-parse", "HEAD"]);
+    // The fixture's own manifest is untracked there; migration must add nothing to it.
+    let app_before = f.git(&f.app, &["status", "--porcelain", "-uall"]);
+
+    let id = dry_run_id(&f, &state);
+    let report = mig_apply(&f, &state, &id);
+    let branch = format!("hive/migrate-{}", &source[..12]);
+    assert_eq!(report["branch"], branch.as_str(), "{report}");
+    merge_review(&f, &branch);
+
+    let hook = |id: &str| {
+        let mut command = f.command(&["hook", "dispatch", "--adapter", "claude"]);
+        command.env("HIVE_STATE_DIR", &state);
+        let payload = hook_fixture("claude-edit.json").replace("toolu_02", id);
+        String::from_utf8(run(command, &payload).stdout).expect("utf8")
+    };
+    let refused = fails(with_state(
+        &f,
+        &["write", "c.md", "--message", "m"],
+        "x",
+        &state,
+    ));
+    assert!(refused.contains("trust receipt is not valid"), "{refused}");
+    let out = with_state(&f, &["run", "status", "T-1"], "", &state);
+    let stderr = String::from_utf8(out.stderr).expect("utf8");
+    assert!(stderr.contains("trust receipt is not valid"), "{stderr}");
+    // Hooks label every untrusted state "required".
+    let stdout = hook("toolu_migrated_refused");
+    assert!(stdout.contains("trust receipt required"), "{stdout}");
+
+    trust(&f, &state);
+    ok(with_state(
+        &f,
+        &["write", "c.md", "--message", "m"],
+        "x",
+        &state,
+    ));
+    let out = with_state(&f, &["run", "status", "T-1"], "", &state);
+    let stderr = String::from_utf8(out.stderr).expect("utf8");
+    assert!(!stderr.contains("trust receipt"), "{stderr}");
+    let stdout = hook("toolu_migrated_trusted");
+    assert!(!stdout.contains("trust receipt"), "{stdout}");
+
+    let listing = |rev: &str| -> Vec<String> {
+        f.git(&origin, &["ls-tree", "-r", "--name-only", rev])
+            .lines()
+            .filter(|p| {
+                p.starts_with("hooks/") || p.starts_with(".claude/") || p.starts_with(".codex/")
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(!listing(&source).is_empty());
+    assert_eq!(listing(&branch), listing(&source));
+    assert_eq!(
+        f.git(&f.app, &["status", "--porcelain", "-uall"]),
+        app_before
+    );
+}

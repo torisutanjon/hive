@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::collab;
+use crate::commands;
 use crate::context::{self, Diagnostic, RECORD_LIMIT};
 use crate::domain::{self, Author, DomainError};
 use crate::journal::private_dir;
@@ -453,18 +454,35 @@ fn stage(site: &Site, main: &Git, source: &str, out: &Outcome) -> Result<Stage, 
     })
 }
 
-/// `context::validate` on the stage → unresolved dispositions keyed by each diagnostic's path.
-fn validate_stage(stage: &Stage) -> Vec<Disposition> {
-    let Err(diagnostics) = context::validate(&stage.repo) else {
+/// `context::validate`, minus runnable command definitions: `commands::Def` denies unknown
+/// fields, so a legal one can never carry the record keys (title, summary, status).
+fn diagnostics(repo: &ContextRepo) -> Vec<Diagnostic> {
+    let Err(mut found) = context::validate(repo) else {
         return Vec::new();
     };
+    // An unreadable bundle loads no command, so every diagnostic stays.
+    let snapshot = context::bundle_snapshot(repo).unwrap_or_default();
+    found.retain(|d| {
+        let Diagnostic::Invalid { path, .. } = d else {
+            return true;
+        };
+        !path
+            .strip_prefix("commands/")
+            .and_then(|name| name.strip_suffix(".yaml"))
+            .is_some_and(|id| commands::load_in(&snapshot, id).is_ok())
+    });
+    found
+}
+
+/// `diagnostics` on the stage → unresolved dispositions keyed by each diagnostic's path.
+fn validate_stage(stage: &Stage) -> Vec<Disposition> {
     let note = |path, reason| Disposition {
         path,
         disposition: "unresolved",
         reason,
     };
     let mut found = Vec::new();
-    for diagnostic in diagnostics {
+    for diagnostic in diagnostics(&stage.repo) {
         match diagnostic {
             Diagnostic::Unresolved { from, field, to } => {
                 found.push(note(from, format!("unresolved {field}: {to}")));
@@ -1039,7 +1057,7 @@ fn status(site: &Site) -> Result<Status, DomainError> {
     // ponytail: validates the working tree, not HEAD; status must not stage.
     let unresolved = version == 2
         && (out.records.iter().any(|r| r.disposition == "unresolved")
-            || (!mixed && context::validate(&repo).is_err()));
+            || (!mixed && !diagnostics(&repo).is_empty()));
 
     let journal = read_journal(&site.state_dir.join("migrate").join(site.project_id))?;
     let branch = branch_name(journal.as_ref().map_or(&head, |j| &j.source));

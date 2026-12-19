@@ -250,6 +250,27 @@ fn origin_refs(s: &Shared) -> String {
 }
 
 #[test]
+fn mig_g7_a_runnable_command_does_not_block() {
+    let s = shared();
+    put(
+        &s.local,
+        "commands/lint.yaml",
+        "schema_version: 1\nid: \"lint\"\nexecutable: \"/usr/bin/true\"\nargv: []\ntimeout_seconds: 5\nmax_output_bytes: 4096\nallowed_stages: []\n",
+    );
+    put(&s.local, "commands/broken.yaml", "id: broken\n");
+    commit(&s.local);
+    let repo = ContextRepo::new(main_git(&s.local)).unwrap();
+    let paths: Vec<_> = diagnostics(&repo)
+        .into_iter()
+        .filter_map(|d| match d {
+            Diagnostic::Invalid { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, ["commands/broken.yaml"]);
+}
+
+#[test]
 fn mig_g3_injected_errors_block_publishing() {
     let s = shared();
     put(&s.local, "decisions/bad.md", "---\ntitle: [\n---\n");
