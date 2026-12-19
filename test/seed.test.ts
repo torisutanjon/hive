@@ -229,6 +229,54 @@ describe('seed', () => {
     expect(existsSync(join(target, 'project.md'))).toBe(true);
   });
 
+  describe('schema 2 guard (HIVE-033)', () => {
+    const SCHEMA2 = 'context repo uses Hive schema 2; upgrade Hive';
+    const at = (dir: string, ...args: string[]): string =>
+      execFileSync('git', ['-C', dir, '-c', 'user.name=Mig', '-c', 'user.email=mig@x', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+    const mark = (dir: string): void => {
+      writeFileSync(join(dir, 'schema.json'), '{"schema_version":2}\n');
+      at(dir, 'add', 'schema.json');
+      at(dir, 'commit', '-qm', 'migrate');
+    };
+    const local = (): string[] => [git('rev-parse', 'HEAD'), git('status', '--porcelain'), git('for-each-ref', 'refs/heads')];
+    const bare = (): string => {
+      const remote = join(parent, 'origin.git');
+      execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);
+      return remote;
+    };
+
+    test('a marked local tip refuses before any change', async () => {
+      mkdirSync(target);
+      git('init', '-q', '-b', 'main');
+      mark(target);
+      const before = local();
+      await expect(seed(target, { key: 'HIVE' })).rejects.toThrow(SCHEMA2);
+      expect(local()).toEqual(before);
+      expect(existsSync(join(target, 'project.md'))).toBe(false);
+    });
+
+    test('a stale clone of a marked origin refuses before any change', async () => {
+      const remote = bare();
+      const other = join(parent, 'other');
+      execFileSync('git', ['clone', '-q', remote, other]);
+      at(other, 'commit', '-q', '--allow-empty', '-m', 'init');
+      at(other, 'push', '-q', 'origin', 'HEAD:main');
+      execFileSync('git', ['clone', '-q', remote, target]);
+      mark(other);
+      at(other, 'push', '-q', 'origin', 'HEAD:main');
+      const before = local();
+      await expect(seed(target, { key: 'HIVE' })).rejects.toThrow(SCHEMA2);
+      expect(local()).toEqual(before);
+      expect(existsSync(join(target, 'project.md'))).toBe(false);
+    });
+
+    test('a clone of an empty origin still seeds', async () => {
+      execFileSync('git', ['clone', '-q', bare(), target], { stdio: 'ignore' });
+      await seed(target, { key: 'HIVE' });
+      expect(git('log', '--format=%s')).toBe('seed: Hive context repo');
+    });
+  });
+
   describe('into an existing folder', () => {
     const seedDir = fileURLToPath(new URL('../seed', import.meta.url));
     const seedRels = (): string[] =>

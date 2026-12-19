@@ -638,7 +638,7 @@ fn active_run_refuses() {
             WALK_ID,
             "WALK-055",
             "runs/run-0001/run.md",
-            "bundle_digest: 2",
+            "bundle_digest: a",
             "bundle_digest: Z",
             "invalid bundle_digest",
         ),
@@ -745,4 +745,11 @@ fn g1_loop_config_bounds() {
         assert!(yaml.contains(from), "{from}");
         assert!(parse(yaml.replace(from, to)).is_err(), "{to}");
     }
+}
+
+#[test]
+fn mig_g1_readme_is_not_a_record() {
+    let (dir, repo) = fixture("valid");
+    std::fs::write(dir.path().join("tickets/README.md"), "# Tickets\n").unwrap();
+    assert!(validate(&repo).is_ok());
 }

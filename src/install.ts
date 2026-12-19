@@ -83,7 +83,7 @@ export async function ensureContext(dir: string, io: Io): Promise<string> {
   if (!born) {
     key = (await io.ask('Ticket key for this new context repo (e.g. HIVE): ')).trim();
     await git(['symbolic-ref', 'HEAD', 'refs/heads/main'], dir, io.env);
-    await seed(dir, { key });
+    await seed(dir, { key, env: io.env });
   } else {
     const problems: string[] = [];
     const found = readTicketKey(dir, problems);

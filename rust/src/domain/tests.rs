@@ -152,6 +152,54 @@ fn g4_matching_receipt_allows_write() {
 }
 
 #[test]
+fn mig_g2_marked_context_without_manifest_refuses_every_mutation() {
+    let s = basic();
+    let seed = head(&s.local, "%H");
+    s.remote_edit("schema.json", "{\"schema_version\":2}\n");
+    let remote = head(&s.tmp.path().join("other"), "%H");
+
+    for i in 0..4 {
+        git(&s.local, &["reset", "-q", "--hard", &seed]);
+        let (repo, project) = (&s.repo, &s.project);
+        let result = match i {
+            0 => write(repo, project, None, write_request("notes/b.md", None)).map(drop),
+            1 => delete(repo, project, None, delete_request("notes/a.md")).map(drop),
+            2 => revert(repo, project, None, revert_request(&seed, author())).map(drop),
+            _ => new_ticket(repo, project, None, ticket_request("HIVE", "t", author())).map(drop),
+        };
+        assert_eq!(
+            message(result),
+            "context repo uses Hive schema 2; add .hive/project.yaml to this project",
+            "mutation {i}"
+        );
+        assert_eq!(head(&s.local, "%H"), remote, "mutation {i}");
+        assert_eq!(head(&s.origin, "%H"), remote, "mutation {i}");
+        assert_clean(&s);
+    }
+}
+
+#[test]
+fn mig_g2_new_ticket_on_a_marked_context_adds_id_and_summary() {
+    let s = basic();
+    commit_file(&s.local, "schema.json", "{\"schema_version\":2}\n", "mark");
+    git(&s.local, &["push", "-q", "origin", "main"]);
+    let (_app, project) = app(Some(MANIFEST));
+    let receipt = TrustReceipt {
+        project_id: ID.into(),
+        bundle_hash: crate::context::bundle_digest(
+            &crate::context::bundle_snapshot(&s.repo).unwrap(),
+        ),
+    };
+    let request = ticket_request("HIVE", "Fix \"login\"", author());
+    new_ticket(&s.repo, &project, Some(&receipt), request).unwrap();
+    assert_eq!(
+        file(&s, "tickets/HIVE-001.md"),
+        "---\nid: \"HIVE-001\"\ntitle: \"Fix \\\"login\\\"\"\nsummary: \"Fix \\\"login\\\"\"\n\
+         status: todo\nassignee: \"\"\nlinks: []\n---\n\n# HIVE-001: Fix \"login\"\n"
+    );
+}
+
+#[test]
 fn gate_is_read_on_every_call() {
     let (_tools, _dir, _log, repo) = gated_repo();
     let (app_dir, project) = app(None);

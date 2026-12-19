@@ -11,6 +11,7 @@ mod journal;
 mod loops;
 mod machine;
 mod mcp;
+mod migrate;
 mod onboard;
 mod runtime;
 mod security;

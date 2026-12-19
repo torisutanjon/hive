@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { KEY } from './config.ts';
+import { refuseSchema2 } from './repo.ts';
 
 const exec = promisify(execFile);
 const SEED_DIR = fileURLToPath(new URL('../seed', import.meta.url));
@@ -67,6 +68,19 @@ async function isRepoRoot(dir: string, git: Git): Promise<boolean> {
   }
 }
 
+// The origin branch a seed commit would land on, or null if there is nothing there to check.
+async function originBranch(git: Git): Promise<string | null> {
+  if (!(await git(['remote'])).split('\n').includes('origin')) return null;
+  const branch = await git(['symbolic-ref', '-q', '--short', 'HEAD']).then((out) => out.trim(), () => 'HEAD');
+  let refs: string;
+  try {
+    refs = await git(['ls-remote', 'origin', branch === 'HEAD' ? branch : `refs/heads/${branch}`]);
+  } catch {
+    throw new Error("can't reach origin; nothing written");
+  }
+  return refs.trim() ? branch : null;
+}
+
 // Insert ticket_key as the first frontmatter line, quoted so YAML keeps TRUE/NULL as strings, keeping the file's line ending.
 export function withTicketKey(text: string, key: string): string {
   const m = /^---(\r?\n)/.exec(text);
@@ -74,7 +88,7 @@ export function withTicketKey(text: string, key: string): string {
   return `---${m[1]}ticket_key: "${key}"${m[1]}${text.slice(m[0].length)}`;
 }
 
-export async function seed(target: string, opts: { key?: string } = {}): Promise<SeedEntry[]> {
+export async function seed(target: string, opts: { key?: string; env?: NodeJS.ProcessEnv } = {}): Promise<SeedEntry[]> {
   const { key } = opts;
   if (key !== undefined && !KEY.test(key)) throw new Error('--key must be uppercase letters/digits starting with a letter, e.g. HIVE');
   const dir = resolve(target);
@@ -82,13 +96,14 @@ export async function seed(target: string, opts: { key?: string } = {}): Promise
     throw new Error('--key is required: the ticket key for this context repo, e.g. --key HIVE');
   }
   await mkdir(dir, { recursive: true });
-  const env: NodeJS.ProcessEnv = { ...process.env, ...GIT_ENV };
+  const env: NodeJS.ProcessEnv = { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=10', ...(opts.env ?? process.env), ...GIT_ENV };
   for (const k of GIT_INHERITED) Reflect.deleteProperty(env, k);
   const git: Git = async (args) =>
     (await exec('git', ['-c', 'user.name=Hive', '-c', 'user.email=hive@localhost', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, env })).stdout;
   const root = await isRepoRoot(dir, git);
   const known = new Set<string>();
   if (root) {
+    await refuseSchema2(git, await originBranch(git));
     for (const args of [['ls-files', '-z', '--cached'], ['diff', '--cached', '--no-renames', '--name-only', '-z']])
       for (const p of (await git(args)).split('\0')) if (p) known.add(p.toLowerCase());
   }

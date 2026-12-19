@@ -139,3 +139,69 @@ describe('checkOrigin', () => {
     expect(await checkOrigin(A)).toMatch(/cannot reach/);
   });
 });
+
+describe('schema 2 guard (HIVE-033)', () => {
+  const SCHEMA2 = 'context repo uses Hive schema 2; upgrade Hive';
+  const mark = (dir: string): void => {
+    writeFileSync(join(dir, 'schema.json'), '{"schema_version":2}\n');
+    run(dir, 'add', '-A');
+    run(dir, '-c', 'user.name=Mig', '-c', 'user.email=mig@x', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'migrate');
+  };
+  const markOrigin = (): void => {
+    mark(B);
+    run(B, 'push', '-q', 'origin', 'main');
+  };
+  const local = (dir: string): string[] => [
+    run(dir, 'rev-parse', 'HEAD'),
+    run(dir, 'status', '--porcelain'),
+    run(dir, 'for-each-ref', 'refs/heads'),
+  ];
+  // A has one uncommitted manual edit: a refused write must not commit it.
+  const refusesEveryWrite = async (): Promise<void> => {
+    writeFileSync(join(A, 'manual.md'), 'manual\n');
+    const before = local(A);
+    const tip = onOrigin('rev-parse', 'main');
+    const head = run(A, 'rev-parse', 'HEAD').trim();
+    for (const op of [
+      () => a.write('b.md', 'b\n', 'add b', ada),
+      () => a.delete('a.md', 'rm a', ada),
+      () => a.newTicket('HIVE', 't', ada),
+      () => a.revert(head, ada),
+    ]) {
+      await expect(op()).rejects.toThrow(SCHEMA2);
+      expect(local(A)).toEqual(before);
+      expect(onOrigin('rev-parse', 'main')).toBe(tip);
+    }
+  };
+
+  test('a stale clone refuses every write over a schema-2 origin', async () => {
+    markOrigin();
+    await refusesEveryWrite();
+  });
+
+  test('a clone that already pulled the marker refuses', async () => {
+    markOrigin();
+    run(A, 'pull', '-q', '--rebase', 'origin', 'main');
+    await refusesEveryWrite();
+  });
+
+  test('a local-only marked repo refuses', async () => {
+    const solo = join(tmp, 'solo');
+    run(tmp, 'init', '-q', '-b', 'main', solo);
+    mark(solo);
+    writeFileSync(join(solo, 'manual.md'), 'manual\n');
+    const before = local(solo);
+    await expect(createRepo(solo).write('b.md', 'b\n', 'add b', ada)).rejects.toThrow(SCHEMA2);
+    expect(local(solo)).toEqual(before);
+  });
+
+  test('refresh skips a schema-2 origin and commits nothing', async () => {
+    markOrigin();
+    writeFileSync(join(A, 'manual.md'), 'manual\n');
+    const before = local(A);
+    const tip = onOrigin('rev-parse', 'main');
+    await expect(a.refresh()).resolves.toBeUndefined();
+    expect(local(A)).toEqual(before);
+    expect(onOrigin('rev-parse', 'main')).toBe(tip);
+  });
+});

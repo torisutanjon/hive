@@ -12,7 +12,8 @@ use crate::hooks::{self, Adapter, Builtin, Mode, attach};
 use crate::security::{self, Receipt};
 use crate::storage::{ContextRepo, Git};
 
-const SEED: [(&str, &[u8]); 10] = [
+pub(crate) const SEED: [(&str, &[u8]); 11] = [
+    ("schema.json", include_bytes!("../seed/schema.json")),
     ("AGENTS.md", include_bytes!("../seed/AGENTS.md")),
     (
         "policy/PROJECT.md",
