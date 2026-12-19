@@ -1,4 +1,7 @@
 [v1] install: data unchanged
+[v1] install: hive 2.0.0 sha256 63eab96aeea4546040783d8289739e6e73c3084e43aa33b838a5788b6f9ee99f
+[v1] source commit 1edc95f006db88f5d08bdcda7ad964030188fd94
+[v1] plan cec6a1d146320fb1
 [v1] migrate: context_version 2
 [v1] old client: WROTE (accepted risk R-17)
 [v1] rollback: tree restored
