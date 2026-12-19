@@ -134,7 +134,7 @@ pub fn project_id(project: &Project) -> Result<Option<String>, DomainError> {
     manifest_id(project)
 }
 
-fn authorize(
+pub(crate) fn authorize(
     repo: &ContextRepo,
     project: &Project,
     receipt: Option<&TrustReceipt>,
@@ -226,7 +226,7 @@ fn check_commit(message: &str, author: &Author) -> Result<String, DomainError> {
 }
 
 /// The `--author` value, refused if git would read it as another identity.
-fn author_line(author: &Author) -> Result<String, DomainError> {
+pub(crate) fn author_line(author: &Author) -> Result<String, DomainError> {
     if [&author.name, &author.email]
         .iter()
         .any(|s| s.trim().is_empty() || s.contains(['<', '>', '\n', '\r', '\0']))
