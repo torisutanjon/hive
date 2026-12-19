@@ -15,7 +15,6 @@ use crate::hooks::attach::{self, AttachInputs, Verb};
 use crate::hooks::{self, Reply};
 use crate::journal::Journal;
 use crate::machine::{Move, TicketStatus};
-use crate::migrate::{self, Mode, Site};
 use crate::mount::{self, MountArgs};
 use crate::onboard::{self, InitArgs, Tty};
 use crate::runtime::{self, Env, RunView};
@@ -80,25 +79,6 @@ enum Command {
         /// Show planned changes, trust actions and conflicts; change nothing
         #[arg(long)]
         dry_run: bool,
-    },
-    /// Migrate the context repo from Hive schema 1 to 2 (maintainer)
-    #[command(group(ArgGroup::new("mode").required(true).args(["dry_run", "status", "apply", "rollback"])))]
-    Migrate {
-        /// Report the plan and its id; change nothing
-        #[arg(long)]
-        dry_run: bool,
-        /// Report the context version and migration state; change nothing
-        #[arg(long)]
-        status: bool,
-        /// Publish the approved plan as a review branch
-        #[arg(long)]
-        apply: bool,
-        /// Publish a restore commit as a review branch
-        #[arg(long)]
-        rollback: bool,
-        /// The plan id --dry-run printed
-        #[arg(long, value_name = "PLAN_ID", conflicts_with_all = ["dry_run", "status"])]
-        approve: Option<String>,
     },
     /// Wire the Hive guard into an agent's project config
     Attach {
@@ -245,13 +225,6 @@ pub fn run() -> ExitCode {
             branch,
         }),
         Command::Setup { dry_run } => setup_cli(dry_run),
-        Command::Migrate {
-            dry_run,
-            status,
-            apply,
-            rollback: _, // the mode left over
-            approve,
-        } => migrate_cli(dry_run, status, apply, approve),
         Command::Doctor => doctor_cli(),
         Command::Mount {
             experimental,
@@ -342,7 +315,6 @@ fn execute(command: Command) -> Result<(), String> {
         | Command::Detach { .. }
         | Command::Init { .. }
         | Command::Setup { .. }
-        | Command::Migrate { .. }
         | Command::Doctor
         | Command::Mount { .. }
         | Command::Unmount { .. } => return Ok(()),
@@ -352,43 +324,6 @@ fn execute(command: Command) -> Result<(), String> {
         .write_all(output.as_bytes())
         .and_then(|()| stdout.flush())
         .map_err(|_| "cannot write to stdout".into())
-}
-
-fn migrate_cli(
-    dry_run: bool,
-    status: bool,
-    apply: bool,
-    approve: Option<String>,
-) -> Result<(), String> {
-    let approved = || {
-        let id = approve.ok_or("--apply and --rollback need --approve <plan-id> from --dry-run")?;
-        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-        if id.len() != 16 || !id.bytes().all(hex) {
-            return Err("invalid plan id");
-        }
-        Ok(id)
-    };
-    let mode = match (dry_run, status, apply) {
-        (true, ..) => Mode::DryRun,
-        (_, true, _) => Mode::Status,
-        (_, _, true) => Mode::Apply(approved()?),
-        _ => Mode::Rollback(approved()?),
-    };
-    let (_, manifest) = app_manifest()?;
-    let ctx = ctx_root()?;
-    let state = state_dir()?;
-    let author = author()?;
-    let site = Site {
-        git: "git".into(),
-        ctx: &ctx,
-        state_dir: &state,
-        project_id: &manifest.project_id,
-        branch: &manifest.context.branch,
-        author: &author,
-    };
-    let report = migrate::run(&site, mode).map_err(text)?;
-    let json = serde_json::to_string_pretty(&report).map_err(|_| "internal error")?;
-    writeln!(std::io::stdout(), "{json}").map_err(|_| "cannot write to stdout".into())
 }
 
 fn text(error: DomainError) -> String {
@@ -405,7 +340,7 @@ fn report(result: WriteResult) -> String {
     output
 }
 
-/// `HIVE_CONTEXT_DIR` checks, as v1 does (src/config.ts). Returns the canonical path.
+/// `HIVE_CONTEXT_DIR` checks. Returns the canonical path.
 pub(crate) fn context_dir(raw: Option<OsString>) -> Result<PathBuf, &'static str> {
     let dir = raw
         .filter(|dir| !dir.is_empty())

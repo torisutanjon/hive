@@ -269,7 +269,7 @@ pub(crate) fn is_uuid(id: &str) -> bool {
         && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f' | '-'))
 }
 
-/// The v1 SSH rules (src/install.ts `parseSshUrl`).
+/// The SSH URL rules.
 fn is_ssh_remote(url: &str) -> bool {
     let host_ok = |h: &str| {
         !h.is_empty()
@@ -359,14 +359,9 @@ mod tests {
     }
 
     #[test]
-    fn yaml_matches_v1() {
-        // Front matter split as in v1 src/config.ts.
-        let seed = include_str!("../legacy/seed/project.md").replace("\r\n", "\n");
-        let front = seed
-            .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))
-            .expect("seed front matter")
-            .0;
+    fn yaml_parses_project_settings() {
+        let front = "base_branch: main\nverify: []\ncommit_format: \"{KEY}-###: {desc}\"\n\
+                     tracker: hive\ngithub_repo: \"\"";
         let s: Settings = serde_saphyr::from_str_with_options(front, yaml_options()).unwrap();
         assert_eq!(s.base_branch, "main");
         assert!(s.verify.is_empty());
@@ -374,7 +369,7 @@ mod tests {
         assert_eq!(s.tracker, "hive");
         assert_eq!(s.github_repo, "");
 
-        // SEED-QUOTEDKEY-001
+        // A quoted `TRUE` is a string; unquoted it is not.
         assert_eq!(key("ticket_key: \"TRUE\"").unwrap().ticket_key, "TRUE");
         for bad in ["TRUE", "NULL", "123"] {
             assert!(key(&format!("ticket_key: {bad}")).is_err(), "{bad}");
@@ -390,7 +385,7 @@ context:
   remote: git@github.com:example/app-context.git
   branch: main
 runtime:
-  minimum_version: 2.0.0
+  minimum_version: 1.0.0
 workflow:
   profile: standard
   policy_ref: policy/PROJECT.md
@@ -430,7 +425,7 @@ workflow:
                 branch: "main".into(),
             },
             runtime: Runtime {
-                minimum_version: "2.0.0".into(),
+                minimum_version: "1.0.0".into(),
             },
             workflow: Workflow {
                 profile: Profile::Standard,
@@ -527,11 +522,11 @@ workflow:
 
     #[test]
     fn newer_minimum_version_is_refused() {
-        let result = with("minimum_version: 2.0.0", "minimum_version: 99.0.0");
+        let result = with("minimum_version: 1.0.0", "minimum_version: 99.0.0");
         assert!(matches!(result, Err(ManifestError::RuntimeTooOld { .. })));
-        let error = message(with("minimum_version: 2.0.0", "minimum_version: 99.0.0"));
+        let error = message(with("minimum_version: 1.0.0", "minimum_version: 99.0.0"));
         assert!(error.contains("99.0.0"), "{error}");
-        assert!(with("minimum_version: 2.0.0", "minimum_version: 1.99.99").is_ok());
+        assert!(with("minimum_version: 1.0.0", "minimum_version: 0.99.99").is_ok());
     }
 
     #[test]
@@ -618,12 +613,12 @@ workflow:
             ),
             (
                 "runtime.minimum_version",
-                "2.0.0",
+                "1.0.0",
                 &[
-                    "'2.0'",
-                    "2.0.0.0",
-                    "2.0.0-alpha",
-                    "+2.0.0",
+                    "'1.0'",
+                    "1.0.0.0",
+                    "1.0.0-alpha",
+                    "+1.0.0",
                     "2..0",
                     "99999999999999999999.0.0",
                 ],

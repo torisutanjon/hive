@@ -87,20 +87,20 @@ fn g7_install_update_reject_rollback() {
     let prev = home.join("bin/hive.prev");
     let read = |path: &Path| fs::read_to_string(path).expect("read");
     release(&releases, "v1.0.0", &fake("v1.0.0"), true);
-    release(&releases, "v2.0.0", &fake("v2.0.0"), true);
+    release(&releases, "v1.1.0", &fake("v1.1.0"), true);
     release(&releases, "v3.0.0", &fake("v3.0.0"), false);
 
     ok(install(home, &["--version", "v1.0.0"], None));
     assert_eq!(read(&hive), fake("v1.0.0"));
 
-    ok(install(home, &["--version", "v2.0.0"], Some("junk\n")));
-    assert_eq!(read(&hive), fake("v2.0.0"));
+    ok(install(home, &["--version", "v1.1.0"], Some("junk\n")));
+    assert_eq!(read(&hive), fake("v1.1.0"));
     assert_eq!(read(&prev), fake("v1.0.0"));
 
     let bad = install(home, &["--version", "v3.0.0"], None);
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("checksum mismatch"));
-    assert_eq!(read(&hive), fake("v2.0.0"));
+    assert_eq!(read(&hive), fake("v1.1.0"));
     assert_eq!(read(&prev), fake("v1.0.0"));
     let leftover = fs::read_dir(home.join("bin"))
         .expect("bin")

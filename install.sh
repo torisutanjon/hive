@@ -2,7 +2,7 @@
 # Hive installer. Read it, then run: sh install.sh --version vX.Y.Z | sh install.sh --rollback
 # Env: HIVE_BIN_DIR (default ~/.local/bin), HIVE_RELEASE_BASE (default https://github.com/torisutanjon/hive/releases/download)
 set -eu
-exec </dev/null # never reads stdin (INSTALL-PIPED-001)
+exec </dev/null # never reads stdin
 ASSET=hive-x86_64-unknown-linux-musl
 die() { printf 'hive install: %s\n' "$1" >&2; exit 1; }
 usage="usage: install.sh --version vX.Y.Z | --rollback"

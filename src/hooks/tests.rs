@@ -437,7 +437,6 @@ fn guard_matches_v1_rows() {
             false,
         ),
         ("missing tool_name", Adapter::Claude, r#"{}"#, true),
-        // stricter than v1 (plan flag 5)
         ("null input", Adapter::Claude, r#"null"#, false),
         (
             "bash without command",
@@ -523,7 +522,6 @@ fn guard_matches_v1_rows() {
             r#"{"cwd":"/p","hook_event_name":"PreToolUse","model":"gpt-6.1-terra","permission_mode":"default","session_id":"s","tool_input":{},"tool_name":"apply_patch","tool_use_id":"t","transcript_path":null,"turn_id":"u","agent_type":"gpt-6.1-terra"}"#,
             false,
         ),
-        // stricter than v1 (plan flag 5)
         (
             "codex agent_type non-string",
             Adapter::Codex,

@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-CLAUDE-004",
+  "adapter": "claude",
+  "stdin": "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}",
+  "exit": 0
+}

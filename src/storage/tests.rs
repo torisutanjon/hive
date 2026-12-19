@@ -127,10 +127,10 @@ fn guards_refuse_fixture_paths_with_v1_texts() {
     let repo = context_repo();
     symlink(".git", repo.path().join("gl")).unwrap();
     for (rel, expected) in [
-        ("../x", OUTSIDE),           // GIT-PATHOUTSIDE-001
-        (".git/config", INSIDE_GIT), // GIT-PATHGIT-001
-        (".GIT/config", INSIDE_GIT), // GIT-PATHCASE-001
-        ("gl/config", INSIDE_GIT),   // GIT-SYMLINK-001
+        ("../x", OUTSIDE),
+        (".git/config", INSIDE_GIT),
+        (".GIT/config", INSIDE_GIT),
+        ("gl/config", INSIDE_GIT),
         ("gl/new/file", INSIDE_GIT),
         ("/etc/passwd", OUTSIDE),
         ("a\0b", OUTSIDE),
@@ -147,7 +147,7 @@ fn guards_refuse_symlinks_that_leave_the_root_or_dangle() {
     let repo = context_repo();
     let root = repo.path();
     symlink(outer.path(), root.join("out")).unwrap();
-    // writing follows a dangling link, so v1's "resolve the parent" check is not enough
+    // writing follows a dangling link, so a "resolve the parent" check is not enough
     symlink(outer.path().join("new"), root.join("dangle")).unwrap();
     symlink(".git/new", root.join("dangle-git")).unwrap();
     for rel in ["out/x", "dangle", "dangle/x", "dangle-git"] {
@@ -172,8 +172,8 @@ fn guards_resolve_new_paths_like_v1() {
     }
 }
 
-// Review Focus: v1 treats CR as an ordinary character, so `.git\r` is not `.git`.
-// Non-UTF8 bytes are kept as they are (v1 would corrupt them to U+FFFD).
+// Review Focus: CR is an ordinary character, so `.git\r` is not `.git`.
+// Non-UTF8 bytes are kept as they are (not corrupted to U+FFFD).
 #[test]
 fn guards_pass_cr_and_non_utf8_through() {
     let repo = context_repo();
@@ -437,7 +437,6 @@ fn commit_id_refuses_non_hex_without_git() {
     assert!(!log.exists());
 }
 
-// GIT-SYNC-001
 #[test]
 fn write_pulls_then_commits_as_the_author_and_pushes() {
     let s = shared();
@@ -457,7 +456,6 @@ fn write_pulls_then_commits_as_the_author_and_pushes() {
     );
 }
 
-// GIT-NOOP-001
 #[test]
 fn identical_overwrite_makes_no_commit() {
     let s = shared();
@@ -470,7 +468,6 @@ fn identical_overwrite_makes_no_commit() {
     assert_eq!(s.state(), before);
 }
 
-// GIT-STALE-001, GIT-BASE-001, GIT-MESSAGE-001
 #[test]
 fn stale_base_missing_base_and_blank_message_are_refused() {
     let s = shared();
@@ -488,7 +485,6 @@ fn stale_base_missing_base_and_blank_message_are_refused() {
     assert_eq!(error.to_string(), "message must not be empty");
 }
 
-// GIT-ORIGINDOWN-001
 #[test]
 fn unreachable_origin_fails_the_write() {
     let s = shared();
@@ -496,7 +492,7 @@ fn unreachable_origin_fails_the_write() {
     s.refuses(write_request("notes/b.md", None), UNREACHABLE);
 }
 
-// GIT-DIVERGED-001. v1 committed the local edit itself; Rust refuses dirty trees, so commit it here.
+// Diverged history. A dirty tree is refused, so commit the local edit here.
 #[test]
 fn conflicting_pull_is_aborted_and_reported_as_diverged() {
     let s = shared();
@@ -615,7 +611,7 @@ fn detached_head_is_refused() {
     );
 }
 
-// Review Focus: v1 reports a branch that origin has never seen as unreachable.
+// Review Focus: a branch that origin has never seen is reported as unreachable.
 #[test]
 fn never_pushed_branch_is_refused_like_v1() {
     let s = shared();
@@ -963,7 +959,6 @@ fn push_that_published_nothing_runs_the_op_again() {
     );
 }
 
-// GIT-BUSY-001
 #[test]
 fn origin_moving_before_every_push_reports_busy_without_forcing() {
     let (s, log) = racing("race.md");

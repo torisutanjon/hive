@@ -3,11 +3,11 @@
 - Status: Proposed
 - Date: 2026-12-17
 - Ticket: HIVE-027 (AC6)
-- Closes: the "Whether SQLite is needed" blocker in ADR 0004
+- Closes: whether SQLite is needed
 
 ## Context
 
-The workflow runtime keeps in-flight state: run position, revision, lease, attempts, evidence, approvals and ticket status. It must survive a crash, reject concurrent writers, and never let an interrupted command count as a pass. ADR 0004 left open whether SQLite is needed; ADR 0004 alternative 2 limits SQLite to a local index.
+The workflow runtime keeps in-flight state: run position, revision, lease, attempts, evidence, approvals and ticket status. It must survive a crash, reject concurrent writers, and never let an interrupted command count as a pass. This ADR decides whether SQLite is needed.
 
 ## Decision
 

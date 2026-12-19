@@ -137,7 +137,7 @@ pub fn project_id(project: &Project) -> Result<Option<String>, DomainError> {
 const SCHEMA2_NO_MANIFEST: &str =
     "context repo uses Hive schema 2; add .hive/project.yaml to this project";
 
-/// The context carries the schema-2 marker (`schema.json`, any content; migrate parses it).
+/// The context carries the schema-2 marker (`schema.json`, any content).
 pub(crate) fn marked(repo: &ContextRepo) -> Result<bool, DomainError> {
     let root = repo.resolve_safe(Path::new(""))?;
     match root.join("schema.json").symlink_metadata() {

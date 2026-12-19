@@ -1,4 +1,4 @@
-//! Port of `hooks/guard.mjs`.
+//! The role guard: decides whether a tool call by the brain is read-only.
 
 use std::sync::LazyLock;
 
@@ -84,7 +84,7 @@ fn segment_read_only(seg: &str) -> bool {
         return false;
     };
     let b = args.first().copied().unwrap_or_default();
-    // Stricter than v1: a flag after a test or lint runner can load and run other code.
+    // A flag after a test or lint runner can load and run other code.
     let no_flags = !args.iter().skip(1).any(|x| x.starts_with('-'));
     match a {
         "git" if args.iter().any(|x| x.starts_with("--output")) => false,
@@ -93,7 +93,7 @@ fn segment_read_only(seg: &str) -> bool {
             .is_some_and(|re| args.iter().skip(1).all(|x| re.is_match(x))),
         "git" => GIT_READ.contains(&b),
         "find" => FIND_BAD.as_ref().is_some_and(|re| !re.is_match(seg)),
-        // `--hostname-bin` runs a program; v1 allows it.
+        // `--hostname-bin` runs a program.
         "rg" => !args.iter().any(|x| {
             x.starts_with("--pre") || *x == "--hostname-bin" || x.starts_with("--hostname-bin=")
         }),

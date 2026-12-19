@@ -18,13 +18,10 @@ Nothing chains automatically. Work starts only on `/t-work`.
 
 Run in order and stop at the first failure:
 
-1. `yarn type-check` (in `legacy/`)
-2. `yarn lint` (in `legacy/`)
-3. `yarn test` (in `legacy/`)
-4. `cargo fmt --all -- --check`
-5. `cargo clippy --all-targets --locked -- -D warnings`
-6. `cargo test --locked`
-7. `cargo build --release --locked`
+1. `cargo fmt --all -- --check`
+2. `cargo clippy --all-targets --locked -- -D warnings`
+3. `cargo test --locked`
+4. `cargo build --release --locked`
 
 CI also runs `cargo deny check` and `cargo audit` from the repo root. Install cargo-deny and cargo-audit to run them locally.
 

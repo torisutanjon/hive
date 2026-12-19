@@ -5,7 +5,7 @@ context:
   remote: git@github.com:example/app-context.git
   branch: main
 runtime:
-  minimum_version: 2.0.0
+  minimum_version: 1.0.0
 workflow:
   profile: standard
   policy_ref: policy/PROJECT.md

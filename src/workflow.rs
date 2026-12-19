@@ -1,4 +1,4 @@
-//! Shared workflows: v1's `src/workflow.ts` rules and texts.
+//! Shared workflows: rules and texts.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -39,7 +39,7 @@ fn fixed(pattern: &str) -> Result<Regex, DomainError> {
     Regex::new(pattern).map_err(|_| DomainError::Internal)
 }
 
-/// v1 `new RegExp(p)`, linear-time.
+/// JS-style `new RegExp(p)`, linear-time.
 fn compile(pattern: &str) -> Option<bytes::Regex> {
     bytes::RegexBuilder::new(pattern)
         .unicode(false)
@@ -92,7 +92,7 @@ pub fn parse(name: &str, text: &str) -> Result<Workflow, DomainError> {
     })
 }
 
-/// One `arguments` item, or `None` if v1 would refuse it.
+/// One `arguments` item, or `None` if it is refused.
 fn argument(item: &Value, arg_name: &Regex) -> Option<WorkflowArg> {
     let object = item.as_object()?;
     let name = object.get("name")?.as_str()?;

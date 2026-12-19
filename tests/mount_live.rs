@@ -148,7 +148,7 @@ fn live_mount_is_read_only_and_tools_match_native() {
     git(&root, &root, &["init", "-q", "app"]);
     fs::create_dir_all(app.join(".hive")).expect("mkdir");
     let manifest = format!(
-        "schema_version: 2\nproject_id: {ID}\nproject_key: APP\ncontext:\n  remote: {REMOTE}\n  branch: main\nruntime:\n  minimum_version: 2.0.0\nworkflow:\n  profile: standard\n  policy_ref: policy/PROJECT.md\n"
+        "schema_version: 2\nproject_id: {ID}\nproject_key: APP\ncontext:\n  remote: {REMOTE}\n  branch: main\nruntime:\n  minimum_version: 1.0.0\nworkflow:\n  profile: standard\n  policy_ref: policy/PROJECT.md\n"
     );
     fs::write(app.join(".hive/project.yaml"), manifest).expect("manifest");
     for dir in [&runtime, &mnt] {

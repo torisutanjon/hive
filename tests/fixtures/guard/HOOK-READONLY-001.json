@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-READONLY-001",
+  "adapter": "claude",
+  "stdin": "{\"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"node --test --require ./x\"}}",
+  "exit": 2
+}

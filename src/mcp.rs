@@ -177,7 +177,7 @@ impl ServerHandler for Handler {
     }
 }
 
-/// v1 `registerPrompt`: an argument without a description is described by its name.
+/// An argument without a description is described by its name.
 fn prompt(wf: &Workflow) -> Prompt {
     let arguments = wf
         .arguments
@@ -217,7 +217,7 @@ impl From<DomainError> for Failure {
     }
 }
 
-/// v1 key order.
+/// Fixed key order.
 #[derive(Serialize)]
 struct WhoAmI<'a> {
     name: &'a str,
@@ -387,7 +387,7 @@ fn author(dev: Option<Developer>) -> Result<Author, DomainError> {
     })
 }
 
-/// v1's ten descriptors, as recorded in fixture MCP-TOOLS-002.
+/// The ten tool descriptors.
 pub fn tools() -> Result<Vec<Tool>, serde_json::Error> {
     serde_json::from_str(include_str!("tools.json"))
 }
@@ -399,12 +399,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tools_json_is_the_v1_record() {
+    fn tools_json_matches_the_record() {
         let recorded: Value = serde_json::from_str(include_str!("tools.json")).unwrap();
         let fixture: Value =
-            serde_json::from_str(include_str!("../migration/fixtures/mcp/MCP-TOOLS-002.json"))
-                .unwrap();
-        assert_eq!(recorded, fixture["expect"]["result"]);
+            serde_json::from_str(include_str!("../tests/fixtures/mcp/tools.json")).unwrap();
+        assert_eq!(recorded, fixture);
         assert_eq!(tools().unwrap().len(), 10);
     }
 
@@ -413,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn limit_matches_zod() {
+    fn limit_bounds() {
         for bad in [json!(0), json!(201), json!(1.5), json!("5"), json!(null)] {
             assert!(limit(&object(json!({ "limit": bad }))).is_err(), "{bad}");
         }

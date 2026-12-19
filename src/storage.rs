@@ -72,7 +72,7 @@ pub enum Landed {
     Unknown,
 }
 
-/// Lexical checks only. Resolves `.` and `..` before any symlink, as v1 does.
+/// Lexical checks only. Resolves `.` and `..` before any symlink.
 fn lexical(root: &Path, rel: &Path) -> Result<PathBuf, StorageError> {
     if rel.as_os_str().as_encoded_bytes().contains(&0) || rel.is_absolute() {
         return Err(StorageError::Outside);
@@ -707,7 +707,7 @@ impl ContextRepo {
         if self.git.call(&pull)?.status.success() {
             return Ok(());
         }
-        // As v1: there is a rebase to abort only if the pull conflicted.
+        // There is a rebase to abort only if the pull conflicted.
         if self.git.call(&["rebase", "--abort"])?.status.success() {
             Err(StorageError::Diverged)
         } else {

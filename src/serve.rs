@@ -1,4 +1,4 @@
-//! owned by HIVE-041: `hive serve`, v1's config, startup and HTTP front.
+//! `hive serve`: config, startup and HTTP front.
 
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -34,7 +34,7 @@ use crate::workflow;
 
 const PULL_TTL: Duration = Duration::from_secs(30);
 
-/// Node's default `headersTimeout`, which v1 runs with.
+/// Time allowed to receive the request headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
 const KEY_FORMAT: &str = "uppercase letters/digits starting with a letter, e.g. HIVE";
@@ -166,7 +166,7 @@ async fn listen(
     }
 }
 
-/// v1's check order: Origin, auth, route, method.
+/// Check order: Origin, auth, route, method.
 async fn front(
     mut req: Request<Incoming>,
     mcp: Mcp,
@@ -222,7 +222,7 @@ fn refresh(state: &State) {
     if !due(*last, now) {
         return;
     }
-    *last = Some(now); // also on failure, as v1
+    *last = Some(now); // also on failure
     if let Err(error) = state.repo.refresh() {
         eprintln!("hive: pull failed: {error}");
     }
@@ -251,7 +251,7 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Every problem at once, in v1's order. None of them echoes a token or the parse error.
+/// Every problem at once, in a fixed order. None of them echoes a token or the parse error.
 fn load_config(
     dir: Option<OsString>,
     tokens: Option<OsString>,
@@ -356,7 +356,7 @@ fn entries(json: &str) -> Option<Vec<(String, Value)>> {
         .ok()
 }
 
-/// v1 `readTicketKey` (src/config.ts). A symlinked `project.md` is refused.
+/// `ticket_key` from `project.md`. A symlinked `project.md` is refused.
 fn ticket_key(dir: &Path, problems: &mut Vec<String>) -> Option<String> {
     let file = dir.join("project.md");
     let bytes = fs::symlink_metadata(&file)

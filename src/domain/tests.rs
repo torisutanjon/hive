@@ -18,7 +18,7 @@ use crate::workflow::render;
 const ID: &str = "8caa9d62-963a-4d9b-8f13-16b7f10c7b80";
 const MANIFEST: &str = "schema_version: 2\nproject_id: 8caa9d62-963a-4d9b-8f13-16b7f10c7b80\n\
      project_key: APP\ncontext:\n  remote: git@github.com:example/app-context.git\n  \
-     branch: main\nruntime:\n  minimum_version: 2.0.0\nworkflow:\n  profile: standard\n  \
+     branch: main\nruntime:\n  minimum_version: 1.0.0\nworkflow:\n  profile: standard\n  \
      policy_ref: policy/PROJECT.md\n";
 
 /// An app repo (`git init -q`), with `.hive/project.yaml` = `manifest` if given.
@@ -247,9 +247,8 @@ fn paths(repo: &ContextRepo, query: &str) -> Vec<String> {
     matches.into_iter().map(|m| m.path).collect()
 }
 
-// MCP-LIST-001/002, MCP-SEARCH-001/002, MCP-HISTORY-001/002, MCP-WHOAMI-001/002
 #[test]
-fn read_ports_match_v1_fixtures() {
+fn read_operations() {
     let s = basic();
     assert_eq!(
         json(&list(&s.repo, "").unwrap()),
@@ -437,9 +436,8 @@ fn assert_clean(s: &Shared) {
     assert!(!s.local.join(".git/REVERT_HEAD").exists());
 }
 
-// MCP-REVERT-001/002/003, GIT-REVERTCONFLICT-001, GIT-REVERTNOOP-001
 #[test]
-fn revert_matches_v1_fixtures() {
+fn revert_operations() {
     let s = basic();
     let before = commits(&s.local);
     let c1 = write_as_ada(&s, "notes/b.md", "B\n", "add b");
@@ -486,9 +484,8 @@ fn revert_matches_v1_fixtures() {
     assert_clean(&s);
 }
 
-// MCP-NEWTICKET-001/002, GIT-TICKETNUM-001
 #[test]
-fn new_ticket_matches_v1_fixtures() {
+fn new_ticket_operations() {
     let s = basic();
     let before = commits(&s.local);
     let made = ticket(&s, "First ticket").unwrap();
@@ -621,9 +618,8 @@ fn args(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(owned).collect()
 }
 
-// MCP-WORKFLOW-001/002, WF-ARGS-001, WF-INVALID-001, WF-PATTERN-001, WF-RENDER-001, MCP-PROMPT-001
 #[test]
-fn workflows_match_v1_fixtures() {
+fn workflow_texts() {
     let s = basic();
     add_workflow(
         &s,
@@ -691,7 +687,7 @@ fn no_workflow_folder_is_no_workflows() {
     );
 }
 
-// As in v1, a symlinked entry is not a file: it is not listed, read or reported.
+// A symlinked entry is not a file: it is not listed, read or reported.
 #[test]
 fn workflow_symlinked_outside_is_skipped_not_followed() {
     let s = basic();

@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-CODEX-003",
+  "adapter": "codex",
+  "stdin": "{\"tool_name\":\"Edit\"}",
+  "exit": 0
+}

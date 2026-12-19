@@ -1,2 +1,0 @@
-an active run exists
-B exit=1

@@ -392,8 +392,7 @@ enum Created {
     PreToolUse,
 }
 
-const MARKERS: [&str; 2] = ["hook dispatch", ".hive/bin/guard.mjs"];
-const LEGACY_GUARD: &str = ".hive/bin/guard.mjs";
+const MARKER: &str = "hook dispatch";
 const CODEX_CONFIG: &str = ".codex/config.toml";
 
 #[derive(Clone, Copy)]
@@ -412,18 +411,12 @@ fn known_commands(
     sidecar: Option<&Sidecar>,
 ) -> Vec<String> {
     let id = id(i.adapter);
-    let legacy = i
-        .home
-        .join(LEGACY_GUARD)
-        .to_str()
-        .map(|guard| format!("node {} {id} hands-careful,hands-mechanical", sh(guard)));
     [
         command(bin, i.adapter, ctx),
         format!("{} hook dispatch --adapter {id}", sh(bin)),
         format!("{bin} hook dispatch --adapter {id}"),
     ]
     .into_iter()
-    .chain(legacy)
     .chain(sidecar.map(|s| s.command.clone()))
     .chain(sidecar.and_then(|s| Some(s.previous.as_ref()?.command.clone())))
     .collect()
@@ -469,7 +462,7 @@ fn scan(
                     });
                     continue;
                 }
-                if MARKERS.iter().any(|m| command.contains(m)) {
+                if command.contains(MARKER) {
                     return Err(AttachError::Ambiguous(rel));
                 }
             }
@@ -478,7 +471,7 @@ fn scan(
     Ok(owned)
 }
 
-/// The user's own guard, as v1 `hasUserGuard` finds it. Anything unreadable is no guard.
+/// The user's own guard on Edit or Write. Anything unreadable is no guard.
 fn user_guard(home: &Path) -> bool {
     let path = home.join(".claude/settings.json");
     // Symlinks are followed (dotfile managers); a pipe or device would hang the read.
@@ -501,7 +494,7 @@ fn user_guard(home: &Path) -> bool {
     let guards = |hook: &Value| {
         hook["command"]
             .as_str()
-            .is_some_and(|c| c.contains("guard") && !c.contains(LEGACY_GUARD))
+            .is_some_and(|c| c.contains("guard"))
     };
     doc["hooks"]["PreToolUse"].as_array().is_some_and(|groups| {
         groups.iter().any(|g| {
@@ -553,7 +546,7 @@ fn codex_toml_names_hive(app_root: &Path) -> Result<bool, AttachError> {
         return Err(AttachError::TooLarge(CODEX_CONFIG));
     }
     let text = String::from_utf8_lossy(&bytes);
-    Ok(MARKERS.iter().any(|m| text.contains(m)))
+    Ok(text.contains(MARKER))
 }
 
 /// The real path of the config and its bytes, contained in the app repo.
