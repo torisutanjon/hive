@@ -156,3 +156,11 @@ fn npm_package_page_has_a_readme_and_the_license() {
     let license = |path| fs::read(root.join(path)).expect("read license");
     assert_eq!(license("npm/LICENSE"), license("LICENSE"));
 }
+
+#[test]
+fn readme_documents_the_npm_and_script_installs() {
+    let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+        .expect("read README.md");
+    assert!(readme.contains("npm install -g hive-shared-context"));
+    assert!(readme.contains("sh install.sh --version v1.0.0"));
+}
