@@ -58,6 +58,41 @@ hive doctor
 | `hive mount --experimental <mountpoint>` | Mount a running `hive serve` as a filesystem (experimental). |
 | `hive unmount <mountpoint>` | Remove that mount. |
 
+## Slash commands (optional)
+
+Claude Code [custom commands](https://code.claude.com/docs/en/slash-commands) that run your team's workflow prompts. Hive does not generate them, so create them yourself. They need `hive serve` running and registered with `claude mcp add ... hive` ([how](docs/usage.md)), plus matching prompts in the context repo's `workflow/` folder, which the seed does not add.
+
+| Command | Does | File |
+| --- | --- | --- |
+| `/hive-start` | Run the `start` prompt. | `.claude/commands/hive-start.md` |
+| `/hive-new <title>` | Run the `new` prompt with a title. | `.claude/commands/hive-new.md` |
+| `/hive-work <key>` | Run the `work` prompt on a ticket. | `.claude/commands/hive-work.md` |
+| `/hive-end` | Run the `end` prompt. | `.claude/commands/hive-end.md` |
+
+`hive-work.md`:
+
+```markdown
+Call the `hive_workflow` tool of the `hive` MCP server with name `work` and {"key": "$ARGUMENTS"}, then follow the returned instructions.
+```
+
+The other three are the same line with this part changed:
+
+- `hive-new.md`: ``name `new` and {"title": "$ARGUMENTS"}``
+- `hive-start.md`: ``name `start` ``
+- `hive-end.md`: ``name `end` ``
+
+A minimal prompt, `workflow/work.md` in the context repo:
+
+```markdown
+---
+description: Work a ticket
+arguments:
+  - name: key
+    required: true
+---
+Read ticket {{key}}, plan the change, then implement it.
+```
+
 ## Hooks
 
 `hive attach` adds a PreToolUse guard to `.claude/settings.local.json` (Claude Code) or `.codex/hooks.json` (Codex). It is a role check, not a sandbox:
