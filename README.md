@@ -7,11 +7,18 @@ Hive is a shared MCP server that gives every developer's agent one workflow and 
 ## Install
 
 - Linux x86_64 (including WSL2)
-- `git`, `sh`, `curl`, `sha256sum`
+- `git`, `sh`
+- npm, or `curl` and `sha256sum` for `install.sh`
 - SSH access to the context repo (`git@host:owner/repo.git`)
 - Claude Code and/or Codex
 
-Download `install.sh`, read it, then run it:
+With npm (the same release binary as `install.sh`, no install script, Linux x64):
+
+```sh
+npm install -g hive-shared-context
+```
+
+Without Node, download `install.sh`, read it, then run it:
 
 ```sh
 curl -fsSLO https://github.com/torisutanjon/hive/releases/download/v1.0.0/install.sh
@@ -21,9 +28,9 @@ sh install.sh --version v1.0.0
 
 Never pipe `curl` into `sh`: in some shells that silently installs nothing.
 
-To update, run it again with a newer tag; `sh install.sh --rollback` undoes the last update.
+To update an `install.sh` install, run it again with a newer tag; `sh install.sh --rollback` undoes the last update.
 
-The older npm package `hive-collab-context` is unmaintained. Use the `hive` binary instead.
+The older npm package `hive-collab-context` is unmaintained. Use `hive-shared-context` instead.
 
 ## Set up a project
 
@@ -46,7 +53,7 @@ hive doctor
 
 `hive setup` asks for approval on the terminal and asks again when the bundle changes. `hive attach --agent claude-code` (or `codex`) attaches just one agent.
 
-The guard and the MCP entry record the absolute path of the `hive` binary. If the binary moves or is deleted, both stop working until you run `hive attach` again. Meanwhile, on Claude Code 2.1.295 or newer the guard fails closed and blocks edits and shell commands; on older versions it fails open. On Codex, do not rely on it to block.
+The guard and the MCP entry record the absolute path of the `hive` binary. If the binary moves or is deleted, both stop working until you run `hive attach` again. After switching Node versions with nvm, install the package under that version and run `hive attach` again. Meanwhile, on Claude Code 2.1.295 or newer the guard fails closed and blocks edits and shell commands; on older versions it fails open. On Codex, do not rely on it to block.
 
 ## Commands
 
