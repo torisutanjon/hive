@@ -44,6 +44,8 @@ pub struct State {
 pub struct Handler {
     pub state: Arc<State>,
     pub tools: Arc<Vec<Tool>>,
+    /// The stdio caller. HTTP callers are identified per request.
+    pub developer: Option<Developer>,
 }
 
 impl ServerHandler for Handler {
@@ -75,15 +77,19 @@ impl ServerHandler for Handler {
             .extensions
             .get::<Parts>()
             .and_then(|parts| parts.extensions.get::<Developer>())
-            .cloned();
+            .cloned()
+            .or_else(|| self.developer.clone());
         let name = request.name;
         if !self.tools.iter().any(|tool| tool.name == name) {
             return Ok(failed(format!("MCP error -32602: Tool {name} not found")));
         }
         let args = request.arguments.unwrap_or_default();
         let (state, tool) = (self.state.clone(), name.clone());
-        let done =
-            tokio::task::spawn_blocking(move || dispatch(&state, &tool, &args, developer)).await;
+        let done = tokio::task::spawn_blocking(move || {
+            crate::serve::refresh(&state);
+            dispatch(&state, &tool, &args, developer)
+        })
+        .await;
         Ok(match done {
             Ok(Ok(text)) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
             Ok(Err(Failure::Input(detail))) => failed(input_error(&name, &detail)),

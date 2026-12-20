@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -1498,6 +1498,120 @@ fn g6_doctor_names_missing_codex() {
     fake_bin(&f, "bin/codex", "codex-cli 0.178.0");
     let out = doctor();
     assert!(out.status.success(), "{out:?}");
+}
+
+/// Sends initialize, notifications/initialized, then each request; reads one reply line per
+/// request and returns each "result". Stdin EOF must end the server with success.
+fn mcp_requests(
+    command: Command,
+    requests: &[(&str, serde_json::Value)],
+) -> Vec<serde_json::Value> {
+    let mut wrapped = Command::new("/usr/bin/timeout");
+    wrapped
+        .arg("30")
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => wrapped.env(key, value),
+            None => wrapped.env_remove(key),
+        };
+    }
+    if let Some(dir) = command.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    let mut child = wrapped
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run hive mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut send = |message: serde_json::Value| writeln!(stdin, "{message}").expect("request");
+    let mut recv = |id: usize| {
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("reply");
+        let reply: serde_json::Value =
+            serde_json::from_str(&line).unwrap_or_else(|e| panic!("{id}: {e}: {line:?}"));
+        assert_eq!(reply["id"], id, "{reply}");
+        reply["result"].clone()
+    };
+    let client = serde_json::json!({"protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"}});
+    send(serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": client}));
+    recv(0);
+    send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut results = Vec::new();
+    for (id, (method, params)) in (1..).zip(requests) {
+        send(serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        results.push(recv(id));
+    }
+    drop(stdin);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).expect("stdout");
+    let out = child.wait_with_output().expect("wait for hive mcp");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(rest, "");
+    results
+}
+
+/// One `tools/call` per entry, over stdio; returns each call's "result".
+fn mcp_calls(command: Command, calls: &[(&str, serde_json::Value)]) -> Vec<serde_json::Value> {
+    let requests: Vec<_> = calls
+        .iter()
+        .map(|(name, arguments)| {
+            let params = serde_json::json!({"name": name, "arguments": arguments});
+            ("tools/call", params)
+        })
+        .collect();
+    mcp_requests(command, &requests)
+}
+
+#[test]
+fn g3_mcp_stdio_serves_workflow_and_identity() {
+    let f = Fixture::new();
+    f.manifest(MANIFEST);
+    put(
+        &f.context.join("workflow/start.md"),
+        "---\ndescription: \"Start\"\n---\nList the tickets.\n",
+    );
+    commit_all(&f, &f.context);
+    f.git(&f.context, &["push", "-q", "origin", "main"]);
+    let mcp = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hive"));
+        command
+            .args(["mcp", "--app"])
+            .arg(&f.app)
+            .arg("--context")
+            .arg(&f.context)
+            // Not the app repo: the identity must come from `--app`.
+            .current_dir(f.tmp.path());
+        isolated(&mut command, f.tmp.path());
+        command.env_remove("HIVE_TOKENS").env_remove("PORT");
+        command.env("HIVE_STATE_DIR", state(&f));
+        command
+    };
+
+    let listed = mcp_requests(mcp(), &[("tools/list", serde_json::json!({}))]);
+    let tools = listed[0]["tools"].as_array().expect("tools");
+    assert!(
+        tools.iter().any(|tool| tool["name"] == "hive_workflow"),
+        "{tools:?}"
+    );
+
+    let results = mcp_calls(
+        mcp(),
+        &[
+            ("hive_workflow", serde_json::json!({"name": "start"})),
+            ("hive_whoami", serde_json::json!({})),
+        ],
+    );
+    let text = |i: usize| results[i]["content"][0]["text"].as_str().expect("text");
+    assert!(text(0).contains("List the tickets."), "{results:?}");
+    let who: serde_json::Value = serde_json::from_str(text(1)).expect("json");
+    assert_eq!(who["name"], "Ann", "{who}");
+    assert_eq!(who["email"], "ann@example.com", "{who}");
 }
 
 #[test]

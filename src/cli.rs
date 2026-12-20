@@ -59,6 +59,13 @@ enum Command {
     /// Serve the context repo over MCP
     #[command(hide = true)]
     Serve,
+    /// Serve the context to an agent over MCP on stdio
+    Mcp {
+        #[arg(long)]
+        app: PathBuf,
+        #[arg(long)]
+        context: PathBuf,
+    },
     /// Durable workflow runs (refused without the trust receipt `hive setup` writes)
     #[command(hide = true, subcommand)]
     Run(RunCommand),
@@ -204,6 +211,7 @@ pub fn run() -> ExitCode {
     };
     let result = match command {
         Command::Serve => return serve::run(),
+        Command::Mcp { app, context } => return serve::stdio(&app, &context),
         Command::Run(command) => {
             return run_command(command).unwrap_or_else(|message| {
                 eprintln!("{message}");
@@ -309,6 +317,7 @@ fn execute(command: Command) -> Result<(), String> {
         }
         // `run` handles these.
         Command::Serve
+        | Command::Mcp { .. }
         | Command::Run(_)
         | Command::Hook(_)
         | Command::Attach { .. }
@@ -472,10 +481,11 @@ fn context_repo() -> Result<ContextRepo, String> {
     ContextRepo::new(git).map_err(|e| text(e.into()))
 }
 
-/// Git in the current directory, the app repo. `None` if it exits non-zero.
-fn app_git(args: &[&str]) -> Result<Option<String>, String> {
+/// Git in `dir`, the app repo. `None` if it exits non-zero.
+fn app_git(dir: &Path, args: &[&str]) -> Result<Option<String>, String> {
     let output = Process::new("git")
         .args(args)
+        .current_dir(dir)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .stdin(Stdio::null())
         .output()
@@ -492,9 +502,13 @@ fn app_git(args: &[&str]) -> Result<Option<String>, String> {
 
 /// A missing name or email stays empty, which the domain refuses.
 fn author() -> Result<Author, String> {
+    author_in(Path::new("."))
+}
+
+pub(crate) fn author_in(dir: &Path) -> Result<Author, String> {
     Ok(Author {
-        name: app_git(&["config", "--get", "user.name"])?.unwrap_or_default(),
-        email: app_git(&["config", "--get", "user.email"])?.unwrap_or_default(),
+        name: app_git(dir, &["config", "--get", "user.name"])?.unwrap_or_default(),
+        email: app_git(dir, &["config", "--get", "user.email"])?.unwrap_or_default(),
     })
 }
 
