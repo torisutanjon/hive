@@ -27,14 +27,14 @@ The older npm package `hive-collab-context` is unmaintained. Use the `hive` bina
 
 ## Set up a project
 
-Maintainer: create an empty context repo on your git host, then in the app repo:
+Maintainer: create a context repo on your git host (empty for a new team), then in the app repo:
 
 ```sh
 hive init --project-key <KEY> --context-remote git@github.com:your-org/your-context.git
 git add .hive/project.yaml && git commit -m "add Hive project manifest"
 ```
 
-`hive init` seeds an empty context repo with the team prompts (`workflow/`) and the hands policy (`hooks/policy.yaml`). A repo that already has content is not seeded.
+`hive init` seeds an empty context repo with the team prompts (`workflow/`) and the hands policy (`hooks/policy.yaml`). In a repo that already has content, it only adds the `workflow/` prompts and `hooks/policy.yaml` that are missing, in one commit, and never changes an existing file. An existing team: the maintainer re-runs `hive init` with the same arguments (the manifest is kept), then each developer runs `hive setup` again because the bundle changed.
 
 Contributor: in a clone of the app repo:
 
@@ -90,7 +90,7 @@ The skills call the prompts in the context repo's `workflow/` folder, so editing
 - Claude Code below 2.1.295 fails open if the guard crashes or times out.
 - A guard of your own in `~/.claude/settings.json` replaces Hive's on Claude.
 
-To use other agent types, or for a context repo seeded without it, commit `hooks/policy.yaml`:
+To use other agent types, commit your own `hooks/policy.yaml` (re-running `hive init` adds the default one to a context repo that lacks it):
 
 ```yaml
 version: 1

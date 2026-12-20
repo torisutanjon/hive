@@ -224,7 +224,9 @@ fn g2_init_then_commit_and_load() {
     ] {
         assert!(listed.lines().any(|line| line == path), "{path}: {listed}");
     }
-    let err = fails(run(init(), ""));
+    let mut other = f.command(&["init", "--project-key", "OTHER", "--context-remote", remote]);
+    other.env_remove("HIVE_CONTEXT_DIR");
+    let err = fails(run(other, ""));
     assert!(err.contains(".hive already exists"), "{err}");
 }
 
@@ -277,10 +279,116 @@ fn init_checks_out_the_requested_existing_branch() {
     let before = f.git(&bare, &["for-each-ref"]);
     let (out, ctx) = init_at(&f, remote, "dev");
     let out = ok(out);
-    assert!(out.contains("seed skipped"), "{out}");
+    assert!(out.contains("added workflow/start.md"), "{out}");
     assert_eq!(f.git(&ctx, &["symbolic-ref", "--short", "HEAD"]), "dev");
     assert!(ctx.join("project.md").is_file());
+    assert_ne!(f.git(&bare, &["for-each-ref"]), before);
+    assert_eq!(f.git(&bare, &["for-each-ref"]).lines().count(), 1);
+}
+
+/// Commits everything in the fixture's context clone, so `new_remote` publishes it.
+fn commit_context(f: &Fixture) {
+    f.git(&f.context, &["add", "-A"]);
+    let commit = ["-c", "user.name=Bob", "-c", "user.email=bob@example.com"];
+    let rest = ["-c", "commit.gpgsign=false", "commit", "-qm", "team"];
+    f.git(&f.context, &[&commit[..], &rest[..]].concat());
+}
+
+#[test]
+fn init_adds_only_the_missing_team_files_to_a_non_empty_remote() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.context.join("workflow")).expect("mkdir");
+    fs::write(f.context.join("workflow/start.md"), "ours\n").expect("custom");
+    commit_context(&f);
+    let (remote, bare) = new_remote(&f, Some("main"));
+    let count = || f.git(&bare, &["rev-list", "--count", "main"]);
+    let before: u32 = count().parse().expect("count");
+
+    let (out, ctx) = init_at(&f, remote, "main");
+    let out = ok(out);
+    for path in [
+        "workflow/new.md",
+        "workflow/work.md",
+        "workflow/end.md",
+        "hooks/policy.yaml",
+    ] {
+        assert!(out.contains(&format!("added {path}")), "{path}: {out}");
+    }
+    assert!(!out.contains("added workflow/start.md"), "{out}");
+    let listed = f.git(&bare, &["ls-tree", "-r", "main", "--name-only"]);
+    assert_eq!(
+        listed.lines().collect::<Vec<_>>(),
+        [
+            "hooks/policy.yaml",
+            "project.md",
+            "workflow/end.md",
+            "workflow/new.md",
+            "workflow/start.md",
+            "workflow/work.md",
+        ]
+    );
+    assert_eq!(f.git(&bare, &["show", "main:workflow/start.md"]), "ours");
+    assert_eq!(count(), (before + 1).to_string());
+
+    // Re-run with the manifest and the clone in place: nothing to add.
+    let manifest = fs::read(f.app.join(".hive/project.yaml")).expect("manifest");
+    let out = ok(init_at(&f, remote, "main").0);
+    assert!(!out.contains("added "), "{out}");
+    assert_eq!(count(), (before + 1).to_string());
+    assert_eq!(
+        fs::read(f.app.join(".hive/project.yaml")).expect("manifest"),
+        manifest
+    );
+
+    let mut dry_run = f.command(&["setup", "--dry-run"]);
+    dry_run.env("HIVE_CONTEXT_DIR", &ctx);
+    let preview = ok(run(dry_run, ""));
+    assert!(
+        preview.contains("hook guard: builtin guard_tool (blocking)"),
+        "{preview}"
+    );
+
+    // Re-run still reaches the seeding, and leaves the existing clone alone.
+    f.git(
+        &f.context,
+        &["pull", "-q", bare.to_str().expect("utf8"), "main"],
+    );
+    f.git(&f.context, &["rm", "-q", "workflow/end.md"]);
+    commit_context(&f);
+    f.git(
+        &f.context,
+        &["push", "-q", bare.to_str().expect("utf8"), "HEAD:main"],
+    );
+    let head = f.git(&ctx, &["rev-parse", "HEAD"]);
+    let out = ok(init_at(&f, remote, "main").0);
+    assert!(out.contains("added workflow/end.md"), "{out}");
+    assert_eq!(f.git(&ctx, &["rev-parse", "HEAD"]), head);
+    let leftovers = fs::read_dir(f.tmp.path()).expect("list").filter(|e| {
+        e.as_ref()
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .contains(".init-")
+    });
+    assert_eq!(leftovers.count(), 0);
+}
+
+#[test]
+fn init_refuses_to_add_through_a_symlink_out_of_the_context_repo() {
+    let f = Fixture::new();
+    let outside = f.tmp.path().join("outside");
+    fs::create_dir(&outside).expect("mkdir");
+    std::os::unix::fs::symlink(&outside, f.context.join("workflow")).expect("symlink");
+    commit_context(&f);
+    let (remote, bare) = new_remote(&f, Some("main"));
+    let before = f.git(&bare, &["for-each-ref"]);
+    let (out, ctx) = init_at(&f, remote, "main");
+    let err = fails(out);
+    assert!(err.contains("outside the context repo"), "{err}");
+    assert_eq!(fs::read_dir(&outside).expect("list").count(), 0);
     assert_eq!(f.git(&bare, &["for-each-ref"]), before);
+    assert!(!ctx.exists());
+    assert!(!f.app.join(".hive").exists());
 }
 
 #[test]
