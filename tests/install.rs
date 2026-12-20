@@ -133,3 +133,17 @@ fn g7_install_update_reject_rollback() {
     ok(help);
     assert_eq!(sha256(&hive), before);
 }
+
+#[test]
+fn npm_manifest_ships_the_bundled_binary() {
+    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("npm/package.json"))
+        .expect("read npm/package.json");
+    let manifest: serde_json::Value = serde_json::from_str(&text).expect("parse");
+    assert_eq!(manifest["name"], "hive-shared-context");
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest["bin"], serde_json::json!({"hive": "hive"}));
+    assert_eq!(manifest["files"], serde_json::json!(["hive"]));
+    assert_eq!(manifest["os"], serde_json::json!(["linux"]));
+    assert_eq!(manifest["cpu"], serde_json::json!(["x64"]));
+    assert!(manifest.get("scripts").is_none());
+}

@@ -49,6 +49,65 @@ fn fixture(name: &str) -> (tempfile::TempDir, ContextRepo) {
     bundle(&format!("tests/fixtures/icm/{name}"))
 }
 
+#[test] // HIVE-046 G1, AC8
+fn seed_prompts_render_and_are_trusted() {
+    let (_d, repo) = bundle("seed");
+    for (name, key, value) in [
+        ("start", "", ""),
+        ("new", "title", "T"),
+        ("work", "key", "APP-1"),
+        ("end", "", ""),
+    ] {
+        let args = [(key.to_owned(), value.to_owned())]
+            .into_iter()
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
+        let text = crate::domain::workflow(&repo, name, &args).unwrap();
+        assert!(!text.is_empty(), "{name}");
+    }
+
+    let trusted: Vec<String> = bundle_snapshot(&repo)
+        .unwrap()
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    for path in [
+        "workflow/start.md",
+        "workflow/new.md",
+        "workflow/work.md",
+        "workflow/end.md",
+        "hooks/policy.yaml",
+    ] {
+        assert!(trusted.iter().any(|p| p == path), "{path}");
+    }
+
+    let root = manifest_dir().join("seed");
+    let mut files = std::collections::BTreeSet::new();
+    let mut pending = vec![root.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            files.insert(
+                path.strip_prefix(&root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+    }
+    let seeded = crate::onboard::SEED
+        .iter()
+        .map(|(path, _)| (*path).to_owned())
+        .collect();
+    assert_eq!(files, seeded);
+    assert!(SHELVES.contains(&"sessions"));
+}
+
 #[test] // HIVE-026 ticket-level red test (goal 1)
 fn entry_reaches_every_shelf() {
     let agents = std::fs::read_to_string(manifest_dir().join("seed/AGENTS.md")).unwrap();
@@ -638,7 +697,7 @@ fn active_run_refuses() {
             WALK_ID,
             "WALK-055",
             "runs/run-0001/run.md",
-            "bundle_digest: a",
+            "bundle_digest: e",
             "bundle_digest: Z",
             "invalid bundle_digest",
         ),

@@ -59,6 +59,13 @@ enum Command {
     /// Serve the context repo over MCP
     #[command(hide = true)]
     Serve,
+    /// Serve the context to an agent over MCP on stdio
+    Mcp {
+        #[arg(long)]
+        app: PathBuf,
+        #[arg(long)]
+        context: PathBuf,
+    },
     /// Durable workflow runs (refused without the trust receipt `hive setup` writes)
     #[command(hide = true, subcommand)]
     Run(RunCommand),
@@ -83,7 +90,7 @@ enum Command {
     /// Wire the Hive guard into an agent's project config
     Attach {
         #[arg(long, value_name = "claude-code|codex")]
-        agent: String,
+        agent: Option<String>,
     },
     /// Remove what attach added (every agent unless --agent)
     Detach {
@@ -204,6 +211,7 @@ pub fn run() -> ExitCode {
     };
     let result = match command {
         Command::Serve => return serve::run(),
+        Command::Mcp { app, context } => return serve::stdio(&app, &context),
         Command::Run(command) => {
             return run_command(command).unwrap_or_else(|message| {
                 eprintln!("{message}");
@@ -213,7 +221,7 @@ pub fn run() -> ExitCode {
         Command::Hook(HookCommand::Dispatch { adapter, context }) => {
             return hook_dispatch(&adapter, context);
         }
-        Command::Attach { agent } => attach_cli(Some(agent.as_str()), Verb::Attach),
+        Command::Attach { agent } => attach_cli(agent.as_deref(), Verb::Attach),
         Command::Detach { agent } => attach_cli(agent.as_deref(), Verb::Detach),
         Command::Init {
             project_key,
@@ -309,6 +317,7 @@ fn execute(command: Command) -> Result<(), String> {
         }
         // `run` handles these.
         Command::Serve
+        | Command::Mcp { .. }
         | Command::Run(_)
         | Command::Hook(_)
         | Command::Attach { .. }
@@ -472,10 +481,11 @@ fn context_repo() -> Result<ContextRepo, String> {
     ContextRepo::new(git).map_err(|e| text(e.into()))
 }
 
-/// Git in the current directory, the app repo. `None` if it exits non-zero.
-fn app_git(args: &[&str]) -> Result<Option<String>, String> {
+/// Git in `dir`, the app repo. `None` if it exits non-zero.
+fn app_git(dir: &Path, args: &[&str]) -> Result<Option<String>, String> {
     let output = Process::new("git")
         .args(args)
+        .current_dir(dir)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .stdin(Stdio::null())
         .output()
@@ -492,9 +502,13 @@ fn app_git(args: &[&str]) -> Result<Option<String>, String> {
 
 /// A missing name or email stays empty, which the domain refuses.
 fn author() -> Result<Author, String> {
+    author_in(Path::new("."))
+}
+
+pub(crate) fn author_in(dir: &Path) -> Result<Author, String> {
     Ok(Author {
-        name: app_git(&["config", "--get", "user.name"])?.unwrap_or_default(),
-        email: app_git(&["config", "--get", "user.email"])?.unwrap_or_default(),
+        name: app_git(dir, &["config", "--get", "user.name"])?.unwrap_or_default(),
+        email: app_git(dir, &["config", "--get", "user.email"])?.unwrap_or_default(),
     })
 }
 
@@ -569,22 +583,44 @@ fn hook_site(context: Option<PathBuf>) -> Result<hooks::Site, DomainError> {
     })
 }
 
-/// `hive attach|detach --agent claude-code|codex`, in the app repo. Detach without `--agent`
-/// covers every agent.
+/// `hive attach|detach [--agent claude-code|codex]`, in the app repo. Without `--agent`, attach
+/// covers every agent found and detach every agent.
 fn attach_cli(agent: Option<&str>, verb: Verb) -> Result<(), String> {
     let adapters = match agent {
         Some(agent) => vec![hooks::Adapter::parse(agent).map_err(|e| e.to_string())?],
+        None if verb == Verb::Attach => found_agents()?,
         None => vec![hooks::Adapter::Claude, hooks::Adapter::Codex],
     };
     let mut lines = Vec::new();
     for adapter in adapters {
-        lines.extend(attach::run(&attach_inputs(adapter)?, verb).map_err(text)?);
+        let inputs = attach_inputs(adapter)?;
+        lines.extend(attach::run(&inputs, verb).map_err(text)?);
+        lines.extend(attach::kit::run(&inputs, verb).map_err(text)?);
     }
     let mut stdout = std::io::stdout();
     lines
         .iter()
         .try_for_each(|line| writeln!(stdout, "{line}"))
         .map_err(|_| "cannot write to stdout".into())
+}
+
+/// Every agent whose binary is named by its `*_BIN` variable or found on PATH.
+fn found_agents() -> Result<Vec<hooks::Adapter>, String> {
+    let path_env = std::env::var_os("PATH");
+    let found: Vec<_> = [hooks::Adapter::Claude, hooks::Adapter::Codex]
+        .into_iter()
+        .filter(|a| {
+            let t = attach::target(*a);
+            std::env::var_os(t.bin_env).is_some_and(|v| !v.is_empty())
+                || attach::which(t.bin_name, path_env.as_deref()).is_some()
+        })
+        .collect();
+    if found.is_empty() {
+        return Err(
+            "no agent found on PATH (claude, codex); pass --agent claude-code|codex".into(),
+        );
+    }
+    Ok(found)
 }
 
 fn attach_inputs(adapter: hooks::Adapter) -> Result<AttachInputs, String> {

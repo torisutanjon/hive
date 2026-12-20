@@ -788,6 +788,23 @@ fn guard_matches_v1_rows() {
     }
 }
 
+#[test] // HIVE-046 G1, AC9
+fn seed_policy_lets_hands_edit_and_not_the_brain() {
+    let policy = load_policy(&snapshot(include_bytes!("../../seed/hooks/policy.yaml"))).unwrap();
+    assert_eq!(policy.mode, Mode::Strict);
+    assert_eq!(policy.hands, ["hands-careful", "hands-mechanical"]);
+    for (agent, allow) in [
+        (r#","agent_type":"hands-careful""#, true),
+        (r#","agent_type":"Explore""#, false),
+        ("", false),
+    ] {
+        let payload = format!(r#"{{"tool_name":"Edit","tool_input":{{}}{agent}}}"#);
+        let got = parse(Adapter::Claude, payload.as_bytes())
+            .is_ok_and(|event| guard::decide(&event, &policy.hands).is_ok());
+        assert_eq!(got, allow, "{agent}");
+    }
+}
+
 struct Fix {
     _dirs: [TempDir; 3],
     ctx_root: PathBuf,

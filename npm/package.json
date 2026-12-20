@@ -1,0 +1,22 @@
+{
+  "name": "hive-shared-context",
+  "version": "1.0.0",
+  "description": "Shared project context and workflow for coding agents",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/torisutanjon/hive.git"
+  },
+  "bin": {
+    "hive": "hive"
+  },
+  "files": [
+    "hive"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ]
+}

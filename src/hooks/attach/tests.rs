@@ -594,3 +594,27 @@ fn failed_attach_is_recorded_and_can_be_detached() {
     run(&i, Verb::Detach).expect("detach");
     assert!(!path.exists(), "Hive-created file left behind");
 }
+
+#[test]
+fn codex_config_with_a_hive_or_inline_server_is_foreign() {
+    let foreign = |text: &str| kit::foreign(Adapter::Codex, text.as_bytes());
+    for text in [
+        "mcp_servers = { hive = { command = \"x\" } }\n",
+        "mcp_servers={other={command=\"x\"}}\n",
+        "[mcp_servers]\nhive = { command = \"x\" }\n",
+        "[mcp_servers] # mine\n'hive'.command = \"x\"\n",
+        "[ mcp_servers . \"hive\" ]\ncommand = \"x\"\n",
+        "[mcp_servers.'hive'.env]\nA = \"1\"\n",
+        "mcp_servers.hive.command = \"x\"\n",
+        "\"mcp_servers\" . hive = { command = \"x\" }\n",
+    ] {
+        assert!(foreign(text), "{text}");
+    }
+    for text in [
+        "[mcp_servers.other]\ncommand = \"x\"\n",
+        "[mcp_servers]\nother = { command = \"hive\" }\n[profiles.p]\nhive = 1\n",
+        "# mcp_servers.hive.command = \"x\"\n[mcp_servers.hive-other]\n",
+    ] {
+        assert!(!foreign(text), "{text}");
+    }
+}

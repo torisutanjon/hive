@@ -1,4 +1,4 @@
-//! `hive serve`: config, startup and HTTP front.
+//! `hive serve` (config, startup and HTTP front) and `hive mcp` (stdio).
 
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -17,6 +17,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use regex::Regex;
+use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -29,7 +30,7 @@ use crate::cli;
 use crate::config;
 use crate::domain::{DomainError, Project};
 use crate::mcp::{self, Developer, Handler, State};
-use crate::storage::{ContextRepo, Git};
+use crate::storage::{self, ContextRepo, Git};
 use crate::workflow;
 
 const PULL_TTL: Duration = Duration::from_secs(30);
@@ -94,6 +95,7 @@ pub fn run() -> ExitCode {
             },
         }),
         tools: Arc::new(tools),
+        developer: None,
     };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return fail("internal error");
@@ -106,6 +108,57 @@ pub fn run() -> ExitCode {
         println!("hive listening on http://127.0.0.1:{port}");
         let developers = Arc::new(config.developers);
         listen(listener, handler, developers, HEADER_TIMEOUT).await
+    })
+}
+
+/// `hive mcp`: the MCP handler over stdio. Stdout carries only JSON-RPC; every error goes to stderr.
+pub fn stdio(app: &Path, context: &Path) -> ExitCode {
+    let handler = match stdio_handler(app, context) {
+        Ok(handler) => handler,
+        Err(message) => return fail(&message),
+    };
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return fail("internal error");
+    };
+    runtime.block_on(async {
+        let Ok(server) = handler.serve(rmcp::transport::stdio()).await else {
+            return fail("cannot start the MCP session");
+        };
+        match server.waiting().await {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(_) => fail("internal error"),
+        }
+    })
+}
+
+fn stdio_handler(app: &Path, context: &Path) -> Result<Handler, String> {
+    let domain = |error: DomainError| error.to_string();
+    let app_root = storage::app_toplevel(app)
+        .map_err(|e| domain(e.into()))?
+        .ok_or("not inside a git repository")?;
+    let manifest = config::load(&app_root.join(".hive/project.yaml"))
+        .map_err(|e| e.strip_root(&app_root).to_string())?;
+    let git = Git {
+        program: "git".into(),
+        root: cli::context_dir(Some(context.into()))?,
+    };
+    let repo = ContextRepo::new(git).map_err(|e| domain(e.into()))?;
+    let author = cli::author_in(&app_root)?;
+    let developer = (!author.name.is_empty() && !author.email.is_empty()).then_some(Developer {
+        name: author.name,
+        email: author.email,
+    });
+    let state = State {
+        repo,
+        project: Project::locate(&app_root).map_err(domain)?,
+        ticket_key: manifest.project_key,
+        last_pull: Mutex::new(None),
+        state_dir: cli::state_dir()?,
+    };
+    Ok(Handler {
+        state: Arc::new(state),
+        tools: Arc::new(mcp::tools().map_err(|_| "internal error")?),
+        developer,
     })
 }
 
@@ -213,7 +266,7 @@ fn due(last: Option<Instant>, now: Instant) -> bool {
 }
 
 /// Pulls at most once per TTL. Concurrent requests wait for the pull in progress.
-fn refresh(state: &State) {
+pub(crate) fn refresh(state: &State) {
     let mut last = state
         .last_pull
         .lock()
@@ -630,6 +683,7 @@ mod tests {
         let handler = Handler {
             state: Arc::new(state),
             tools: Arc::new(mcp::tools().unwrap()),
+            developer: None,
         };
         let developers = Developers(vec![(
             Sha256::digest(TOKEN).into(),

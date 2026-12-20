@@ -10,9 +10,9 @@ use crate::context::{bundle_digest, bundle_snapshot};
 use crate::domain::{DomainError, context};
 use crate::hooks::{self, Adapter, Builtin, Mode, attach};
 use crate::security::{self, Receipt};
-use crate::storage::{ContextRepo, Git};
+use crate::storage::{self, ContextRepo, Git};
 
-pub(crate) const SEED: [(&str, &[u8]); 11] = [
+pub(crate) const SEED: [(&str, &[u8]); 16] = [
     ("schema.json", include_bytes!("../seed/schema.json")),
     ("AGENTS.md", include_bytes!("../seed/AGENTS.md")),
     (
@@ -51,6 +51,20 @@ pub(crate) const SEED: [(&str, &[u8]); 11] = [
         "workflows/standard/07-handoff/STAGE.md",
         include_bytes!("../seed/workflows/standard/07-handoff/STAGE.md"),
     ),
+    (
+        "hooks/policy.yaml",
+        include_bytes!("../seed/hooks/policy.yaml"),
+    ),
+    (
+        "workflow/start.md",
+        include_bytes!("../seed/workflow/start.md"),
+    ),
+    ("workflow/new.md", include_bytes!("../seed/workflow/new.md")),
+    (
+        "workflow/work.md",
+        include_bytes!("../seed/workflow/work.md"),
+    ),
+    ("workflow/end.md", include_bytes!("../seed/workflow/end.md")),
 ];
 
 pub struct InitArgs {
@@ -97,6 +111,7 @@ fn manifest_text(id: &str, a: &InitArgs) -> String {
 }
 
 /// Lines to print. The manifest is written last, so a failed clone or push leaves none.
+/// A re-run with the same settings keeps the manifest and adds missing team files.
 pub fn init(
     app_root: &Path,
     ctx_override: Option<&Path>,
@@ -104,18 +119,27 @@ pub fn init(
     a: &InitArgs,
 ) -> Result<Vec<String>, DomainError> {
     let hive = app_root.join(".hive");
-    if hive.symlink_metadata().is_ok() {
-        return Err(context(".hive already exists"));
-    }
-    let id = new_uuid()?;
+    let rerun = hive.symlink_metadata().is_ok();
+    let id = if rerun {
+        existing_id(app_root, a)?
+    } else {
+        new_uuid()?
+    };
     let text = manifest_text(&id, a);
     config::parse(Path::new(".hive/project.yaml"), &text)
         .map_err(|e| DomainError::Context(e.to_string()))?;
 
-    let ctx = ctx_override.map_or_else(|| default_ctx(home, &id), Path::to_path_buf);
-    let ctx = std::path::absolute(ctx).map_err(|_| DomainError::Internal)?;
-    if ctx.symlink_metadata().is_ok() {
+    let mut ctx = ctx_override.map_or_else(|| default_ctx(home, &id), Path::to_path_buf);
+    ctx = std::path::absolute(ctx).map_err(|_| DomainError::Internal)?;
+    // A re-run must not touch the clone in use, so it works in a throwaway one.
+    let scratch = ctx.symlink_metadata().is_ok();
+    if scratch && !rerun {
         return Err(context("context path already exists"));
+    }
+    if scratch {
+        let mut name = ctx.into_os_string();
+        name.push(format!(".init-{}", new_uuid()?));
+        ctx = name.into();
     }
     let parent = ctx.parent().ok_or(DomainError::Internal)?;
     fs::create_dir_all(parent).map_err(|_| DomainError::Internal)?;
@@ -128,30 +152,13 @@ pub fn init(
     };
     git(parent).output(&["clone", "-q", "--", &a.context_remote, ctx_str])?;
 
-    let mut lines = Vec::new();
-    let repo = git(&ctx);
-    // An unborn HEAD does not mean an empty remote: its default branch may just be missing.
-    let branches = repo.output(&["for-each-ref", "refs/remotes/origin"])?;
-    if !branches.is_empty() {
-        if let Err(error) = check_out(&repo, &a.branch) {
-            fs::remove_dir_all(&ctx).map_err(|_| DomainError::Internal)?;
-            return Err(error);
-        }
-        lines.push("context repo is not empty; seed skipped".into());
-    } else {
-        let head = format!("refs/heads/{}", a.branch);
-        repo.output(&["symbolic-ref", "HEAD", &head])?;
-        for (path, bytes) in SEED {
-            let target = ctx.join(path);
-            let dir = target.parent().ok_or(DomainError::Internal)?;
-            fs::create_dir_all(dir)
-                .and_then(|()| fs::write(&target, bytes))
-                .map_err(|_| DomainError::Internal)?;
-        }
-        repo.output(&["add", "-A"])?;
-        repo.output(&["commit", "-q", "-m", "hive init: seed context bundle"])?;
-        repo.output(&["push", "-q", "origin", &format!("HEAD:{head}")])?;
-        lines.push("seeded the context repo".into());
+    let seeded = seed(&git(&ctx), &ctx, &a.branch);
+    if scratch || seeded.is_err() {
+        fs::remove_dir_all(&ctx).map_err(|_| DomainError::Internal)?;
+    }
+    let mut lines = seeded?;
+    if rerun {
+        return Ok(lines);
     }
 
     fs::create_dir(&hive)
@@ -159,6 +166,68 @@ pub fn init(
         .map_err(|_| DomainError::Internal)?;
     lines.push("wrote .hive/project.yaml".into());
     lines.push("next: git add .hive/project.yaml && git commit".into());
+    Ok(lines)
+}
+
+/// The project id of an existing manifest that `a` would have written.
+fn existing_id(app_root: &Path, a: &InitArgs) -> Result<String, DomainError> {
+    let file = app_root.join(".hive/project.yaml");
+    if file.symlink_metadata().is_err() {
+        return Err(context(".hive already exists"));
+    }
+    let m = config::load(&file)
+        .map_err(|e| DomainError::Context(e.strip_root(app_root).to_string()))?;
+    let same = m.project_key == a.project_key
+        && m.context.remote == a.context_remote
+        && m.context.branch == a.branch;
+    if !same {
+        return Err(context(".hive already exists with other init settings"));
+    }
+    Ok(m.project_id)
+}
+
+/// Seeds an empty remote; otherwise adds the missing team files. One commit, pushed.
+fn seed(repo: &Git, ctx: &Path, branch: &str) -> Result<Vec<String>, DomainError> {
+    let head = format!("refs/heads/{branch}");
+    // An unborn HEAD does not mean an empty remote: its default branch may just be missing.
+    let empty = repo
+        .output(&["for-each-ref", "refs/remotes/origin"])?
+        .is_empty();
+    if empty {
+        repo.output(&["symbolic-ref", "HEAD", &head])?;
+    } else {
+        check_out(repo, branch)?;
+    }
+    let team = |path: &str| path.starts_with("workflow/") || path == "hooks/policy.yaml";
+    let mut lines = Vec::new();
+    for (path, bytes) in SEED.into_iter().filter(|(path, _)| empty || team(path)) {
+        // Refuses a path that a symlink takes out of the repo or into .git.
+        let (target, rel) = storage::resolve_for_write(ctx, Path::new(path))?;
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        let dir = target.parent().ok_or(DomainError::Internal)?;
+        fs::create_dir_all(dir)
+            .and_then(|()| fs::write(&target, bytes))
+            .map_err(|_| DomainError::Internal)?;
+        let rel = rel.to_str().ok_or(DomainError::Internal)?;
+        repo.output(&["add", "--", rel])?;
+        lines.push(format!("added {path}"));
+    }
+    if lines.is_empty() {
+        return Ok(vec!["context repo already has the team files".into()]);
+    }
+    let message = if empty {
+        "hive init: seed context bundle"
+    } else {
+        "hive init: add missing team files"
+    };
+    repo.output(&["commit", "-q", "-m", message])?;
+    repo.output(&["push", "-q", "origin", &format!("HEAD:{head}")])?;
+    if empty {
+        return Ok(vec!["seeded the context repo".into()]);
+    }
+    lines.push("next: each developer runs hive setup again (the bundle changed)".into());
     Ok(lines)
 }
 
@@ -312,8 +381,26 @@ fn conflicts(git: &Git, m: &Manifest) -> Result<Vec<String>, DomainError> {
     Ok(found)
 }
 
-/// (lines to append, conflicts) for the attach targets.
-fn excludes(app_root: &Path) -> Result<(Vec<String>, Vec<String>), DomainError> {
+/// Whether git tracks `rel` in the app repo.
+pub(crate) fn tracked(app_root: &Path, rel: &str) -> Result<bool, DomainError> {
+    let app = Git {
+        program: "git".into(),
+        root: app_root.into(),
+    };
+    let found = app.call(&["ls-files", "--error-unmatch", "--", rel])?;
+    Ok(found.status.success())
+}
+
+/// The hook configs `hive attach` writes.
+fn hook_rels() -> [&'static str; 2] {
+    [Adapter::Claude, Adapter::Codex].map(|a| attach::target(a).rel)
+}
+
+/// (lines to append, conflicts) for `rels`.
+pub(crate) fn excludes(
+    app_root: &Path,
+    rels: &[&str],
+) -> Result<(Vec<String>, Vec<String>), DomainError> {
     let app = Git {
         program: "git".into(),
         root: app_root.into(),
@@ -325,9 +412,8 @@ fn excludes(app_root: &Path) -> Result<(Vec<String>, Vec<String>), DomainError> 
         Err(_) => return Err(DomainError::Internal),
     };
     let (mut add, mut conflicts) = (Vec::new(), Vec::new());
-    for rel in [Adapter::Claude, Adapter::Codex].map(|a| attach::target(a).rel) {
-        let tracked = app.call(&["ls-files", "--error-unmatch", "--", rel])?;
-        if tracked.status.success() {
+    for &rel in rels {
+        if tracked(app_root, rel)? {
             conflicts.push(format!(
                 "{rel} is tracked; attach would change the tracked diff"
             ));
@@ -341,7 +427,7 @@ fn excludes(app_root: &Path) -> Result<(Vec<String>, Vec<String>), DomainError> 
     Ok((add, conflicts))
 }
 
-fn append_excludes(app_root: &Path, add: &[String]) -> Result<(), DomainError> {
+pub(crate) fn append_excludes(app_root: &Path, add: &[String]) -> Result<(), DomainError> {
     if add.is_empty() {
         return Ok(());
     }
@@ -406,7 +492,7 @@ pub fn setup(
             let (remote, branch) = (&m.context.remote, &m.context.branch);
             lines.push(printable(&format!("would clone {remote} ({branch})")));
             lines.push("trust: bundle unknown until cloned; approval will be asked".into());
-            let (add, conflicts) = excludes(&site.app_root)?;
+            let (add, conflicts) = excludes(&site.app_root, &hook_rels())?;
             lines.extend(agent_plan(&add, &conflicts));
             return Ok(lines);
         }
@@ -436,7 +522,7 @@ pub fn setup(
         ctx.refresh()?;
     }
     let bundle = inspect(&ctx)?;
-    let (add, conflicts) = excludes(&site.app_root)?;
+    let (add, conflicts) = excludes(&site.app_root, &hook_rels())?;
     if dry_run {
         lines.extend(show(m, &bundle));
         let matches =
