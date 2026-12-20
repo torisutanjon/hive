@@ -1791,8 +1791,39 @@ fn g8_onboarding_without_node() {
     let out = ok(run(setup, "yes\n"));
     assert!(out.contains("trust: approved"), "{out}");
 
-    ok(run(hive(&clone, &["attach", "--agent", "codex"]), ""));
+    ok(run(hive(&clone, &["attach"]), ""));
     ok(run(hive(&clone, &["doctor"]), ""));
+
+    // HIVE-046 G4: run exactly what attach registered, as the agent would.
+    let registered = fs::read(clone.join(".mcp.json")).expect("read .mcp.json");
+    let registered: serde_json::Value = serde_json::from_slice(&registered).expect("json");
+    let entry = &registered["mcpServers"]["hive"];
+    let mut server = Command::new(entry["command"].as_str().expect("command"));
+    for arg in entry["args"].as_array().expect("args") {
+        server.arg(arg.as_str().expect("arg"));
+    }
+    server.current_dir(&clone).env("PATH", &bin);
+    isolated(&mut server, root);
+    let workflow = |name: &str, args: serde_json::Value| {
+        let arguments = serde_json::json!({"name": name, "args": args});
+        ("hive_workflow", arguments)
+    };
+    let results = mcp_calls(
+        server,
+        &[
+            workflow("start", serde_json::json!({})),
+            workflow("new", serde_json::json!({"title": "First ticket"})),
+            workflow("work", serde_json::json!({"key": "APP-1"})),
+            workflow("end", serde_json::json!({})),
+        ],
+    );
+    // What each rendered prompt must hold; "" means any non-empty text.
+    for (result, want) in results.iter().zip(["", "First ticket", "APP-1", ""]) {
+        assert_ne!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().expect("text");
+        assert!(!text.is_empty() && text.contains(want), "{want}: {result}");
+    }
+
     ok(run(hive(&clone, &["detach"]), ""));
     assert_eq!(f.git(&clone, &["status", "--porcelain"]), "");
 }
