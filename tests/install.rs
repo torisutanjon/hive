@@ -147,3 +147,12 @@ fn npm_manifest_ships_the_bundled_binary() {
     assert_eq!(manifest["cpu"], serde_json::json!(["x64"]));
     assert!(manifest.get("scripts").is_none());
 }
+
+#[test]
+fn npm_package_page_has_a_readme_and_the_license() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(root.join("npm/README.md")).expect("read npm/README.md");
+    assert!(readme.contains("npm install -g hive-shared-context"));
+    let license = |path| fs::read(root.join(path)).expect("read license");
+    assert_eq!(license("npm/LICENSE"), license("LICENSE"));
+}

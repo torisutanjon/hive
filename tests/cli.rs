@@ -224,10 +224,49 @@ fn g2_init_then_commit_and_load() {
     ] {
         assert!(listed.lines().any(|line| line == path), "{path}: {listed}");
     }
+    // A fresh project's first /hive-start lists these two.
+    let contexts = f.tmp.path().join(".hive/contexts");
+    let ctx = fs::read_dir(contexts).expect("contexts").next();
+    let ctx = ctx.expect("one context").expect("entry").path();
+    let replies = list_over_mcp(&f, &ctx, &["tickets", "sessions"]);
+    assert!(!replies.contains("\"isError\":true"), "{replies}");
+    assert_eq!(replies.matches("README.md").count(), 2, "{replies}");
     let mut other = f.command(&["init", "--project-key", "OTHER", "--context-remote", remote]);
     other.env_remove("HIVE_CONTEXT_DIR");
     let err = fails(run(other, ""));
     assert!(err.contains(".hive already exists"), "{err}");
+}
+
+/// `hive_list` of each dir through `hive mcp`; one reply line per dir.
+fn list_over_mcp(f: &Fixture, context: &Path, dirs: &[&str]) -> String {
+    let mut command = f.command(&["mcp", "--app"]);
+    command.arg(&f.app).arg("--context").arg(context);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run hive mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let mut ask = |request: String| {
+        writeln!(stdin, "{request}").expect("request");
+        lines.next().expect("reply").expect("utf8")
+    };
+    ask(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#.into());
+    let mut replies = String::new();
+    let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    for (i, dir) in dirs.iter().enumerate() {
+        let note = if i == 0 { initialized } else { "" };
+        let call = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"hive_list","arguments":{{"dir":"{dir}"}}}}}}"#,
+            i + 1
+        );
+        replies += &ask(format!("{note}\n{call}").trim_start().to_string());
+        replies.push('\n');
+    }
+    drop(stdin);
+    child.wait().expect("wait");
+    replies
 }
 
 /// A bare `new.git` behind the returned remote, with one commit on `branch` if given.
@@ -311,6 +350,8 @@ fn init_adds_only_the_missing_team_files_to_a_non_empty_remote() {
         "workflow/work.md",
         "workflow/end.md",
         "hooks/policy.yaml",
+        "tickets/README.md",
+        "sessions/README.md",
     ] {
         assert!(out.contains(&format!("added {path}")), "{path}: {out}");
     }
@@ -321,6 +362,8 @@ fn init_adds_only_the_missing_team_files_to_a_non_empty_remote() {
         [
             "hooks/policy.yaml",
             "project.md",
+            "sessions/README.md",
+            "tickets/README.md",
             "workflow/end.md",
             "workflow/new.md",
             "workflow/start.md",

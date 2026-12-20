@@ -413,6 +413,33 @@ mod tests {
         assert_eq!(tools().unwrap().len(), 10);
     }
 
+    #[test]
+    fn annotations_mark_read_only_and_destructive_tools() {
+        let hinted = |hint: fn(&rmcp::model::ToolAnnotations) -> Option<bool>| {
+            tools()
+                .unwrap()
+                .iter()
+                .filter(|t| t.annotations.as_ref().and_then(hint) == Some(true))
+                .map(|t| t.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hinted(|a| a.read_only_hint),
+            [
+                "hive_history",
+                "hive_list",
+                "hive_read",
+                "hive_search",
+                "hive_whoami",
+                "hive_workflow"
+            ]
+        );
+        assert_eq!(
+            hinted(|a| a.destructive_hint),
+            ["hive_delete", "hive_revert"]
+        );
+    }
+
     fn object(value: Value) -> JsonObject {
         value.as_object().unwrap().clone()
     }
