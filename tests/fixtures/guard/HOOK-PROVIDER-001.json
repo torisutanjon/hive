@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-PROVIDER-001",
+  "adapter": "gemini",
+  "stdin": "{\"tool_name\":\"Read\"}",
+  "exit": 2
+}

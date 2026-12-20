@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-BRANCH-001",
+  "adapter": "claude",
+  "stdin": "{\"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"git branch --unset-upstream\"}}",
+  "exit": 2
+}

@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-CLAUDE-003",
+  "adapter": "claude",
+  "stdin": "{\"tool_name\":\"Edit\",\"agent_type\":\"hands-careful\"}",
+  "exit": 0
+}

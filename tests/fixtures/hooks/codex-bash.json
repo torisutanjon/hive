@@ -1,0 +1,1 @@
+{"session_id":"s2","turn_id":"u1","transcript_path":null,"cwd":"/p","hook_event_name":"PreToolUse","model":"gpt-6.1-terra","permission_mode":"default","tool_name":"Bash","tool_input":{"command":"git status"},"tool_use_id":"call_01"}

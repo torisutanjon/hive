@@ -1,0 +1,17 @@
+id: standard
+title: Stage fixture
+summary: Stage graph case.
+status: active
+stages:
+  - id: 01-intake
+    contract: workflows/standard/01-intake/STAGE.md
+    next: [02-plan]
+    gates:
+      - command: lint
+        expect: pass
+      - command: flaky
+        expect: fail
+    approval: true
+  - id: 02-plan
+    contract: workflows/standard/02-plan/STAGE.md
+    rework: [01-intake]

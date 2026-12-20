@@ -1,0 +1,12 @@
+{
+  "claude": {
+    "allow":   {"payload": "claude-read.json", "policy": "guard",    "exit": 0, "stdout": "", "stderr": ""},
+    "deny":    {"payload": "claude-edit.json", "policy": "guard",    "exit": 2, "stdout": "", "stderr": "Hive: the brain plans; dispatch edits to hands-careful, hands-mechanical\n"},
+    "observe": {"payload": "claude-bash.json", "policy": "advisory", "exit": 0, "stdout": "{\"systemMessage\":\"Hive: enforcement gap: lint: trust receipt required\"}\n", "stderr": ""}
+  },
+  "codex": {
+    "allow":   {"payload": "codex-bash.json",  "policy": "guard",    "exit": 0, "stdout": "", "stderr": ""},
+    "deny":    {"payload": "codex-patch.json", "policy": "guard",    "exit": 2, "stdout": "", "stderr": "Hive: the brain plans; dispatch edits to hands-careful, hands-mechanical\n"},
+    "observe": {"payload": "codex-bash.json",  "policy": "advisory", "exit": 0, "stdout": "{\"systemMessage\":\"Hive: enforcement gap: lint: trust receipt required\"}\n", "stderr": ""}
+  }
+}

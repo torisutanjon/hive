@@ -1,0 +1,6 @@
+{
+  "id": "HOOK-INPUT-001",
+  "adapter": "claude",
+  "stdin": "not json",
+  "exit": 2
+}

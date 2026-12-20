@@ -1,0 +1,9 @@
+id: standard
+title: Standard
+summary: Runtime fixture workflow with an approval stage and a pass gate.
+status: active
+stages:
+  - {id: 01-intake, contract: workflows/standard/01-intake/STAGE.md, next: [02-plan]}
+  - {id: 02-plan, contract: workflows/standard/02-plan/STAGE.md, next: [03-test], approval: true}
+  - {id: 03-test, contract: workflows/standard/03-test/STAGE.md, next: [04-done], gates: [{command: check, expect: pass}]}
+  - {id: 04-done, contract: workflows/standard/04-done/STAGE.md}
