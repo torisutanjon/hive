@@ -1,6 +1,7 @@
 [
   {
     "name": "hive_delete",
+    "annotations": {"destructiveHint": true},
     "description": "Delete a file from the shared context as one git commit by you. Returns {path, version: null, commit}.",
     "inputSchema": {
       "type": "object",
@@ -21,6 +22,7 @@
   },
   {
     "name": "hive_history",
+    "annotations": {"readOnlyHint": true},
     "description": "Commits that touched a path in the shared context (or the whole repo if path is omitted), newest first: [{commit, author:{name,email}, date, message}].",
     "inputSchema": {
       "type": "object",
@@ -39,6 +41,7 @@
   },
   {
     "name": "hive_list",
+    "annotations": {"readOnlyHint": true},
     "description": "List one folder of the shared context (default: root). Returns [{name, type}].",
     "inputSchema": {
       "type": "object",
@@ -68,6 +71,7 @@
   },
   {
     "name": "hive_read",
+    "annotations": {"readOnlyHint": true},
     "description": "Read a file from the shared context. Returns {content, version}; pass version as base when writing.",
     "inputSchema": {
       "type": "object",
@@ -84,6 +88,7 @@
   },
   {
     "name": "hive_revert",
+    "annotations": {"destructiveHint": true},
     "description": "Undo a commit by adding a revert commit authored by you. Fails without changing anything if later changes conflict. Returns {reverted, commit} (commit null if there was nothing to undo).",
     "inputSchema": {
       "type": "object",
@@ -100,6 +105,7 @@
   },
   {
     "name": "hive_search",
+    "annotations": {"readOnlyHint": true},
     "description": "Case-insensitive plain-text search over the shared context markdown. Returns up to 50 [{path, line, text}].",
     "inputSchema": {
       "type": "object",
@@ -116,6 +122,7 @@
   },
   {
     "name": "hive_whoami",
+    "annotations": {"readOnlyHint": true},
     "description": "Who Hive thinks you are, and whether the context repo is shared (has an origin).",
     "inputSchema": {
       "type": "object",
@@ -124,6 +131,7 @@
   },
   {
     "name": "hive_workflow",
+    "annotations": {"readOnlyHint": true},
     "description": "Render a shared workflow step (same text as the MCP prompt of that name). For clients without prompt support.",
     "inputSchema": {
       "type": "object",

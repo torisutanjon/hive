@@ -12,7 +12,7 @@ use crate::hooks::{self, Adapter, Builtin, Mode, attach};
 use crate::security::{self, Receipt};
 use crate::storage::{self, ContextRepo, Git};
 
-pub(crate) const SEED: [(&str, &[u8]); 16] = [
+pub(crate) const SEED: [(&str, &[u8]); 18] = [
     ("schema.json", include_bytes!("../seed/schema.json")),
     ("AGENTS.md", include_bytes!("../seed/AGENTS.md")),
     (
@@ -65,6 +65,14 @@ pub(crate) const SEED: [(&str, &[u8]); 16] = [
         include_bytes!("../seed/workflow/work.md"),
     ),
     ("workflow/end.md", include_bytes!("../seed/workflow/end.md")),
+    (
+        "tickets/README.md",
+        include_bytes!("../seed/tickets/README.md"),
+    ),
+    (
+        "sessions/README.md",
+        include_bytes!("../seed/sessions/README.md"),
+    ),
 ];
 
 pub struct InitArgs {
@@ -198,7 +206,9 @@ fn seed(repo: &Git, ctx: &Path, branch: &str) -> Result<Vec<String>, DomainError
     } else {
         check_out(repo, branch)?;
     }
-    let team = |path: &str| path.starts_with("workflow/") || path == "hooks/policy.yaml";
+    let team = |path: &str| {
+        path.starts_with("workflow/") || path.ends_with("/README.md") || path == "hooks/policy.yaml"
+    };
     let mut lines = Vec::new();
     for (path, bytes) in SEED.into_iter().filter(|(path, _)| empty || team(path)) {
         // Refuses a path that a symlink takes out of the repo or into .git.
