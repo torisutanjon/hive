@@ -19,7 +19,7 @@ use crate::workflow::FRONT;
 
 pub const RECORD_LIMIT: u64 = 256 * 1024;
 pub const PAGE_MAX: usize = 50;
-pub const SHELVES: [&str; 8] = [
+pub const SHELVES: [&str; 9] = [
     "policy",
     "workflows",
     "commands",
@@ -28,6 +28,7 @@ pub const SHELVES: [&str; 8] = [
     "specs",
     "decisions",
     "tickets",
+    "sessions",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -665,12 +666,13 @@ fn cycles(nodes: &BTreeMap<String, Vec<String>>) -> Vec<Diagnostic> {
     }
     found
 }
-const STABLE: [&str; 9] = [
+const STABLE: [&str; 10] = [
     "AGENTS.md",
     "project.md",
     "schema.json",
     "policy",
     "workflows",
+    "workflow",
     "commands",
     "hooks",
     "skills",

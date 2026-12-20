@@ -56,12 +56,12 @@ fn uri(rel: &str) -> String {
 }
 
 #[test]
-fn list_is_entry_plus_eight_catalogs() {
+fn list_is_entry_plus_nine_catalogs() {
     let (_c, _a, s) = walk();
     let uris: Vec<String> = list(&s).unwrap().into_iter().map(|r| r.uri).collect();
     let mut want = vec![uri("AGENTS.md")];
     want.extend(SHELVES.iter().map(|sh| uri(&format!("{sh}/INDEX.md"))));
-    assert_eq!(uris.len(), 9);
+    assert_eq!(uris.len(), 10);
     assert_eq!(uris, want);
     for u in &uris {
         assert!(!read(&s, u).unwrap().content.is_empty(), "{u}");

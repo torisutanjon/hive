@@ -12,7 +12,7 @@ use crate::hooks::{self, Adapter, Builtin, Mode, attach};
 use crate::security::{self, Receipt};
 use crate::storage::{ContextRepo, Git};
 
-pub(crate) const SEED: [(&str, &[u8]); 11] = [
+pub(crate) const SEED: [(&str, &[u8]); 16] = [
     ("schema.json", include_bytes!("../seed/schema.json")),
     ("AGENTS.md", include_bytes!("../seed/AGENTS.md")),
     (
@@ -51,6 +51,20 @@ pub(crate) const SEED: [(&str, &[u8]); 11] = [
         "workflows/standard/07-handoff/STAGE.md",
         include_bytes!("../seed/workflows/standard/07-handoff/STAGE.md"),
     ),
+    (
+        "hooks/policy.yaml",
+        include_bytes!("../seed/hooks/policy.yaml"),
+    ),
+    (
+        "workflow/start.md",
+        include_bytes!("../seed/workflow/start.md"),
+    ),
+    ("workflow/new.md", include_bytes!("../seed/workflow/new.md")),
+    (
+        "workflow/work.md",
+        include_bytes!("../seed/workflow/work.md"),
+    ),
+    ("workflow/end.md", include_bytes!("../seed/workflow/end.md")),
 ];
 
 pub struct InitArgs {

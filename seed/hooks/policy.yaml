@@ -1,0 +1,7 @@
+version: 1
+mode: strict
+hands: ["hands-careful", "hands-mechanical"]
+handlers:
+  - id: "guard"
+    builtin: "guard_tool"
+    blocking: true
