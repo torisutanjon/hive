@@ -3,7 +3,7 @@ If a file named MYWORKFLOW.md exists in the repo root, read it at the start of t
 <!-- BEGIN:hive -->
 ## Hive
 
-Shared project context (tickets, specs, decisions, sessions) lives in Hive, MCP server `hive-torisutanjon-hive-context-sample`. Start it with `hive serve`, run from the app repo with `HIVE_CONTEXT_DIR`, `HIVE_TOKENS` and `PORT` set (see `README.md`).
+Shared project context (tickets, specs, decisions, sessions) lives in Hive, MCP server `hive`. `hive attach` registers it (stdio; no server to start, no token; see `README.md`).
 
 - Start a session: call `hive_workflow` with name `start`.
 - File a ticket: `hive_workflow` with name `new` and `{ "title": "…" }`.

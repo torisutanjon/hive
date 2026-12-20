@@ -34,15 +34,19 @@ hive init --project-key <KEY> --context-remote git@github.com:your-org/your-cont
 git add .hive/project.yaml && git commit -m "add Hive project manifest"
 ```
 
+`hive init` seeds an empty context repo with the team prompts (`workflow/`) and the hands policy (`hooks/policy.yaml`). A repo that already has content is not seeded.
+
 Contributor: in a clone of the app repo:
 
 ```sh
 hive setup
-hive attach --agent claude-code      # or codex
+hive attach                          # every agent found on PATH
 hive doctor
 ```
 
-`hive setup` asks for approval on the terminal and asks again when the bundle changes.
+`hive setup` asks for approval on the terminal and asks again when the bundle changes. `hive attach --agent claude-code` (or `codex`) attaches just one agent.
+
+The guard and the MCP entry record the absolute path of the `hive` binary. If the binary moves or is deleted, both stop working until you run `hive attach` again. Meanwhile, on Claude Code 2.1.295 or newer the guard fails closed and blocks edits and shell commands; on older versions it fails open. On Codex, do not rely on it to block.
 
 ## Commands
 
@@ -50,65 +54,48 @@ hive doctor
 | --- | --- |
 | `hive init` | Create `.hive/project.yaml` and seed the context repo (maintainer). |
 | `hive setup` | Clone the context, approve its bundle, prepare this clone. `--dry-run` shows the plan and changes nothing. |
-| `hive attach --agent <agent>` | Add the Hive guard to an agent's project config. |
+| `hive attach [--agent <agent>]` | Add the Hive guard, skills, hands agents and MCP entry to every agent found (or one). |
 | `hive detach` | Remove what attach added (every agent unless `--agent`). |
 | `hive doctor` | Check prerequisites, trust and attach state. |
-| `hive serve` | Serve the context repo over MCP. |
+| `hive mcp --app <dir> --context <dir>` | Serve the context over MCP on stdio; `attach` registers it, so you do not run it yourself. |
+| `hive serve` | Serve the context repo over MCP on HTTP. |
 | `hive run <subcommand>` | Move a ticket through the workflow: `start`, `status`, `claim`, `verify`, `advance`, `approve`, `block`, `unblock`, `abandon`, `ticket-status`. |
 | `hive mount --experimental <mountpoint>` | Mount a running `hive serve` as a filesystem (experimental). |
 | `hive unmount <mountpoint>` | Remove that mount. |
 
-## Slash commands (optional)
+## Team workflow
 
-Claude Code [custom commands](https://code.claude.com/docs/en/slash-commands) that run your team's workflow prompts. Hive does not generate them, so create them yourself. They need `hive serve` running and registered with `claude mcp add ... hive` ([how](docs/usage.md)), plus matching prompts in the context repo's `workflow/` folder, which the seed does not add.
+`hive attach` gives each agent the same setup:
 
-| Command | Does | File |
+| Run | Claude Code | Codex (per the Codex docs) |
 | --- | --- | --- |
-| `/hive-start` | Run the `start` prompt. | `.claude/commands/hive-start.md` |
-| `/hive-new <title>` | Run the `new` prompt with a title. | `.claude/commands/hive-new.md` |
-| `/hive-work <key>` | Run the `work` prompt on a ticket. | `.claude/commands/hive-work.md` |
-| `/hive-end` | Run the `end` prompt. | `.claude/commands/hive-end.md` |
+| Start a session | `/hive-start` | `$hive-start` |
+| File a ticket | `/hive-new <title>` | `$hive-new <title>` |
+| Work a ticket | `/hive-work <key>` | `$hive-work <key>` |
+| End a session | `/hive-end` | `$hive-end` |
 
-`hive-work.md`:
+It also writes two hands agents, `hands-careful` and `hands-mechanical`, and a `hive` MCP server entry that runs `hive mcp`: no server to start, no token. Commits are authored with the app repo's git `user.name` and `user.email`.
 
-```markdown
-Call the `hive_workflow` tool of the `hive` MCP server with name `work` and {"key": "$ARGUMENTS"}, then follow the returned instructions.
-```
+All of it stays local and git-excluded. A file tracked in git, or one Hive did not write, is left alone and reported. On Codex, trust the project so it loads `.codex/config.toml`.
 
-The other three are the same line with this part changed:
-
-- `hive-new.md`: ``name `new` and {"title": "$ARGUMENTS"}``
-- `hive-start.md`: ``name `start` ``
-- `hive-end.md`: ``name `end` ``
-
-A minimal prompt, `workflow/work.md` in the context repo:
-
-```markdown
----
-description: Work a ticket
-arguments:
-  - name: key
-    required: true
----
-Read ticket {{key}}, plan the change, then implement it.
-```
+The skills call the prompts in the context repo's `workflow/` folder, so editing a prompt there changes it for the whole team.
 
 ## Hooks
 
 `hive attach` adds a PreToolUse guard to `.claude/settings.local.json` (Claude Code) or `.codex/hooks.json` (Codex). It is a role check, not a sandbox:
 
 - Only agent types listed under `hands` in the context repo's `hooks/policy.yaml` may edit files or run mutating commands. The main agent and other subagents may only run allowed read-only commands.
-- The seed ships no `hooks/policy.yaml`, so until you add one, subagents are blocked too.
+- The seeded `hooks/policy.yaml` lists `hands-careful` and `hands-mechanical`. Without a policy file, subagents are blocked too.
 - Codex: trust the hook once with `/hooks`.
 - Claude Code below 2.1.295 fails open if the guard crashes or times out.
 - A guard of your own in `~/.claude/settings.json` replaces Hive's on Claude.
 
-To let your hands agents edit, commit `hooks/policy.yaml` to the context repo:
+To use other agent types, or for a context repo seeded without it, commit `hooks/policy.yaml`:
 
 ```yaml
 version: 1
 mode: "strict"
-hands: ["hands-careful", "hands-mechanical"] # your agent type names
+hands: ["hands-careful", "hands-mechanical"] # agent type names
 handlers:
   - id: "guard"
     builtin: "guard_tool"
@@ -117,7 +104,7 @@ handlers:
 
 Push it and have each developer run `hive setup` again.
 
-No MCP server is registered for you. `hive detach` removes the guard. See [ADR 0005](docs/adr/0005-adapter-trust-boundaries.md) and the [hook capability matrix](docs/hook-capabilities.md).
+`hive detach` removes what `attach` added. See [ADR 0005](docs/adr/0005-adapter-trust-boundaries.md) and the [hook capability matrix](docs/hook-capabilities.md).
 
 ## More
 

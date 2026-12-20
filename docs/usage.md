@@ -47,6 +47,8 @@ Also `claim`, `approve`, `block`, `unblock` and `abandon`; see `hive run --help`
 
 ## Serve
 
+Agents do not need this section: `hive attach` registers `hive mcp`, which serves the same tools over stdio with your git identity, with no server to start and no token. Use `hive serve` for MCP over HTTP or for the mount.
+
 `hive serve` exposes the context repo over MCP on `127.0.0.1` only. The context repo needs a `project.md` (the seed does not create one) with the ticket prefix as `ticket_key` in its frontmatter (uppercase letters/digits starting with a letter, e.g. `HIVE`). Start the server from the app repo:
 
 ```sh
@@ -80,7 +82,7 @@ Never commit a real token to a repo.
 | `hive_new_ticket(title)` | Create the next `KEY-###` ticket. |
 | `hive_workflow(name, args?)` | Render a prompt from `workflow/<name>.md` in the context repo. |
 
-Workflow prompts are your own markdown files in `workflow/` of the context repo; the seed adds none.
+Workflow prompts are markdown files in `workflow/` of the context repo. `hive init` seeds `start`, `new`, `work` and `end` into an empty repo; edit them or add your own.
 
 ## Mount (experimental)
 
