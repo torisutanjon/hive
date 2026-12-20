@@ -326,8 +326,26 @@ fn conflicts(git: &Git, m: &Manifest) -> Result<Vec<String>, DomainError> {
     Ok(found)
 }
 
-/// (lines to append, conflicts) for the attach targets.
-fn excludes(app_root: &Path) -> Result<(Vec<String>, Vec<String>), DomainError> {
+/// Whether git tracks `rel` in the app repo.
+pub(crate) fn tracked(app_root: &Path, rel: &str) -> Result<bool, DomainError> {
+    let app = Git {
+        program: "git".into(),
+        root: app_root.into(),
+    };
+    let found = app.call(&["ls-files", "--error-unmatch", "--", rel])?;
+    Ok(found.status.success())
+}
+
+/// The hook configs `hive attach` writes.
+fn hook_rels() -> [&'static str; 2] {
+    [Adapter::Claude, Adapter::Codex].map(|a| attach::target(a).rel)
+}
+
+/// (lines to append, conflicts) for `rels`.
+pub(crate) fn excludes(
+    app_root: &Path,
+    rels: &[&str],
+) -> Result<(Vec<String>, Vec<String>), DomainError> {
     let app = Git {
         program: "git".into(),
         root: app_root.into(),
@@ -339,9 +357,8 @@ fn excludes(app_root: &Path) -> Result<(Vec<String>, Vec<String>), DomainError> 
         Err(_) => return Err(DomainError::Internal),
     };
     let (mut add, mut conflicts) = (Vec::new(), Vec::new());
-    for rel in [Adapter::Claude, Adapter::Codex].map(|a| attach::target(a).rel) {
-        let tracked = app.call(&["ls-files", "--error-unmatch", "--", rel])?;
-        if tracked.status.success() {
+    for &rel in rels {
+        if tracked(app_root, rel)? {
             conflicts.push(format!(
                 "{rel} is tracked; attach would change the tracked diff"
             ));
@@ -355,7 +372,7 @@ fn excludes(app_root: &Path) -> Result<(Vec<String>, Vec<String>), DomainError> 
     Ok((add, conflicts))
 }
 
-fn append_excludes(app_root: &Path, add: &[String]) -> Result<(), DomainError> {
+pub(crate) fn append_excludes(app_root: &Path, add: &[String]) -> Result<(), DomainError> {
     if add.is_empty() {
         return Ok(());
     }
@@ -420,7 +437,7 @@ pub fn setup(
             let (remote, branch) = (&m.context.remote, &m.context.branch);
             lines.push(printable(&format!("would clone {remote} ({branch})")));
             lines.push("trust: bundle unknown until cloned; approval will be asked".into());
-            let (add, conflicts) = excludes(&site.app_root)?;
+            let (add, conflicts) = excludes(&site.app_root, &hook_rels())?;
             lines.extend(agent_plan(&add, &conflicts));
             return Ok(lines);
         }
@@ -450,7 +467,7 @@ pub fn setup(
         ctx.refresh()?;
     }
     let bundle = inspect(&ctx)?;
-    let (add, conflicts) = excludes(&site.app_root)?;
+    let (add, conflicts) = excludes(&site.app_root, &hook_rels())?;
     if dry_run {
         lines.extend(show(m, &bundle));
         let matches =

@@ -926,7 +926,8 @@ fn attach_round_trip_byte_identical() {
             assert_eq!(snap(&path), before, "{at}");
 
             let out = ok(attach(&f, "detach", agent, &bin));
-            assert_eq!(out, format!("detached {agent}: {}\n", rel(agent)), "{at}");
+            let first = format!("detached {agent}: {}", rel(agent));
+            assert_eq!(out.lines().next(), Some(first.as_str()), "{at}");
             let restored = fs::read(&path).ok();
             assert_eq!(
                 restored.as_deref(),
@@ -1112,8 +1113,8 @@ fn user_guard_skips_claude() {
     );
     let out = ok(attach(&f, "attach", "claude", &bin));
     assert_eq!(
-        out,
-        "Claude: your own guard is active; Hive guard not added\n"
+        out.lines().next(),
+        Some("Claude: your own guard is active; Hive guard not added")
     );
     assert!(!target(&f, "claude").exists());
 }
@@ -1183,6 +1184,7 @@ fn detach_ignores_unscannable_codex_config() {
         let bin = fake_bin(&f, "provider", "codex-cli 0.178.0");
         ok(attach(&f, "attach", "codex", &bin));
         let config = f.app.join(".codex/config.toml");
+        fs::remove_file(&config).expect("drop the attached MCP entry");
         match case {
             "dangling" => std::os::unix::fs::symlink(f.app.join("gone"), &config).expect("symlink"),
             _ => fs::create_dir(&config).expect("mkdir"),
@@ -1612,6 +1614,130 @@ fn g3_mcp_stdio_serves_workflow_and_identity() {
     let who: serde_json::Value = serde_json::from_str(text(1)).expect("json");
     assert_eq!(who["name"], "Ann", "{who}");
     assert_eq!(who["email"], "ann@example.com", "{who}");
+}
+
+/// The files `hive attach` owns outright, per agent.
+const HARNESS: [&str; 12] = [
+    ".claude/skills/hive-start/SKILL.md",
+    ".claude/skills/hive-new/SKILL.md",
+    ".claude/skills/hive-work/SKILL.md",
+    ".claude/skills/hive-end/SKILL.md",
+    ".claude/agents/hands-careful.md",
+    ".claude/agents/hands-mechanical.md",
+    ".agents/skills/hive-start/SKILL.md",
+    ".agents/skills/hive-new/SKILL.md",
+    ".agents/skills/hive-work/SKILL.md",
+    ".agents/skills/hive-end/SKILL.md",
+    ".codex/agents/hands-careful.toml",
+    ".codex/agents/hands-mechanical.toml",
+];
+
+#[test]
+fn g4_attach_writes_the_agent_harness() {
+    let f = Fixture::new();
+    let bin = f.tmp.path().join("bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let git = Command::new("which")
+        .arg("git")
+        .output()
+        .expect("which git");
+    let git = PathBuf::from(String::from_utf8(git.stdout).expect("utf8").trim());
+    std::os::unix::fs::symlink(git, bin.join("git")).expect("symlink git");
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).expect("symlink sh");
+    fake_bin(&f, "bin/claude", "2.1.348 (Claude Code)");
+    fake_bin(&f, "bin/codex", "codex-cli 0.178.0");
+    let hive = |args: &[&str]| {
+        let mut command = f.command(args);
+        command
+            .env("PATH", &bin)
+            .env("HIVE_STATE_DIR", state(&f))
+            .env_remove("CLAUDE_BIN")
+            .env_remove("CODEX_BIN");
+        ok(run(command, ""))
+    };
+    let status = || f.git(&f.app, &["status", "--porcelain"]);
+    let foreign = f.app.join(".claude/agents/hands-careful.md");
+    let mcp = f.app.join(".mcp.json");
+    let toml = f.app.join(".codex/config.toml");
+    let mcp_text = "{\"mcpServers\":{\"other\":{\"command\":\"x\"}}}";
+    let toml_text = "model = \"m\"\n";
+    put(&foreign, "mine\n");
+    put(&mcp, mcp_text);
+    put(&toml, toml_text);
+
+    let out = hive(&["attach"]);
+    for want in [
+        "attached claude: ",
+        "attached codex: ",
+        "kept .claude/agents/hands-careful.md: not written by Hive",
+        "wrote .mcp.json",
+        "wrote .codex/config.toml",
+        "Codex: trust this project",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    for rel in HARNESS {
+        assert!(f.app.join(rel).is_file(), "{rel}: {out}");
+    }
+    assert_eq!(fs::read_to_string(&foreign).expect("read"), "mine\n");
+    let skill = fs::read_to_string(f.app.join(HARNESS[2])).expect("skill");
+    assert!(skill.starts_with("---\nname: hive-work\ndescription: \""));
+    assert!(skill.contains(r#"{"name": "work", "args": {"key": "<ticket key>"}}"#));
+    let servers: serde_json::Value =
+        serde_json::from_slice(&fs::read(&mcp).expect("read")).expect("json");
+    assert_eq!(servers["mcpServers"]["other"]["command"], "x");
+    let entry = &servers["mcpServers"]["hive"];
+    assert_eq!(entry["type"], "stdio", "{entry}");
+    assert_eq!(entry["args"][0], "mcp", "{entry}");
+    assert_eq!(entry["args"][4], f.context.to_str().expect("utf8"));
+    let config = fs::read_to_string(&toml).expect("read");
+    assert!(config.starts_with(toml_text), "{config}");
+    assert!(
+        config.contains("[mcp_servers.hive]\ncommand = \""),
+        "{config}"
+    );
+    assert!(!config.contains("hook dispatch"), "{config}");
+    assert_eq!(status(), "");
+
+    let owned: Vec<PathBuf> = HARNESS
+        .iter()
+        .map(|rel| f.app.join(rel))
+        .chain([mcp.clone(), toml.clone()])
+        .collect();
+    let snaps = || owned.iter().map(|p| snap(p)).collect::<Vec<_>>();
+    let before = snaps();
+    let out = hive(&["attach"]);
+    assert!(!out.contains("wrote "), "{out}");
+    assert_eq!(snaps(), before);
+
+    hive(&["detach"]);
+    assert_eq!(fs::read_to_string(&mcp).expect("read"), mcp_text);
+    assert_eq!(fs::read_to_string(&toml).expect("read"), toml_text);
+    assert_eq!(fs::read_to_string(&foreign).expect("read"), "mine\n");
+    for rel in HARNESS.iter().filter(|rel| !foreign.ends_with(rel)) {
+        assert!(!f.app.join(rel).exists(), "{rel}");
+    }
+    assert!(!f.app.join(".agents").exists());
+    assert_eq!(status(), "");
+
+    // A user edit made while attached survives; only Hive's entry goes.
+    hive(&["attach"]);
+    for (path, from, to) in [(&mcp, "\"x\"", "\"y\""), (&toml, "\"m\"", "\"n\"")] {
+        let text = fs::read_to_string(path).expect("read");
+        put(path, &text.replace(from, to));
+    }
+    hive(&["detach"]);
+    let kept = fs::read_to_string(&mcp).expect("read");
+    assert!(kept.contains("\"y\"") && !kept.contains("hive"), "{kept}");
+    let kept = fs::read_to_string(&toml).expect("read");
+    assert!(kept.contains("\"n\"") && !kept.contains("hive"), "{kept}");
+
+    // A tracked file is never written.
+    put(&mcp, mcp_text);
+    f.git(&f.app, &["add", "-f", ".mcp.json"]);
+    let out = hive(&["attach"]);
+    assert!(out.contains("skipped .mcp.json: tracked in git"), "{out}");
+    assert_eq!(fs::read_to_string(&mcp).expect("read"), mcp_text);
 }
 
 #[test]

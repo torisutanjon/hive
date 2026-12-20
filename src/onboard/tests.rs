@@ -156,7 +156,8 @@ fn g5_excludes_skip_tracked_and_present() {
     fs::create_dir_all(tmp.path().join(".git/info")).expect("info");
     fs::write(&file, "").expect("exclude");
 
-    let (add, conflicts) = excludes(tmp.path()).expect("excludes");
+    let rels = [".claude/settings.local.json", ".codex/hooks.json"];
+    let (add, conflicts) = excludes(tmp.path(), &rels).expect("excludes");
     assert_eq!(add, ["/.claude/settings.local.json"]);
     assert_eq!(
         conflicts,
@@ -168,7 +169,7 @@ fn g5_excludes_skip_tracked_and_present() {
     append_excludes(tmp.path(), &add).expect("append");
     let text = fs::read_to_string(&file).expect("read");
     assert_eq!(text, "mine\n/.claude/settings.local.json\n");
-    assert!(excludes(tmp.path()).expect("excludes").0.is_empty());
+    assert!(excludes(tmp.path(), &rels).expect("excludes").0.is_empty());
 }
 
 #[test]

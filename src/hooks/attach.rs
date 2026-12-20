@@ -1,4 +1,5 @@
 //! `hive attach|detach`: Hive's PreToolUse group in project provider config (HIVE-044).
+pub(crate) mod kit;
 mod splice;
 #[cfg(test)]
 mod tests;
@@ -153,7 +154,7 @@ pub(super) fn on_failure_block(a: Adapter, version: Option<&str>) -> bool {
             .is_some_and(|v| v >= MIN_FAIL_CLOSED)
 }
 
-pub(super) fn which(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+pub(crate) fn which(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path_env?)
         // Relative and empty entries resolve inside the repo, which could plant the binary.
         .filter(|dir| dir.is_absolute())

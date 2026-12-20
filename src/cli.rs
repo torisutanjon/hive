@@ -90,7 +90,7 @@ enum Command {
     /// Wire the Hive guard into an agent's project config
     Attach {
         #[arg(long, value_name = "claude-code|codex")]
-        agent: String,
+        agent: Option<String>,
     },
     /// Remove what attach added (every agent unless --agent)
     Detach {
@@ -221,7 +221,7 @@ pub fn run() -> ExitCode {
         Command::Hook(HookCommand::Dispatch { adapter, context }) => {
             return hook_dispatch(&adapter, context);
         }
-        Command::Attach { agent } => attach_cli(Some(agent.as_str()), Verb::Attach),
+        Command::Attach { agent } => attach_cli(agent.as_deref(), Verb::Attach),
         Command::Detach { agent } => attach_cli(agent.as_deref(), Verb::Detach),
         Command::Init {
             project_key,
@@ -583,22 +583,44 @@ fn hook_site(context: Option<PathBuf>) -> Result<hooks::Site, DomainError> {
     })
 }
 
-/// `hive attach|detach --agent claude-code|codex`, in the app repo. Detach without `--agent`
-/// covers every agent.
+/// `hive attach|detach [--agent claude-code|codex]`, in the app repo. Without `--agent`, attach
+/// covers every agent found and detach every agent.
 fn attach_cli(agent: Option<&str>, verb: Verb) -> Result<(), String> {
     let adapters = match agent {
         Some(agent) => vec![hooks::Adapter::parse(agent).map_err(|e| e.to_string())?],
+        None if verb == Verb::Attach => found_agents()?,
         None => vec![hooks::Adapter::Claude, hooks::Adapter::Codex],
     };
     let mut lines = Vec::new();
     for adapter in adapters {
-        lines.extend(attach::run(&attach_inputs(adapter)?, verb).map_err(text)?);
+        let inputs = attach_inputs(adapter)?;
+        lines.extend(attach::run(&inputs, verb).map_err(text)?);
+        lines.extend(attach::kit::run(&inputs, verb).map_err(text)?);
     }
     let mut stdout = std::io::stdout();
     lines
         .iter()
         .try_for_each(|line| writeln!(stdout, "{line}"))
         .map_err(|_| "cannot write to stdout".into())
+}
+
+/// Every agent whose binary is named by its `*_BIN` variable or found on PATH.
+fn found_agents() -> Result<Vec<hooks::Adapter>, String> {
+    let path_env = std::env::var_os("PATH");
+    let found: Vec<_> = [hooks::Adapter::Claude, hooks::Adapter::Codex]
+        .into_iter()
+        .filter(|a| {
+            let t = attach::target(*a);
+            std::env::var_os(t.bin_env).is_some_and(|v| !v.is_empty())
+                || attach::which(t.bin_name, path_env.as_deref()).is_some()
+        })
+        .collect();
+    if found.is_empty() {
+        return Err(
+            "no agent found on PATH (claude, codex); pass --agent claude-code|codex".into(),
+        );
+    }
+    Ok(found)
 }
 
 fn attach_inputs(adapter: hooks::Adapter) -> Result<AttachInputs, String> {
