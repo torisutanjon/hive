@@ -1848,6 +1848,56 @@ fn g4_attach_writes_the_agent_harness() {
     assert_eq!(fs::read_to_string(&mcp).expect("read"), mcp_text);
 }
 
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return find_file(&path, name);
+        }
+        (entry.file_name() == name).then_some(path)
+    })
+}
+
+#[test]
+fn attach_and_detach_keep_a_generated_file_edited_since_attach() {
+    let f = Fixture::new();
+    let bin = fake_bin(&f, "provider", "2.1.348 (Claude Code)");
+    ok(attach(&f, "attach", "claude", &bin));
+    let rel = ".claude/skills/hive-work/SKILL.md";
+    let skill = f.app.join(rel);
+    let generated = fs::read_to_string(&skill).expect("skill");
+    let edited = format!("{generated}my note\n");
+    put(&skill, &edited);
+
+    let kept = format!("kept {rel}: edited since attach");
+    for verb in ["attach", "detach", "attach"] {
+        let out = ok(attach(&f, verb, "claude", &bin));
+        assert!(out.contains(&kept), "{verb}: {out}");
+        assert_eq!(fs::read_to_string(&skill).expect("read"), edited, "{verb}");
+    }
+
+    // An unedited file from an older binary: its text differs, but it is the recorded one.
+    let older = generated.replace("Call the", "Run the");
+    put(&skill, &older);
+    let records = find_file(&state(&f), "files.attached.json").expect("records");
+    let text = fs::read_to_string(&records).expect("records");
+    let sha = |s: &str| {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(s)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    assert!(text.contains(&sha(&generated)), "{text}");
+    put(&records, &text.replace(&sha(&generated), &sha(&older)));
+    let out = ok(attach(&f, "attach", "claude", &bin));
+    assert!(out.contains(&format!("updated {rel}")), "{out}");
+    assert_eq!(fs::read_to_string(&skill).expect("read"), generated);
+    ok(attach(&f, "detach", "claude", &bin));
+    assert!(!skill.exists());
+    assert!(no_sidecar(&state(&f)));
+}
+
 #[test]
 fn g8_onboarding_without_node() {
     let f = Fixture::new();

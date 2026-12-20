@@ -76,7 +76,7 @@ The guard and the MCP entry record the absolute path of the `hive` binary. If th
 
 It also writes two hands agents, `hands-careful` and `hands-mechanical`, and a `hive` MCP server entry that runs `hive mcp`: no server to start, no token. Commits are authored with the app repo's git `user.name` and `user.email`.
 
-All of it stays local and git-excluded. A file tracked in git, or one Hive did not write, is left alone and reported. On Codex, trust the project so it loads `.codex/config.toml`.
+All of it stays local and git-excluded. A file tracked in git, one Hive did not write, or a generated file you edited since attach is left alone and reported. So is a Codex `config.toml` that already names a `hive` server or sets `mcp_servers` inline. On Codex, trust the project so it loads `.codex/config.toml`.
 
 The skills call the prompts in the context repo's `workflow/` folder, so editing a prompt there changes it for the whole team.
 

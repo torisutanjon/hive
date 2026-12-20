@@ -189,16 +189,38 @@ fn json_without(bytes: &[u8], entry: &str) -> Option<Vec<u8>> {
     Some(format!("{doc:#}\n").into_bytes())
 }
 
-fn foreign(a: Adapter, base: &[u8]) -> bool {
+pub(crate) fn foreign(a: Adapter, base: &[u8]) -> bool {
     match a {
         Adapter::Claude => serde_json::from_slice::<Value>(base)
             .is_ok_and(|doc| doc["mcpServers"].get("hive").is_some()),
-        // ponytail: an inline `mcp_servers = {hive=..}` table is not seen; a TOML parser if it ever bites
-        Adapter::Codex => {
-            let text = String::from_utf8_lossy(base);
-            text.contains("mcp_servers.hive") || text.contains("mcp_servers.\"hive\"")
-        }
+        Adapter::Codex => codex_foreign(&String::from_utf8_lossy(base)),
     }
+}
+
+/// True for an inline `mcp_servers=` or any spelling of a `hive` server: appending would break it.
+// ponytail: line scan, over-cautious inside multi-line strings; a TOML parser if that ever bites
+fn codex_foreign(text: &str) -> bool {
+    let names_hive = |key: &str, prefix: &str| {
+        key.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '=', ']']))
+    };
+    let mut in_servers = false;
+    text.lines().any(|line| {
+        let line: String = line
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
+            .collect();
+        if line.starts_with('#') {
+            return false;
+        }
+        if line.starts_with('[') {
+            in_servers = line.starts_with("[mcp_servers]");
+            return names_hive(line.trim_start_matches('['), "mcp_servers.hive");
+        }
+        line.starts_with("mcp_servers=")
+            || names_hive(&line, "mcp_servers.hive")
+            || (in_servers && names_hive(&line, "hive"))
+    })
 }
 
 /// `base` plus Hive's entry.
@@ -266,6 +288,34 @@ fn holds_mark(bytes: &[u8]) -> bool {
     String::from_utf8_lossy(bytes).contains(MARK)
 }
 
+/// The record of each whole file Hive wrote: `post_sha` is what detach and re-attach may replace.
+const FILES_RECORD: &str = "files";
+
+fn written(body: &[u8]) -> Sidecar {
+    Sidecar {
+        v: 1,
+        command: String::new(),
+        post_sha: sha256(body),
+        original_sha: None,
+        restorable: true,
+        created: vec![],
+        previous: None,
+    }
+}
+
+/// Unchanged since Hive wrote it, or exactly what this binary would write.
+fn ours(current: &[u8], body: &[u8], record: Option<&Sidecar>) -> bool {
+    current == body || record.is_some_and(|r| r.post_sha == sha256(current))
+}
+
+fn kept(rel: &str, current: &[u8], record: Option<&Sidecar>) -> String {
+    let why = match record.is_some() || holds_mark(current) {
+        true => "edited since attach",
+        false => "not written by Hive",
+    };
+    format!("kept {rel}: {why}")
+}
+
 /// Returns the lines to print.
 pub fn run(i: &AttachInputs, verb: Verb) -> Result<Vec<String>, DomainError> {
     match verb {
@@ -279,23 +329,27 @@ fn attach(i: &AttachInputs) -> Result<Vec<String>, DomainError> {
     let (add, _) = onboard::excludes(app, &local_files(i.adapter))?;
     onboard::append_excludes(app, &add)?;
     let mut lines = Vec::new();
+    let dir = agent_dir(i)?;
+    let records = read_records(&dir, FILES_RECORD)?;
     for (rel, body) in files(i.adapter) {
         if tracked(app, rel)? {
             lines.push(format!("skipped {rel}: tracked in git"));
             continue;
         }
         let (path, current) = read_target(app, rel)?;
-        let verb = match current.as_deref() {
-            None => "wrote",
-            Some(old) if old == body.as_bytes() => continue,
-            Some(old) if holds_mark(old) => "updated",
-            Some(_) => {
-                lines.push(format!("kept {rel}: not written by Hive"));
-                continue;
-            }
-        };
-        write_checked(&path, current.as_deref(), Some(body.as_bytes()), rel)?;
-        lines.push(format!("{verb} {rel}"));
+        let record = records.get(&record_key(&path));
+        if let Some(old) = current.as_deref()
+            && !ours(old, body.as_bytes(), record)
+        {
+            lines.push(kept(rel, old, record));
+            continue;
+        }
+        if current.as_deref() != Some(body.as_bytes()) {
+            write_checked(&path, current.as_deref(), Some(body.as_bytes()), rel)?;
+            let verb = current.map_or("wrote", |_| "updated");
+            lines.push(format!("{verb} {rel}"));
+        }
+        put_record(&dir, FILES_RECORD, &path, Some(written(body.as_bytes())))?;
     }
     lines.extend(attach_mcp(i)?);
     Ok(lines)
@@ -319,9 +373,11 @@ fn attach_mcp(i: &AttachInputs) -> Result<Vec<String>, DomainError> {
     let side = read_records(&dir, file)?.remove(&record_key(&path));
     let base = base(a, current.as_deref(), side.as_ref(), &dir, file)?;
     if base.as_deref().is_some_and(|b| foreign(a, b)) {
-        return Ok(vec![format!(
-            "kept {rel}: has a hive server Hive did not add"
-        )]);
+        let what = match a {
+            Adapter::Claude => "a hive server",
+            Adapter::Codex => "a hive server or an inline mcp_servers",
+        };
+        return Ok(vec![format!("kept {rel}: has {what} Hive did not add")]);
     }
     let new = with_entry(a, base.as_deref(), &entry)?;
     if current.as_ref() == Some(&new) {
@@ -359,7 +415,10 @@ fn record_file(a: Adapter) -> &'static str {
 fn detach(i: &AttachInputs) -> Result<Vec<String>, DomainError> {
     let app = &i.app_root;
     let mut lines = Vec::new();
-    for (rel, _) in files(i.adapter) {
+    let dir = agent_dir(i)?;
+    // Unreadable records only mean less is provably ours; detach still goes on.
+    let records = read_records(&dir, FILES_RECORD).unwrap_or_default();
+    for (rel, body) in files(i.adapter) {
         let (path, current) = match read_target(app, rel) {
             Ok(found) => found,
             Err(e) => {
@@ -370,8 +429,9 @@ fn detach(i: &AttachInputs) -> Result<Vec<String>, DomainError> {
         let Some(current) = current else {
             continue;
         };
-        if !holds_mark(&current) {
-            lines.push(format!("kept {rel}: not written by Hive"));
+        let record = records.get(&record_key(&path));
+        if !ours(&current, body.as_bytes(), record) {
+            lines.push(kept(rel, &current, record));
             continue;
         }
         if tracked(app, rel)? {
@@ -379,6 +439,9 @@ fn detach(i: &AttachInputs) -> Result<Vec<String>, DomainError> {
             continue;
         }
         write_checked(&path, Some(&current), None, rel)?;
+        if record.is_some() {
+            put_record(&dir, FILES_RECORD, &path, None)?;
+        }
         lines.push(format!("removed {rel}"));
     }
     let dirs = match i.adapter {
