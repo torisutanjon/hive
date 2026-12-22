@@ -162,47 +162,5 @@ fn readme_documents_the_npm_and_script_installs() {
     let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
         .expect("read README.md");
     assert!(readme.contains("npm install -g hive-shared-context"));
-    assert!(readme.contains("releases/latest/download/install.sh"));
-    assert!(readme.contains("sh install.sh --version vX.Y.Z"));
-    assert!(readme.contains("docs/releasing.md"));
-}
-
-#[test]
-fn set_version_stamps_all_three_files() {
-    const FILES: [&str; 3] = ["Cargo.toml", "Cargo.lock", "npm/package.json"];
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let tmp = tempfile::tempdir().expect("tempdir");
-    fs::create_dir(tmp.path().join("npm")).expect("mkdir");
-    for file in FILES {
-        fs::copy(root.join(file), tmp.path().join(file)).expect("copy");
-    }
-    let read =
-        || FILES.map(|file| fs::read_to_string(tmp.path().join(file)).expect("read staged file"));
-    let stamp = |version: &str| {
-        Command::new("/bin/sh")
-            .arg(root.join(".github/scripts/set-version.sh"))
-            .arg(version)
-            .current_dir(tmp.path())
-            .output()
-            .expect("sh")
-    };
-    let before = read();
-
-    for bad in ["1.2", "1.2.3-x", "1.2.3\nx"] {
-        assert!(!stamp(bad).status.success(), "{bad:?}");
-        assert_eq!(read(), before, "{bad:?}");
-    }
-
-    ok(stamp("9.8.7"));
-    for (old, new) in before.iter().zip(read()) {
-        assert_eq!(old.lines().count(), new.lines().count());
-        let changed: Vec<&str> = old
-            .lines()
-            .zip(new.lines())
-            .filter(|(a, b)| a != b)
-            .map(|(_, b)| b)
-            .collect();
-        assert_eq!(changed.len(), 1, "{changed:?}");
-        assert!(changed[0].contains("9.8.7"), "{changed:?}");
-    }
+    assert!(readme.contains("sh install.sh --version v1.0.0"));
 }

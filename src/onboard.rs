@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::commands;
 use crate::config::{self, Manifest};
 use crate::context::{bundle_digest, bundle_snapshot};
-use crate::domain::{DomainError, context, sha256};
+use crate::domain::{DomainError, context};
 use crate::hooks::{self, Adapter, Builtin, Mode, attach};
 use crate::security::{self, Receipt};
 use crate::storage::{self, ContextRepo, Git};
@@ -75,39 +75,6 @@ pub(crate) const SEED: [(&str, &[u8]); 18] = [
     ),
 ];
 
-/// SHA-256 of every earlier shipped `work.md` and `end.md`. `init` replaces an exact match.
-/// Changing either prompt means adding the hash it replaces.
-const OLD_PROMPTS: [(&str, &str); 7] = [
-    (
-        "workflow/work.md",
-        "f183131588d548864c6b20dfbd4d71d3bd1b3ea8614377e357e26c41818f8de1",
-    ),
-    (
-        "workflow/work.md",
-        "f6e564d55f0bbe46344256e499c2deb4f5bff4014e8a03a97f759e0b68dad2de",
-    ),
-    (
-        "workflow/work.md",
-        "d58e186c086e50c42fa1cad5b1a13cb253c4077f7d14b5de7e879e5327b4f9c5",
-    ),
-    (
-        "workflow/work.md",
-        "676c748922f43a7e40ae429e1b9afcfe44ae7ca7b36109f0eb6f854fb538983e",
-    ),
-    (
-        "workflow/work.md",
-        "d0dff4b0dfdcdc3805670c7ed418b2c5051a87bd3e3173300ce76fe88bc6496e",
-    ),
-    (
-        "workflow/end.md",
-        "b8f63daa703534cbc398111dc80739c4bee40597923e39b9c965c31c53f46e7f",
-    ),
-    (
-        "workflow/end.md",
-        "d292629c274736ad043ff2b48e13cf02a929e910d1f1ccf064645ac142c1bb41",
-    ),
-];
-
 pub struct InitArgs {
     pub project_key: String,
     pub context_remote: String,
@@ -152,8 +119,7 @@ fn manifest_text(id: &str, a: &InitArgs) -> String {
 }
 
 /// Lines to print. The manifest is written last, so a failed clone or push leaves none.
-/// A re-run with the same settings keeps the manifest, adds missing team files and updates
-/// unmodified shipped prompts.
+/// A re-run with the same settings keeps the manifest and adds missing team files.
 pub fn init(
     app_root: &Path,
     ctx_override: Option<&Path>,
@@ -228,26 +194,7 @@ fn existing_id(app_root: &Path, a: &InitArgs) -> Result<String, DomainError> {
     Ok(m.project_id)
 }
 
-/// What `seed` does with one file: `None` leaves it alone.
-fn verb(target: &Path, path: &str, bytes: &[u8]) -> Result<Option<&'static str>, DomainError> {
-    if target.symlink_metadata().is_err() {
-        return Ok(Some("added"));
-    }
-    if !OLD_PROMPTS.iter().any(|(old, _)| *old == path) {
-        return Ok(None);
-    }
-    let current = fs::read(target).map_err(|_| DomainError::Internal)?;
-    if current == bytes {
-        return Ok(None);
-    }
-    if OLD_PROMPTS.contains(&(path, sha256(&current).as_str())) {
-        return Ok(Some("updated"));
-    }
-    Ok(Some("kept customized"))
-}
-
-/// Seeds an empty remote; otherwise adds the missing team files and updates unmodified shipped
-/// prompts, naming the customized ones it keeps. One commit, pushed.
+/// Seeds an empty remote; otherwise adds the missing team files. One commit, pushed.
 fn seed(repo: &Git, ctx: &Path, branch: &str) -> Result<Vec<String>, DomainError> {
     let head = format!("refs/heads/{branch}");
     // An unborn HEAD does not mean an empty remote: its default branch may just be missing.
@@ -262,43 +209,34 @@ fn seed(repo: &Git, ctx: &Path, branch: &str) -> Result<Vec<String>, DomainError
     let team = |path: &str| {
         path.starts_with("workflow/") || path.ends_with("/README.md") || path == "hooks/policy.yaml"
     };
-    let (mut lines, mut kept) = (Vec::new(), Vec::new());
-    let mut updated = false;
+    let mut lines = Vec::new();
     for (path, bytes) in SEED.into_iter().filter(|(path, _)| empty || team(path)) {
         // Refuses a path that a symlink takes out of the repo or into .git.
         let (target, rel) = storage::resolve_for_write(ctx, Path::new(path))?;
-        let Some(verb) = verb(&target, path, bytes)? else {
-            continue;
-        };
-        if verb == "kept customized" {
-            kept.push(format!("{verb} {path}"));
+        if target.symlink_metadata().is_ok() {
             continue;
         }
-        updated |= verb == "updated";
         let dir = target.parent().ok_or(DomainError::Internal)?;
         fs::create_dir_all(dir)
             .and_then(|()| fs::write(&target, bytes))
             .map_err(|_| DomainError::Internal)?;
         let rel = rel.to_str().ok_or(DomainError::Internal)?;
         repo.output(&["add", "--", rel])?;
-        lines.push(format!("{verb} {path}"));
+        lines.push(format!("added {path}"));
     }
     if lines.is_empty() {
-        lines.push("context repo already has the team files".into());
-        lines.append(&mut kept);
-        return Ok(lines);
+        return Ok(vec!["context repo already has the team files".into()]);
     }
-    let message = match (empty, updated) {
-        (true, _) => "hive init: seed context bundle",
-        (false, true) => "hive init: update team files",
-        (false, false) => "hive init: add missing team files",
+    let message = if empty {
+        "hive init: seed context bundle"
+    } else {
+        "hive init: add missing team files"
     };
     repo.output(&["commit", "-q", "-m", message])?;
     repo.output(&["push", "-q", "origin", &format!("HEAD:{head}")])?;
     if empty {
         return Ok(vec!["seeded the context repo".into()]);
     }
-    lines.append(&mut kept);
     lines.push("next: each developer runs hive setup again (the bundle changed)".into());
     Ok(lines)
 }

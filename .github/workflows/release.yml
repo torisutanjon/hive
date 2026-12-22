@@ -2,122 +2,44 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    tags: ["v*"]
 
-permissions: {}
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
-  plan:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.v.outputs.version }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 26.x
-          package-manager-cache: false
-      - id: v
-        run: >-
-          npx --yes
-          --package semantic-release@25.0.9
-          --package @semantic-release/commit-analyzer@13.0.1
-          --package @semantic-release/exec@7.1.0
-          semantic-release --dry-run --repository-url "file://$GITHUB_WORKSPACE"
-
-  build:
-    needs: plan
-    if: needs.plan.outputs.version != ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: rustup toolchain install 1.89 --profile minimal && rustup target add x86_64-unknown-linux-musl
-      - run: sh .github/scripts/set-version.sh "$VERSION"
-      - run: cargo test --locked
-      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
-      - run: |
-          mkdir -p "out/v$VERSION"
-          cp target/x86_64-unknown-linux-musl/release/hive "out/v$VERSION/hive-x86_64-unknown-linux-musl"
-          cp install.sh "out/v$VERSION/"
-          cd "out/v$VERSION" && sha256sum hive-x86_64-unknown-linux-musl > SHA256SUMS
-      - run: sh .github/scripts/smoke.sh "v$VERSION"
-        env:
-          PATH: /usr/bin:/bin
-          HIVE_RELEASE_BASE: file://${{ github.workspace }}/out
-      - run: |
-          install -m 755 target/x86_64-unknown-linux-musl/release/hive npm/hive
-          npm pack ./npm --pack-destination out
-      - run: |
-          npm install -g --prefix "$RUNNER_TEMP/n" "./out/hive-shared-context-$VERSION.tgz"
-          [ "$("$RUNNER_TEMP/n/bin/hive" --version)" = "hive $VERSION" ]
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release
-          path: out/
-          retention-days: 30
-          if-no-files-found: error
-
-  release:
-    needs: [plan, build]
-    if: needs.plan.outputs.version != ''
+  musl:
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
       attestations: write
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-      GH_REPO: ${{ github.repository }}
-      GH_TOKEN: ${{ github.token }}
-    defaults:
-      run:
-        shell: bash
     steps:
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - uses: actions/checkout@v5
         with:
-          node-version: 26.x
-          package-manager-cache: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release
-          path: out
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
-        with:
-          subject-path: out/v${{ needs.plan.outputs.version }}/hive-x86_64-unknown-linux-musl
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup toolchain install 1.89 --profile minimal && rustup target add x86_64-unknown-linux-musl
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
       - run: |
-          tag="v$VERSION"
-          if sha=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha 2>/dev/null); then
-            [ "$sha" = "$GITHUB_SHA" ] || { echo "tag $tag points at another commit" >&2; exit 1; }
-          fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release download "$tag" -p SHA256SUMS -O - | cmp - "out/$tag/SHA256SUMS"
-            gh release upload "$tag" "out/$tag"/* --clobber
-            gh release edit "$tag" --draft=false --target "$GITHUB_SHA"
-          else
-            gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes "out/$tag"/*
-          fi
+          mkdir -p dist && cp target/x86_64-unknown-linux-musl/release/hive dist/hive-x86_64-unknown-linux-musl
+          cp install.sh dist/ && cd dist && sha256sum hive-x86_64-unknown-linux-musl > SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/hive-x86_64-unknown-linux-musl
       - run: |
-          tgz="out/hive-shared-context-$VERSION.tgz"
-          published=$(npm view "hive-shared-context@$VERSION" dist.integrity 2>/dev/null || :)
-          if [ -z "$published" ]; then
-            npm publish "./$tgz" --access public
-            exit 0
-          fi
-          built="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
-          [ "$published" = "$built" ] || { echo "npm already has a different $VERSION" >&2; exit 1; }
+          case "$GITHUB_REF_NAME" in *-*) set -- --prerelease ;; *) set -- ;; esac
+          gh release create "$GITHUB_REF_NAME" "$@" --verify-tag --title "$GITHUB_REF_NAME" dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+  smoke:
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: sh .github/scripts/smoke.sh "$GITHUB_REF_NAME"
+        env:
+          PATH: /usr/bin:/bin

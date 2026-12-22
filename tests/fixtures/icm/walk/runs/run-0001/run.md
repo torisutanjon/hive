@@ -4,7 +4,7 @@ project_id: 8caa9d62-963a-4d9b-8f13-16b7f10c7b80
 ticket: WALK-055
 workflow: standard
 current_stage: 03-test
-bundle_digest: 71ef962815ea70d82990bb6b1effebd7d1310080fae53881b954a64a44af6709
+bundle_digest: ea889562a94433923adcc291837986e1ea28ca7f538a992089354ace337639b1
 status: active
 ---
 Fixture run written by hand; Hive never created or advanced it.
