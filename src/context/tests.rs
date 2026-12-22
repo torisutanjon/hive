@@ -697,7 +697,7 @@ fn active_run_refuses() {
             WALK_ID,
             "WALK-055",
             "runs/run-0001/run.md",
-            "bundle_digest: 7",
+            "bundle_digest: e",
             "bundle_digest: Z",
             "invalid bundle_digest",
         ),
@@ -811,23 +811,4 @@ fn mig_g1_readme_is_not_a_record() {
     let (dir, repo) = fixture("valid");
     std::fs::write(dir.path().join("tickets/README.md"), "# Tickets\n").unwrap();
     assert!(validate(&repo).is_ok());
-}
-
-#[test] // HIVE-047 G1
-fn seed_prompts_report_plan_and_claim_and_end_saves_unasked() {
-    let work = include_str!("../../seed/workflow/work.md");
-    let end = include_str!("../../seed/workflow/end.md");
-    for want in [
-        "Report the plan",
-        "Task A",
-        "Tell the developer the claim succeeded",
-        "At 75% or more, proceed",
-        "wait for approval",
-    ] {
-        assert!(work.contains(want), "work: {want}");
-    }
-    assert!(work.find("Report the plan") < work.find("Failing test first"));
-    assert!(!end.contains("explicit yes"));
-    assert!(!end.contains("on approval"));
-    assert!(end.contains("do not ask"));
 }

@@ -21,12 +21,10 @@ npm install -g hive-shared-context
 Without Node, download `install.sh`, read it, then run it:
 
 ```sh
-curl -fsSLO https://github.com/torisutanjon/hive/releases/latest/download/install.sh
+curl -fsSLO https://github.com/torisutanjon/hive/releases/download/v1.0.0/install.sh
 less install.sh
-sh install.sh --version vX.Y.Z
+sh install.sh --version v1.0.0
 ```
-
-Replace `vX.Y.Z` with a tag from the [releases page](https://github.com/torisutanjon/hive/releases).
 
 Never pipe `curl` into `sh`: in some shells that silently installs nothing.
 
@@ -43,7 +41,7 @@ hive init --project-key <KEY> --context-remote git@github.com:your-org/your-cont
 git add .hive/project.yaml && git commit -m "add Hive project manifest"
 ```
 
-`hive init` seeds an empty context repo with the team prompts (`workflow/`) and the hands policy (`hooks/policy.yaml`). In a repo that already has content, it only adds the `workflow/` prompts and `hooks/policy.yaml` that are missing, in one commit. It also updates `workflow/work.md` and `workflow/end.md` when they are unchanged from a version Hive shipped; a customized one is left as is and named `kept customized <path>` in the output (copy the new text from the Hive repo's `seed/workflow/` by hand if wanted). An existing team: the maintainer re-runs `hive init` with the same arguments (the manifest is kept), then each developer runs `hive setup` again because the bundle changed.
+`hive init` seeds an empty context repo with the team prompts (`workflow/`) and the hands policy (`hooks/policy.yaml`). In a repo that already has content, it only adds the `workflow/` prompts and `hooks/policy.yaml` that are missing, in one commit, and never changes an existing file. An existing team: the maintainer re-runs `hive init` with the same arguments (the manifest is kept), then each developer runs `hive setup` again because the bundle changed.
 
 Contributor: in a clone of the app repo:
 
@@ -122,7 +120,7 @@ Push it and have each developer run `hive setup` again.
 
 ## Development
 
-Rust 1.89 is pinned in `rust-toolchain.toml`. Merging to `main` releases; see [Releasing](docs/releasing.md).
+Rust 1.89 is pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo fmt --all -- --check
