@@ -1,5 +1,5 @@
 #!/bin/sh
-# Smoke-test a published Hive release: sh smoke.sh vX.Y.Z
+# Smoke-test a Hive release: sh smoke.sh vX.Y.Z (HIVE_RELEASE_BASE may be a file:// URL)
 # Env: HIVE_RELEASE_BASE (default https://github.com/torisutanjon/hive/releases/download), SMOKE_PORT (default 47100)
 set -eu
 exec </dev/null
@@ -34,7 +34,7 @@ for f in hive-x86_64-unknown-linux-musl SHA256SUMS install.sh; do
 done
 (cd "$T/rel" && sha256sum -c SHA256SUMS >/dev/null 2>&1) || die "checksum mismatch"
 HIVE_BIN_DIR="$T/bin" HIVE_RELEASE_BASE="$base" sh "$T/rel/install.sh" --version "$version" >/dev/null 2>&1 || die "install failed"
-"$T/bin/hive" --version 2>/dev/null | grep -q '^hive ' || die "installed binary does not run"
+[ "$("$T/bin/hive" --version 2>/dev/null)" = "hive ${version#v}" ] || die "wrong version"
 
 {
     git init -q "$T/ctx" &&
