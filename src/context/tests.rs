@@ -697,7 +697,7 @@ fn active_run_refuses() {
             WALK_ID,
             "WALK-055",
             "runs/run-0001/run.md",
-            "bundle_digest: e",
+            "bundle_digest: 7",
             "bundle_digest: Z",
             "invalid bundle_digest",
         ),
