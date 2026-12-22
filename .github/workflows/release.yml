@@ -102,13 +102,22 @@ jobs:
           subject-path: out/v${{ needs.plan.outputs.version }}/hive-x86_64-unknown-linux-musl
       - run: |
           tag="v$VERSION"
+          if sha=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha 2>/dev/null); then
+            [ "$sha" = "$GITHUB_SHA" ] || { echo "tag $tag points at another commit" >&2; exit 1; }
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release download "$tag" -p SHA256SUMS -O - | cmp - "out/$tag/SHA256SUMS"
             gh release upload "$tag" "out/$tag"/* --clobber
-            gh release edit "$tag" --draft=false
+            gh release edit "$tag" --draft=false --target "$GITHUB_SHA"
           else
             gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes "out/$tag"/*
           fi
       - run: |
-          published=$(npm view "hive-shared-context@$VERSION" version 2>/dev/null || :)
-          [ "$published" = "$VERSION" ] || npm publish "./out/hive-shared-context-$VERSION.tgz" --access public
+          tgz="out/hive-shared-context-$VERSION.tgz"
+          published=$(npm view "hive-shared-context@$VERSION" dist.integrity 2>/dev/null || :)
+          if [ -z "$published" ]; then
+            npm publish "./$tgz" --access public
+            exit 0
+          fi
+          built="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
+          [ "$published" = "$built" ] || { echo "npm already has a different $VERSION" >&2; exit 1; }
