@@ -162,7 +162,9 @@ fn readme_documents_the_npm_and_script_installs() {
     let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
         .expect("read README.md");
     assert!(readme.contains("npm install -g hive-shared-context"));
-    assert!(readme.contains("sh install.sh --version v1.0.0"));
+    assert!(readme.contains("releases/latest/download/install.sh"));
+    assert!(readme.contains("sh install.sh --version vX.Y.Z"));
+    assert!(readme.contains("docs/releasing.md"));
 }
 
 #[test]
