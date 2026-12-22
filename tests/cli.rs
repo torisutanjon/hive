@@ -2347,3 +2347,39 @@ fn claim_writes_nothing_when_the_holder_changed_at_the_prompt() {
     assert!(seen.contains("the run holder changed"), "{seen}");
     assert_eq!(team.origin(&["rev-parse", "main"]), tip);
 }
+
+#[test]
+fn init_updates_shipped_prompts_and_keeps_customized_ones() {
+    let old_work = include_str!("fixtures/prompts/work-1.0.0.md");
+    let old_end = include_str!("fixtures/prompts/end-1.0.0.md");
+    let new_work = include_str!("../seed/workflow/work.md").trim_end();
+    let new_end = include_str!("../seed/workflow/end.md").trim_end();
+    let published = |end: &str| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.context.join("workflow")).expect("mkdir");
+        fs::write(f.context.join("workflow/work.md"), old_work).expect("work");
+        fs::write(f.context.join("workflow/end.md"), end).expect("end");
+        commit_context(&f);
+        let (remote, bare) = new_remote(&f, Some("main"));
+        (f, remote, bare)
+    };
+
+    let (f, remote, bare) = published(old_end);
+    let out = ok(init_at(&f, remote, "main").0);
+    assert!(out.contains("updated workflow/work.md"), "{out}");
+    assert!(out.contains("updated workflow/end.md"), "{out}");
+    assert_eq!(f.git(&bare, &["show", "main:workflow/work.md"]), new_work);
+    assert_eq!(f.git(&bare, &["show", "main:workflow/end.md"]), new_end);
+
+    let (f, remote, bare) = published("ours\n");
+    let out = ok(init_at(&f, remote, "main").0);
+    assert!(out.contains("updated workflow/work.md"), "{out}");
+    assert!(out.contains("kept customized workflow/end.md"), "{out}");
+    assert_eq!(f.git(&bare, &["show", "main:workflow/end.md"]), "ours");
+
+    let head = f.git(&bare, &["rev-parse", "main"]);
+    let out = ok(init_at(&f, remote, "main").0);
+    assert!(!out.contains("updated "), "{out}");
+    assert!(out.contains("kept customized workflow/end.md"), "{out}");
+    assert_eq!(f.git(&bare, &["rev-parse", "main"]), head);
+}
