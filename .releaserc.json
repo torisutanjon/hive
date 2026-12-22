@@ -1,0 +1,18 @@
+{
+  "branches": ["main"],
+  "plugins": [
+    [
+      "@semantic-release/commit-analyzer",
+      {
+        "releaseRules": [
+          { "type": "perf", "release": false },
+          { "revert": true, "release": false },
+          { "type": "fix", "release": "patch" },
+          { "type": "feat", "release": "minor" },
+          { "breaking": true, "release": "major" }
+        ]
+      }
+    ],
+    ["@semantic-release/exec", { "verifyReleaseCmd": "echo \"version=${nextRelease.version}\" >> \"$GITHUB_OUTPUT\"" }]
+  ]
+}

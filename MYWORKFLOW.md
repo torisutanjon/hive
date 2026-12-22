@@ -42,6 +42,6 @@ Full list: `AGENTS.md`, section Security. In short:
 - The brain plans, reads and verifies. It never edits.
 - Hands do the edits: careful hands for designed changes, mechanical hands for renames and commands.
 - Never `git push`, `git pull` or `git fetch`.
-- Commits read `HIVE-###: desc`, with no attribution lines.
+- Commits read `feat: HIVE-### - desc` or `fix: HIVE-### - desc`, with no attribution lines.
 - Every change has a ticket.
 - Ticket status lives in the vault ticket note.
