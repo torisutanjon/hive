@@ -21,10 +21,12 @@ npm install -g hive-shared-context
 Without Node, download `install.sh`, read it, then run it:
 
 ```sh
-curl -fsSLO https://github.com/torisutanjon/hive/releases/download/v1.0.0/install.sh
+curl -fsSLO https://github.com/torisutanjon/hive/releases/latest/download/install.sh
 less install.sh
-sh install.sh --version v1.0.0
+sh install.sh --version vX.Y.Z
 ```
+
+Replace `vX.Y.Z` with a tag from the [releases page](https://github.com/torisutanjon/hive/releases).
 
 Never pipe `curl` into `sh`: in some shells that silently installs nothing.
 
@@ -120,7 +122,7 @@ Push it and have each developer run `hive setup` again.
 
 ## Development
 
-Rust 1.89 is pinned in `rust-toolchain.toml`.
+Rust 1.89 is pinned in `rust-toolchain.toml`. Merging to `main` releases; see [Releasing](docs/releasing.md).
 
 ```sh
 cargo fmt --all -- --check
