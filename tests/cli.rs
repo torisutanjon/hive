@@ -1798,17 +1798,23 @@ fn g3_mcp_stdio_serves_workflow_and_identity() {
 }
 
 /// The files `hive attach` owns outright, per agent.
-const HARNESS: [&str; 12] = [
+const HARNESS: [&str; 18] = [
     ".claude/skills/hive-start/SKILL.md",
     ".claude/skills/hive-new/SKILL.md",
     ".claude/skills/hive-work/SKILL.md",
     ".claude/skills/hive-end/SKILL.md",
+    ".claude/skills/hive-init/SKILL.md",
+    ".claude/skills/hive-qa/SKILL.md",
+    ".claude/skills/hive-release/SKILL.md",
     ".claude/agents/hands-careful.md",
     ".claude/agents/hands-mechanical.md",
     ".agents/skills/hive-start/SKILL.md",
     ".agents/skills/hive-new/SKILL.md",
     ".agents/skills/hive-work/SKILL.md",
     ".agents/skills/hive-end/SKILL.md",
+    ".agents/skills/hive-init/SKILL.md",
+    ".agents/skills/hive-qa/SKILL.md",
+    ".agents/skills/hive-release/SKILL.md",
     ".codex/agents/hands-careful.toml",
     ".codex/agents/hands-mechanical.toml",
 ];
@@ -1864,6 +1870,17 @@ fn g4_attach_writes_the_agent_harness() {
     let skill = fs::read_to_string(f.app.join(HARNESS[2])).expect("skill");
     assert!(skill.starts_with("---\nname: hive-work\ndescription: \""));
     assert!(skill.contains(r#"{"name": "work", "args": {"key": "<ticket key>"}}"#));
+    for (name, call) in [
+        ("init", r#"{"name": "init"}"#),
+        ("qa", r#"{"name": "qa", "args": {"key": "<ticket key>"}}"#),
+        ("release", r#"{"name": "release"}"#),
+    ] {
+        for root in [".claude", ".agents"] {
+            let rel = format!("{root}/skills/hive-{name}/SKILL.md");
+            let skill = fs::read_to_string(f.app.join(&rel)).expect("skill");
+            assert!(skill.contains(call), "{rel}: {skill}");
+        }
+    }
     let servers: serde_json::Value =
         serde_json::from_slice(&fs::read(&mcp).expect("read")).expect("json");
     assert_eq!(servers["mcpServers"]["other"]["command"], "x");
@@ -1899,6 +1916,7 @@ fn g4_attach_writes_the_agent_harness() {
         assert!(!f.app.join(rel).exists(), "{rel}");
     }
     assert!(!f.app.join(".agents").exists());
+    assert!(!f.app.join(".claude/skills").exists());
     assert_eq!(status(), "");
 
     // A user edit made while attached survives; only Hive's entry goes.
@@ -1968,6 +1986,26 @@ fn attach_and_detach_keep_a_generated_file_edited_since_attach() {
     assert_eq!(fs::read_to_string(&skill).expect("read"), generated);
     ok(attach(&f, "detach", "claude", &bin));
     assert!(!skill.exists());
+    assert!(no_sidecar(&state(&f)));
+}
+
+#[test]
+fn reattach_adds_new_skills_and_detach_removes_them() {
+    let f = Fixture::new();
+    let bin = fake_bin(&f, "provider", "2.1.348 (Claude Code)");
+    ok(attach(&f, "attach", "claude", &bin));
+    let dirs = ["init", "qa", "release"].map(|n| format!(".claude/skills/hive-{n}"));
+    for dir in &dirs {
+        fs::remove_dir_all(f.app.join(dir)).expect("remove");
+    }
+    let out = ok(attach(&f, "attach", "claude", &bin));
+    for dir in &dirs {
+        assert!(out.contains(&format!("wrote {dir}/SKILL.md")), "{out}");
+    }
+    ok(attach(&f, "detach", "claude", &bin));
+    for dir in &dirs {
+        assert!(!f.app.join(dir).exists(), "{dir}");
+    }
     assert!(no_sidecar(&state(&f)));
 }
 
@@ -2046,10 +2084,16 @@ fn g8_onboarding_without_node() {
             workflow("new", serde_json::json!({"title": "First ticket"})),
             workflow("work", serde_json::json!({"key": "APP-1"})),
             workflow("end", serde_json::json!({})),
+            workflow("init", serde_json::json!({})),
+            workflow("qa", serde_json::json!({"key": "APP-1"})),
+            workflow("release", serde_json::json!({})),
         ],
     );
     // What each rendered prompt must hold; "" means any non-empty text.
-    for (result, want) in results.iter().zip(["", "First ticket", "APP-1", ""]) {
+    for (result, want) in results
+        .iter()
+        .zip(["", "First ticket", "APP-1", "", "", "APP-1", ""])
+    {
         assert_ne!(result["isError"], true, "{result}");
         let text = result["content"][0]["text"].as_str().expect("text");
         assert!(!text.is_empty() && text.contains(want), "{want}: {result}");

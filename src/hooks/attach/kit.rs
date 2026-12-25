@@ -29,7 +29,7 @@ const HANDS: [(&str, &str); 2] = [
     ),
 ];
 /// name, description, call
-const SKILLS: [(&str, &str, &str); 4] = [
+const SKILLS: [(&str, &str, &str); 7] = [
     (
         "start",
         "Start a Hive session: list the shared tickets and recap the last session.",
@@ -50,37 +50,64 @@ const SKILLS: [(&str, &str, &str); 4] = [
         "End a Hive session: draft and save today's session note.",
         r#"{"name": "end"}"#,
     ),
+    (
+        "init",
+        "Register an app repo with the shared Hive context and verify it.",
+        r#"{"name": "init"}"#,
+    ),
+    (
+        "qa",
+        "Fix a QA round on one Hive ticket.",
+        r#"{"name": "qa", "args": {"key": "<ticket key>"}}"#,
+    ),
+    (
+        "release",
+        "Prepare a release by the project's policy. Never pushes.",
+        r#"{"name": "release"}"#,
+    ),
 ];
-const CLAUDE_FILES: [&str; 6] = [
+const CLAUDE_FILES: [&str; 9] = [
     ".claude/skills/hive-start/SKILL.md",
     ".claude/skills/hive-new/SKILL.md",
     ".claude/skills/hive-work/SKILL.md",
     ".claude/skills/hive-end/SKILL.md",
+    ".claude/skills/hive-init/SKILL.md",
+    ".claude/skills/hive-qa/SKILL.md",
+    ".claude/skills/hive-release/SKILL.md",
     ".claude/agents/hands-careful.md",
     ".claude/agents/hands-mechanical.md",
 ];
-const CODEX_FILES: [&str; 6] = [
+const CODEX_FILES: [&str; 9] = [
     ".agents/skills/hive-start/SKILL.md",
     ".agents/skills/hive-new/SKILL.md",
     ".agents/skills/hive-work/SKILL.md",
     ".agents/skills/hive-end/SKILL.md",
+    ".agents/skills/hive-init/SKILL.md",
+    ".agents/skills/hive-qa/SKILL.md",
+    ".agents/skills/hive-release/SKILL.md",
     ".codex/agents/hands-careful.toml",
     ".codex/agents/hands-mechanical.toml",
 ];
 /// Removed only if empty, deepest first.
-const CLAUDE_DIRS: [&str; 6] = [
+const CLAUDE_DIRS: [&str; 9] = [
     ".claude/skills/hive-start",
     ".claude/skills/hive-new",
     ".claude/skills/hive-work",
     ".claude/skills/hive-end",
+    ".claude/skills/hive-init",
+    ".claude/skills/hive-qa",
+    ".claude/skills/hive-release",
     ".claude/skills",
     ".claude/agents",
 ];
-const CODEX_DIRS: [&str; 7] = [
+const CODEX_DIRS: [&str; 10] = [
     ".agents/skills/hive-start",
     ".agents/skills/hive-new",
     ".agents/skills/hive-work",
     ".agents/skills/hive-end",
+    ".agents/skills/hive-init",
+    ".agents/skills/hive-qa",
+    ".agents/skills/hive-release",
     ".agents/skills",
     ".agents",
     ".codex/agents",
