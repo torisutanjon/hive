@@ -147,6 +147,11 @@ fn seed_init_qa_release_state_their_rules() {
     assert!(release.contains("policy/PROJECT.md"));
     assert!(release.contains("Never push"));
     assert!(!release.contains("git push"));
+    let switch = release.find("git switch").expect("release: git switch");
+    let pick = release
+        .find("git cherry-pick -x")
+        .expect("release: git cherry-pick -x");
+    assert!(switch < pick);
 }
 
 #[test] // HIVE-026 ticket-level red test (goal 1)

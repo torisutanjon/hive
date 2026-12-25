@@ -85,7 +85,7 @@ pub(crate) const SEED: [(&str, &[u8]); 21] = [
 ];
 
 /// SHA-256 of every earlier shipped prompt that `init` may replace, by exact match.
-/// Changing either prompt means adding the hash it replaces.
+/// Changing a shipped prompt means adding the hash it replaces.
 const OLD_PROMPTS: [(&str, &str); 7] = [
     (
         "workflow/work.md",
