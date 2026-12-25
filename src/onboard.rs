@@ -12,7 +12,7 @@ use crate::hooks::{self, Adapter, Builtin, Mode, attach};
 use crate::security::{self, Receipt};
 use crate::storage::{self, ContextRepo, Git};
 
-pub(crate) const SEED: [(&str, &[u8]); 18] = [
+pub(crate) const SEED: [(&str, &[u8]); 21] = [
     ("schema.json", include_bytes!("../seed/schema.json")),
     ("AGENTS.md", include_bytes!("../seed/AGENTS.md")),
     (
@@ -66,6 +66,15 @@ pub(crate) const SEED: [(&str, &[u8]); 18] = [
     ),
     ("workflow/end.md", include_bytes!("../seed/workflow/end.md")),
     (
+        "workflow/init.md",
+        include_bytes!("../seed/workflow/init.md"),
+    ),
+    ("workflow/qa.md", include_bytes!("../seed/workflow/qa.md")),
+    (
+        "workflow/release.md",
+        include_bytes!("../seed/workflow/release.md"),
+    ),
+    (
         "tickets/README.md",
         include_bytes!("../seed/tickets/README.md"),
     ),
@@ -75,7 +84,7 @@ pub(crate) const SEED: [(&str, &[u8]); 18] = [
     ),
 ];
 
-/// SHA-256 of every earlier shipped `work.md` and `end.md`. `init` replaces an exact match.
+/// SHA-256 of every earlier shipped prompt that `init` may replace, by exact match.
 /// Changing either prompt means adding the hash it replaces.
 const OLD_PROMPTS: [(&str, &str); 7] = [
     (

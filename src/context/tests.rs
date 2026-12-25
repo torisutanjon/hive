@@ -57,6 +57,9 @@ fn seed_prompts_render_and_are_trusted() {
         ("new", "title", "T"),
         ("work", "key", "APP-1"),
         ("end", "", ""),
+        ("init", "", ""),
+        ("qa", "key", "APP-1"),
+        ("release", "", ""),
     ] {
         let args = [(key.to_owned(), value.to_owned())]
             .into_iter()
@@ -76,6 +79,9 @@ fn seed_prompts_render_and_are_trusted() {
         "workflow/new.md",
         "workflow/work.md",
         "workflow/end.md",
+        "workflow/init.md",
+        "workflow/qa.md",
+        "workflow/release.md",
         "hooks/policy.yaml",
     ] {
         assert!(trusted.iter().any(|p| p == path), "{path}");
@@ -106,6 +112,41 @@ fn seed_prompts_render_and_are_trusted() {
         .collect();
     assert_eq!(files, seeded);
     assert!(SHELVES.contains(&"sessions"));
+}
+
+#[test] // HIVE-049 G1
+fn seed_init_qa_release_state_their_rules() {
+    let read = |name: &str| {
+        let path = manifest_dir().join(format!("seed/workflow/{name}.md"));
+        std::fs::read_to_string(path).expect(name)
+    };
+
+    let init = read("init");
+    for rule in [
+        "hive init --project-key",
+        "hive setup",
+        "hive attach",
+        "hive doctor",
+        "explicit yes",
+    ] {
+        assert!(init.contains(rule), "init: {rule}");
+    }
+
+    let qa = read("qa");
+    assert!(qa.contains("{{key}}"));
+    let test = qa.find("failing test").expect("qa: failing test");
+    assert!(test < qa.find("**Fix**").expect("qa: **Fix**"));
+    let (_d, repo) = bundle("seed");
+    let args = [("key".to_owned(), "APP-1".to_owned())]
+        .into_iter()
+        .collect();
+    let text = crate::domain::workflow(&repo, "qa", &args).unwrap();
+    assert!(!text.contains("{{"), "{text}");
+
+    let release = read("release");
+    assert!(release.contains("policy/PROJECT.md"));
+    assert!(release.contains("Never push"));
+    assert!(!release.contains("git push"));
 }
 
 #[test] // HIVE-026 ticket-level red test (goal 1)
@@ -697,7 +738,7 @@ fn active_run_refuses() {
             WALK_ID,
             "WALK-055",
             "runs/run-0001/run.md",
-            "bundle_digest: 7",
+            "bundle_digest: ",
             "bundle_digest: Z",
             "invalid bundle_digest",
         ),

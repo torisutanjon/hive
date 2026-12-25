@@ -349,6 +349,9 @@ fn init_adds_only_the_missing_team_files_to_a_non_empty_remote() {
         "workflow/new.md",
         "workflow/work.md",
         "workflow/end.md",
+        "workflow/init.md",
+        "workflow/qa.md",
+        "workflow/release.md",
         "hooks/policy.yaml",
         "tickets/README.md",
         "sessions/README.md",
@@ -365,7 +368,10 @@ fn init_adds_only_the_missing_team_files_to_a_non_empty_remote() {
             "sessions/README.md",
             "tickets/README.md",
             "workflow/end.md",
+            "workflow/init.md",
             "workflow/new.md",
+            "workflow/qa.md",
+            "workflow/release.md",
             "workflow/start.md",
             "workflow/work.md",
         ]
@@ -414,6 +420,30 @@ fn init_adds_only_the_missing_team_files_to_a_non_empty_remote() {
             .contains(".init-")
     });
     assert_eq!(leftovers.count(), 0);
+}
+
+#[test] // HIVE-049 G1
+fn init_adds_new_workflows_and_keeps_a_custom_one() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.context.join("workflow")).expect("mkdir");
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("seed/workflow");
+    for name in ["start.md", "new.md", "work.md", "end.md"] {
+        fs::copy(seed.join(name), f.context.join("workflow").join(name)).expect("seed");
+    }
+    fs::write(f.context.join("workflow/qa.md"), "ours\n").expect("custom");
+    commit_context(&f);
+    let (remote, bare) = new_remote(&f, Some("main"));
+
+    let out = ok(init_at(&f, remote, "main").0);
+    assert!(out.contains("added workflow/init.md"), "{out}");
+    assert!(out.contains("added workflow/release.md"), "{out}");
+    assert!(!out.contains("added workflow/qa.md"), "{out}");
+    assert_eq!(f.git(&bare, &["show", "main:workflow/qa.md"]), "ours");
+
+    let head = f.git(&bare, &["rev-parse", "main"]);
+    let out = ok(init_at(&f, remote, "main").0);
+    assert!(!out.contains("added "), "{out}");
+    assert_eq!(f.git(&bare, &["rev-parse", "main"]), head);
 }
 
 #[test]
