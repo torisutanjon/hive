@@ -43,7 +43,7 @@ hive init --project-key <KEY> --context-remote git@github.com:your-org/your-cont
 git add .hive/project.yaml && git commit -m "add Hive project manifest"
 ```
 
-`hive init` seeds an empty context repo with the team prompts (`workflow/`) and the hands policy (`hooks/policy.yaml`). In a repo that already has content, it only adds the `workflow/` prompts and `hooks/policy.yaml` that are missing, in one commit. It also updates `workflow/work.md` and `workflow/end.md` when they are unchanged from a version Hive shipped; a customized one is left as is and named `kept customized <path>` in the output (copy the new text from the Hive repo's `seed/workflow/` by hand if wanted). An existing team: the maintainer re-runs `hive init` with the same arguments (the manifest is kept), then each developer runs `hive setup` again because the bundle changed.
+`hive init` seeds an empty context repo with the team prompts (`workflow/`) and the hands policy (`hooks/policy.yaml`). In a repo that already has content, it only adds the `workflow/` prompts and `hooks/policy.yaml` that are missing, in one commit. It also updates `workflow/work.md` and `workflow/end.md` when they are unchanged from a version Hive shipped; a customized one is left as is and named `kept customized <path>` in the output (copy the new text from the Hive repo's `seed/workflow/` by hand if wanted). Updating an existing team: update the `hive` binary (see Install), the maintainer re-runs `hive init` with the same arguments (the manifest is kept), then each developer runs `hive setup` and `hive attach`. Shared writes are refused until `hive setup` has run. Your own `init.md`, `qa.md` or `release.md` is left as is. `release` reads `policy/PROJECT.md` for the release policy.
 
 Contributor: in a clone of the app repo:
 
@@ -82,6 +82,9 @@ The guard and the MCP entry record the absolute path of the `hive` binary. If th
 | File a ticket | `/hive-new <title>` | `$hive-new <title>` |
 | Work a ticket | `/hive-work <key>` | `$hive-work <key>` |
 | End a session | `/hive-end` | `$hive-end` |
+| Init the project | `/hive-init` | `$hive-init` |
+| Fix a QA round | `/hive-qa <key>` | `$hive-qa <key>` |
+| Prepare a release | `/hive-release` | `$hive-release` |
 
 It also writes two hands agents, `hands-careful` and `hands-mechanical`, and a `hive` MCP server entry that runs `hive mcp`: no server to start, no token. Commits are authored with the app repo's git `user.name` and `user.email`.
 
