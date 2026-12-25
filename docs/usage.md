@@ -82,7 +82,7 @@ Never commit a real token to a repo.
 | `hive_new_ticket(title)` | Create the next `KEY-###` ticket. |
 | `hive_workflow(name, args?)` | Render a prompt from `workflow/<name>.md` in the context repo. |
 
-Workflow prompts are markdown files in `workflow/` of the context repo. `hive init` seeds `start`, `new`, `work` and `end`; in a repo that already has content it adds only the missing ones (and `hooks/policy.yaml`). Edit them or add your own. An existing team: the maintainer re-runs `hive init` with the same arguments, then each developer runs `hive setup` again because the bundle changed.
+Workflow prompts are markdown files in `workflow/` of the context repo. `hive init` seeds seven: `start`, `new`, `work`, `end`, `init`, `qa` and `release`; in a repo that already has content it adds only the missing ones (and `hooks/policy.yaml`). Edit them or add your own. Updating an existing team: update the `hive` binary, the maintainer re-runs `hive init` with the same arguments, then each developer runs `hive setup` and `hive attach`. Shared writes are refused until `hive setup` has run. Your own `init.md`, `qa.md` or `release.md` is left as is. `release` reads `policy/PROJECT.md`.
 
 ## Mount (experimental)
 
